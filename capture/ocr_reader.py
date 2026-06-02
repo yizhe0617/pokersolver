@@ -20,19 +20,24 @@ class OCRReader:
 
     def __init__(self, lang: str = 'en'):
         self.lang = lang
-        self._reader = None  # 延遲載入（EasyOCR 初始化較慢）
+        self._reader = None   # 延遲載入（EasyOCR 初始化較慢）
+        self._available: Optional[bool] = None  # None=未檢查, True=可用, False=不可用
 
     def _get_reader(self):
         """延遲初始化 EasyOCR（首次呼叫時載入模型）"""
+        if self._available is False:
+            return None  # 已確認不可用，靜默跳過
         if self._reader is None:
             try:
                 import easyocr
                 logger.info("正在初始化 EasyOCR（首次載入需要幾秒）...")
                 self._reader = easyocr.Reader([self.lang], gpu=False, verbose=False)
+                self._available = True
                 logger.info("EasyOCR 初始化完成")
             except ImportError:
-                logger.error("EasyOCR 未安裝，請執行: pip install easyocr")
-                raise
+                self._available = False
+                logger.warning("EasyOCR 未安裝，OCR 功能將停用。如需啟用請執行: pip install easyocr")
+                return None
         return self._reader
 
     def read_number(self, img: np.ndarray) -> Optional[float]:
@@ -49,6 +54,8 @@ class OCRReader:
 
         try:
             reader = self._get_reader()
+            if reader is None:
+                return None
             results = reader.readtext(img, detail=0, allowlist='0123456789.,kKmMbB$€')
             if not results:
                 return None
@@ -65,6 +72,8 @@ class OCRReader:
             return ""
         try:
             reader = self._get_reader()
+            if reader is None:
+                return ""
             results = reader.readtext(img, detail=0)
             return ' '.join(results).strip()
         except Exception as e:
