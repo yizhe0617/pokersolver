@@ -445,6 +445,24 @@ def run_auto_mode():
     hud.run()
 
 
+def run_multi_mode():
+    """
+    多桌自動模式:啟動主控台(dashboard)+ 每桌浮動 HUD。
+    自動偵測所有 N8 牌桌 → 各自感知/求解 → 顯示 GTO 建議。
+    需先備妥卡牌模板(capture/templates/);可用 capture.template_builder 從真實截圖自動裁切。
+    """
+    cfg = load_config()
+    solver_exe = cfg.get("solver", {}).get("executable", "")
+    from ui.control_panel import ControlPanel
+    from hud.multi_hud import MultiHudManager
+
+    panel = ControlPanel(solver_exe=solver_exe, template_dir=None)
+    # 每桌浮動 HUD 與主控台共用同一個 tkinter root,避免多個 tk.Tk
+    panel.hud_manager = MultiHudManager(root=panel)
+    logger.info("多桌主控台啟動")
+    panel.mainloop()
+
+
 # ──────────────────────────────
 # 主程式入口
 # ──────────────────────────────
@@ -464,6 +482,7 @@ if __name__ == "__main__":
     parser.add_argument("--setup",  action="store_true", help="執行設定嚮導")
     parser.add_argument("--manual", action="store_true", help="手動輸入模式")
     parser.add_argument("--test",   action="store_true", help="測試 HUD 模式")
+    parser.add_argument("--multi",  action="store_true", help="多桌自動模式(主控台 + 每桌 HUD)")
     parser.add_argument("--log",    default="INFO", help="日誌級別 (DEBUG/INFO/WARNING)")
     args = parser.parse_args()
 
@@ -488,5 +507,7 @@ if __name__ == "__main__":
         run_test_mode()
     elif args.manual:
         run_manual_mode()
+    elif args.multi:
+        run_multi_mode()
     else:
         run_auto_mode()

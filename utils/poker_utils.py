@@ -193,8 +193,16 @@ def estimate_equity_vs_random(card1: str, card2: str, board: List[str]) -> float
         import eval7
         hand = [eval7.Card(c) for c in [card1, card2]]
         board_cards = [eval7.Card(c) for c in board] if board else []
-        equity = eval7.py_hand_vs_range_exact(hand, [eval7.HandRange("random")], board_cards)
-        return equity[0]
+        # eval7 不接受 "random" 範圍關鍵字;改用涵蓋全部 1326 種起手牌的範圍字串代表隨機對手,
+        # 並傳入單一 HandRange(此版 eval7 API 回傳純量,而非序列)
+        random_range = eval7.HandRange("22+,32+,42+,52+,62+,72+,82+,92+,T2+,J2+,Q2+,K2+,A2+")
+        # py_hand_vs_range_exact 在公牌不足 3 張(翻牌前)無法正確列舉 runout,
+        # 此時改用蒙地卡羅;翻牌後(>=3 張)用精確列舉,又快又準
+        if len(board_cards) >= 3:
+            equity = eval7.py_hand_vs_range_exact(hand, random_range, board_cards)
+        else:
+            equity = eval7.py_hand_vs_range_monte_carlo(hand, random_range, board_cards, 100000)
+        return equity
     except ImportError:
         return -1.0
     except Exception:

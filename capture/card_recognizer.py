@@ -74,20 +74,9 @@ class CardRecognizer:
         best_score = 0.0
 
         for card, template in self.templates.items():
-            # 確保模板不大於搜索圖
-            if (template.shape[0] > region_img.shape[0] or
-                    template.shape[1] > region_img.shape[1]):
-                # 縮放模板
-                scale = min(
-                    region_img.shape[0] / template.shape[0],
-                    region_img.shape[1] / template.shape[1]
-                ) * 0.9
-                new_w = int(template.shape[1] * scale)
-                new_h = int(template.shape[0] * scale)
-                tmpl = cv2.resize(template, (new_w, new_h))
-            else:
-                tmpl = template
-
+            # 將模板縮放到與搜索區「相同尺寸」後比對:尺寸不變性,
+            # 避免模板與區塊尺寸接近時被過度縮小(原 *0.9)而失配。
+            tmpl = cv2.resize(template, (region_img.shape[1], region_img.shape[0]))
             result = cv2.matchTemplate(region_img, tmpl, cv2.TM_CCOEFF_NORMED)
             _, max_val, _, _ = cv2.minMaxLoc(result)
 

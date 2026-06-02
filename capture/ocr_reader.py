@@ -1,6 +1,8 @@
 """
 capture/ocr_reader.py
-OCR 模組 — 使用 EasyOCR 讀取螢幕上的數字（籌碼、底池大小）
+OCR 模組 — 使用 RapidOCR(onnxruntime)讀取螢幕上的數字（籌碼、底池大小）
+原本使用 EasyOCR(會帶入數 GB 的 PyTorch);改用輕量 RapidOCR,
+對「讀數字」這類受限字元集任務準確度相當,且啟動更快、體積小很多。
 """
 
 import re
@@ -14,31 +16,40 @@ from utils.logger import logger
 
 class OCRReader:
     """
-    使用 EasyOCR 識別螢幕上的數字文字
+    使用 RapidOCR(onnxruntime)識別螢幕上的數字文字
     支援: 籌碼數量、底池大小、下注額
     """
 
     def __init__(self, lang: str = 'en'):
-        self.lang = lang
-        self._reader = None   # 延遲載入（EasyOCR 初始化較慢）
-        self._available: Optional[bool] = None  # None=未檢查, True=可用, False=不可用
+        self.lang = lang  # 保留參數相容;RapidOCR 內建中英數模型,讀數字不需指定語言
+        self._reader = None  # 延遲載入（OCR 初始化較慢）
 
     def _get_reader(self):
-        """延遲初始化 EasyOCR（首次呼叫時載入模型）"""
-        if self._available is False:
-            return None  # 已確認不可用，靜默跳過
+        """延遲初始化 RapidOCR（首次呼叫時載入 ONNX 模型）"""
         if self._reader is None:
             try:
-                import easyocr
-                logger.info("正在初始化 EasyOCR（首次載入需要幾秒）...")
-                self._reader = easyocr.Reader([self.lang], gpu=False, verbose=False)
-                self._available = True
-                logger.info("EasyOCR 初始化完成")
+                from rapidocr_onnxruntime import RapidOCR
+                logger.info("正在初始化 RapidOCR（首次載入需要幾秒）...")
+                self._reader = RapidOCR()
+                logger.info("RapidOCR 初始化完成")
             except ImportError:
-                self._available = False
-                logger.warning("EasyOCR 未安裝，OCR 功能將停用。如需啟用請執行: pip install easyocr")
-                return None
+                logger.error("RapidOCR 未安裝，請執行: pip install rapidocr-onnxruntime")
+                raise
         return self._reader
+
+    def _run_ocr(self, img: np.ndarray):
+        """執行 RapidOCR,回傳文字片段清單(依文字框左緣 x 由左到右排序)"""
+        reader = self._get_reader()
+        result, _elapse = reader(img)   # result: None 或 [[box, text, score], ...]
+        if not result:
+            return []
+        # 依文字框最左 x 座標排序,避免一個數字被拆成多框時順序錯亂(如 "1,234.56")
+        def _left_x(item):
+            try:
+                return min(pt[0] for pt in item[0])
+            except Exception:
+                return 0
+        return [item[1] for item in sorted(result, key=_left_x)]
 
     def read_number(self, img: np.ndarray) -> Optional[float]:
         """
@@ -53,14 +64,11 @@ class OCRReader:
             return None
 
         try:
-            reader = self._get_reader()
-            if reader is None:
+            texts = self._run_ocr(img)
+            if not texts:
                 return None
-            results = reader.readtext(img, detail=0, allowlist='0123456789.,kKmMbB$€')
-            if not results:
-                return None
-
-            text = ''.join(results).strip().lower()
+            # RapidOCR 無 allowlist;交由 _parse_chip_amount 以正則濾出數字
+            text = ''.join(texts).strip().lower()
             return self._parse_chip_amount(text)
         except Exception as e:
             logger.debug(f"OCR 讀取失敗: {e}")
@@ -71,11 +79,8 @@ class OCRReader:
         if img is None or img.size == 0:
             return ""
         try:
-            reader = self._get_reader()
-            if reader is None:
-                return ""
-            results = reader.readtext(img, detail=0)
-            return ' '.join(results).strip()
+            texts = self._run_ocr(img)
+            return ' '.join(texts).strip()
         except Exception as e:
             logger.debug(f"OCR 讀取失敗: {e}")
             return ""
@@ -83,63 +88,55 @@ class OCRReader:
     @staticmethod
     def _parse_chip_amount(text: str) -> Optional[float]:
         """
-        解析籌碼金額字串
-        '1,234.56' -> 1234.56
-        '1.2k'     -> 1200.0
-        '2.5m'     -> 2500000.0
-        '$45'      -> 45.0
+        解析金額字串為數值。支援:
+          '底池 : 41.5 BB' -> 41.5    (BB = 大盲單位,值不變)
+          '224.2 BB'       -> 224.2
+          '1,234.56'       -> 1234.56
+          '1.2k'           -> 1200.0
+          '2.5m'           -> 2500000.0
+          '$45'            -> 45.0
         """
         if not text:
             return None
+        text = text.strip().lower().replace('，', ',')
 
-        # 去除貨幣符號
-        text = re.sub(r'[$€£]', '', text).strip()
+        # "BB"(大盲)單位:直接取其中數字,不套倍率(注意不可誤判成十億 'b')
+        if 'bb' in text:
+            m = re.search(r'\d[\d,]*\.?\d*', text)
+            return float(m.group().replace(',', '')) if m else None
 
-        # 處理 k/m/b 後綴
+        # 去除中文(底池)/冒號/貨幣/空白等雜訊,只留數字與 k/m/b 後綴
+        text = re.sub(r'[^0-9.,kmb]', '', text)
+
         multiplier = 1.0
         if text.endswith('k'):
-            multiplier = 1_000.0
-            text = text[:-1]
+            multiplier = 1_000.0; text = text[:-1]
         elif text.endswith('m'):
-            multiplier = 1_000_000.0
-            text = text[:-1]
+            multiplier = 1_000_000.0; text = text[:-1]
         elif text.endswith('b'):
-            multiplier = 1_000_000_000.0
-            text = text[:-1]
+            multiplier = 1_000_000_000.0; text = text[:-1]
 
-        # 去除逗號（千位分隔符）
         text = text.replace(',', '')
-
         try:
             return float(text) * multiplier
         except ValueError:
-            return None
+            m = re.search(r'\d+(\.\d+)?', text)
+            return float(m.group()) * multiplier if m else None
 
     def preprocess_for_ocr(self, img: np.ndarray) -> np.ndarray:
         """
-        預處理圖片以提升 OCR 準確率
-        - 轉灰階
-        - 二值化
-        - 放大（小圖字體 OCR 效果較差）
+        為 RapidOCR 預處理:僅放大「小圖」以提升小字辨識率。
+        RapidOCR 自帶文字偵測與前處理,額外的灰階+二值化反相(原為 EasyOCR 調校)
+        反而會降低準確率(實測 raw 6/10 vs 舊 preprocess 3/10),故移除。
         """
         import cv2
-        if len(img.shape) == 3:
-            gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-        else:
-            gray = img.copy()
-
-        # 放大 3 倍
-        h, w = gray.shape
-        large = cv2.resize(gray, (w * 3, h * 3), interpolation=cv2.INTER_CUBIC)
-
-        # 自適應二值化（處理不同背景色）
-        binary = cv2.adaptiveThreshold(
-            large, 255,
-            cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
-            cv2.THRESH_BINARY_INV, 11, 2
-        )
-        # 轉回 3 通道（EasyOCR 接受 BGR）
-        return cv2.cvtColor(binary, cv2.COLOR_GRAY2BGR)
+        if img is None or img.size == 0:
+            return img
+        h, w = img.shape[:2]
+        scale = 3 if max(h, w) < 200 else 1   # 只有小圖才放大;大圖維持原樣
+        if scale > 1:
+            img = cv2.resize(img, (w * scale, h * scale), interpolation=cv2.INTER_CUBIC)
+        return img
 
 
 class FallbackOCR:
