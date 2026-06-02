@@ -463,6 +463,12 @@ def run_multi_mode():
     panel.mainloop()
 
 
+def run_detect_mode():
+    """即時偵測畫框(測試辨識 / 校正用):抓 N8 視窗 → 畫框顯示。按 q 離開。"""
+    from capture.detect_overlay import run
+    run(title_key="德扑")
+
+
 # ──────────────────────────────
 # 主程式入口
 # ──────────────────────────────
@@ -483,6 +489,7 @@ if __name__ == "__main__":
     parser.add_argument("--manual", action="store_true", help="手動輸入模式")
     parser.add_argument("--test",   action="store_true", help="測試 HUD 模式")
     parser.add_argument("--multi",  action="store_true", help="多桌自動模式(主控台 + 每桌 HUD)")
+    parser.add_argument("--detect", action="store_true", help="即時偵測畫框(測試辨識,需 N8 開啟)")
     parser.add_argument("--log",    default="INFO", help="日誌級別 (DEBUG/INFO/WARNING)")
     args = parser.parse_args()
 
@@ -509,5 +516,7 @@ if __name__ == "__main__":
         run_manual_mode()
     elif args.multi:
         run_multi_mode()
+    elif args.detect:
+        run_detect_mode()
     else:
         run_auto_mode()

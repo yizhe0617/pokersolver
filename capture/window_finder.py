@@ -38,10 +38,12 @@ class TableWindow:
 
 
 def find_poker_windows(title_substr: str = "德扑",
-                       min_w: int = 300, min_h: int = 200) -> List[TableWindow]:
+                       min_w: int = 300, min_h: int = 200,
+                       exclude=("detect", "gto advisor", "手動輸入", "discord", "overlay")) -> List[TableWindow]:
     """
     列舉標題含 title_substr 的可見視窗(每張牌桌一個)。
-    N8 標題形如「N8 绿色体验场德扑 16 - 100 / 200」→ 預設用「德扑」當關鍵字。
+    重要:N8「牌桌」視窗標題形如「绿色体验场德扑 22 - 100 / 200」→ 含「德扑」(預設關鍵字);
+    「Natural8」是大廳/主視窗(常最小化)。exclude 排除本工具視窗與 Discord overlay 等同尺寸干擾。
     """
     if gw is None:
         logger.error("pygetwindow 未安裝,無法做多桌視窗偵測")
@@ -57,7 +59,10 @@ def find_poker_windows(title_substr: str = "德扑",
 
     for w in windows:
         title = (getattr(w, "title", "") or "").strip()
-        if not title or key not in title.lower():
+        tl = title.lower()
+        if not title or key not in tl:
+            continue
+        if any(ex in tl for ex in exclude):   # 排除本工具自己的視窗
             continue
         # 過濾最小化 / 太小的視窗
         if getattr(w, "isMinimized", False):

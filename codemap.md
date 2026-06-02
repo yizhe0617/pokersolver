@@ -47,6 +47,9 @@ utils:被各層共用(牌型轉換、位置、勝率、log)
 | JSON 求解 | `solver/json_runner.py` | GameState JSON → 當前街道指令 → 求解 |
 | 每桌 HUD | `hud/multi_hud.py` | 單 root + 每桌 Toplevel 浮動 HUD |
 | 主控台 | `ui/control_panel.py` | Start/Stop + 各桌總覽 dashboard |
+| 即時畫框工具 | `capture/detect_overlay.py` | 抓視窗→偵測→畫框顯示(`main.py --detect`,測試/校正用) |
+
+> 擷取限制:N8 為硬體渲染視窗,被遮時 `mss` 抓不到;多桌穩定擷取待整合 WGC(`windows-capture`)。
 
 ## 導覽
 

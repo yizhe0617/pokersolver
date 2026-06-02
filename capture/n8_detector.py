@@ -69,25 +69,26 @@ def suit_from_color(card_crop: np.ndarray) -> str:
     hsv = cv2.cvtColor(card_crop, cv2.COLOR_BGR2HSV)
     h, s, v = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
     white = (v > 150) & (s < 70)
-    felt_green = (h >= 46) & (h <= 74) & (s >= 105) & (v < 98)
+    felt_green = (h >= 46) & (h <= 74) & (s >= 105) & (v < 98)  # 排除暗綠氈
     body = (~white) & (~felt_green)
     if body.sum() < 20:
         return "?"
-    vb, sb = v[body], s[body]
-    # 黑桃:卡身大多很暗、飽和低
-    if (vb < 78).mean() > 0.50 and (sb > 110).mean() < 0.30:
-        return "s"
-    colored = body & (s > 85) & (v > 55)
-    if colored.sum() < 15:
-        return "s" if (vb < 85).mean() > 0.4 else "?"
-    hue = float(np.median(h[colored]))
-    if hue < 13 or hue > 158:
-        return "h"
-    if 90 < hue < 134:
-        return "d"
-    if 36 < hue < 80:
-        return "c"
-    return "?"
+    colored = body & (s > 80) & (v > 55)
+    if colored.sum() >= 18:
+        hh = h[colored]
+        red = int(((hh < 12) | (hh > 160)).sum())
+        green = int(((hh >= 40) & (hh <= 95)).sum())   # 綠 / 青綠(梅花)
+        blue = int(((hh >= 98) & (hh <= 134)).sum())
+        m = max(red, green, blue)
+        if m > 0:
+            if m == red:
+                return "h"
+            if m == green:
+                return "c"
+            return "d"
+    # 卡身彩色像素少 → 黑桃(暗)
+    vb = v[body]
+    return "s" if (vb < 88).mean() > 0.40 else "?"
 
 
 def rank_from_ocr(card_crop: np.ndarray, ocr) -> str:
