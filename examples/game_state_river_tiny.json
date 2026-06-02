@@ -1,0 +1,30 @@
+{
+  "hand_id": "local-river-001",
+  "street": "river",
+  "hero_role": "oop",
+  "hero_cards": ["Ah", "Kd"],
+  "board": ["As", "7c", "2d", "8h", "3s"],
+  "pot": 85,
+  "effective_stack": 160,
+  "ranges": {
+    "oop": "AA,AK,AQ",
+    "ip": "AA,AK,AQ"
+  },
+  "bet_sizes": {
+    "flop_bet": [50],
+    "flop_raise": [75],
+    "turn_bet": [75],
+    "turn_raise": [75],
+    "river_bet": [50],
+    "river_raise": [75],
+    "allin_threshold": 0.67
+  },
+  "solver": {
+    "threads": 1,
+    "accuracy": 5,
+    "max_iteration": 5,
+    "print_interval": 1,
+    "dump_rounds": 1,
+    "use_isomorphism": true
+  }
+}

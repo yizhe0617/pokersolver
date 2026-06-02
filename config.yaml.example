@@ -1,0 +1,82 @@
+# 線上撲克 GTO 策略助手設定檔範本
+# 將此檔案複製為 config.yaml 並根據你的環境修改
+# cp config.yaml.example config.yaml
+
+solver:
+  # TexasSolver console 執行檔路徑（必填！）
+  # 從 https://github.com/bupticybee/TexasSolver/releases 下載後填入
+  executable: "C:/TexasSolver/TexasSolver-v0.2.0-Windows/console_solver.exe"
+  # 求解 timeout（秒）
+  timeout: 30
+  # 求解迭代次數（30 次約需 15 秒；提高精度可設 100-200 但會更慢）
+  iterations: 30
+  # 執行執行緒數（Windows 建議設為 1，多執行緒可能崩潰）
+  thread_num: 1
+  # 是否僅求解當前街道（強烈建議開啟，速度提升 20 倍）
+  current_street_only: true
+  # 下注尺寸（相對底池的百分比）
+  bet_sizes:   [50, 75, 100]
+  raise_sizes: [60, 100, 200]
+
+# 螢幕區域設定（執行 python main.py --setup 自動填寫）
+regions:
+  hero_cards:
+    x: 0
+    y: 0
+    width: 200
+    height: 80
+  board_cards:
+    x: 0
+    y: 0
+    width: 500
+    height: 100
+  pot:
+    x: 0
+    y: 0
+    width: 150
+    height: 40
+  hero_stack:
+    x: 0
+    y: 0
+    width: 150
+    height: 40
+  villain_stacks: []
+  current_bet:
+    x: 0
+    y: 0
+    width: 150
+    height: 40
+  dealer_button:
+    x: 0
+    y: 0
+    width: 50
+    height: 50
+
+# 遊戲設定
+game:
+  type: cash       # cash / tournament
+  players: 6       # 玩家人數 2-9
+  big_blind: 1.0   # 大盲注金額
+  effective_stack_bb: 100
+
+# HUD 設定
+hud:
+  position: topright   # topleft / topright / bottomleft / bottomright / custom
+  custom_x: 1400
+  custom_y: 50
+  opacity: 0.90
+  font_size: 13
+  update_interval_ms: 500
+  show_ev: true
+  show_equity: true
+
+# 卡牌識別設定
+recognition:
+  template_threshold: 0.82
+  ocr_lang: en
+  monitor_index: 1
+
+# 日誌設定
+logging:
+  level: INFO
+  file: logs/poker_advisor.log

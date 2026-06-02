@@ -1,0 +1,39 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+*.pyc.*
+*.egg-info/
+.eggs/
+dist/
+build/
+*.egg
+
+# 虛擬環境
+venv/
+.venv/
+env/
+
+# 個人設定（含 solver 路徑，每個人不同）
+config.yaml
+
+# 大型二進位 solver（使用者自行下載）
+TexasSolver-v0.2.0-Windows/
+TexasSolver*/
+
+# 求解結果與日誌（執行時產生）
+solver_runs/
+logs/
+*.log
+tmp_log.txt
+
+# TexasSolver 輸出的大型 JSON
+*_strategy.json
+*_result.json
+
+# 臨時檔案
+*.tmp
+*.bak
+.DS_Store
+Thumbs.db

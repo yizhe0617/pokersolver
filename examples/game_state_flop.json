@@ -1,0 +1,30 @@
+{
+  "hand_id": "local-001",
+  "street": "flop",
+  "hero_role": "oop",
+  "hero_cards": ["Ah", "Kd"],
+  "board": ["As", "7c", "2d"],
+  "pot": 85,
+  "effective_stack": 960,
+  "ranges": {
+    "oop": "AA,KK,QQ,JJ,TT,99,88,77,66,55,44,33,22,AK,AQ,AJs,ATs,KQs,KJs,QJs,JTs,T9s,98s",
+    "ip": "AA,KK,QQ,JJ,TT,99,88,77,66,55,44,33,22,AK,AQ,AJ,ATs,KQ,KJ,KTs,QJs,QTs,JTs,T9s,98s,87s"
+  },
+  "bet_sizes": {
+    "flop_bet": [50],
+    "flop_raise": [75],
+    "turn_bet": [75],
+    "turn_raise": [75],
+    "river_bet": [75],
+    "river_raise": [75],
+    "allin_threshold": 0.67
+  },
+  "solver": {
+    "threads": 4,
+    "accuracy": 0.5,
+    "max_iteration": 50,
+    "print_interval": 25,
+    "dump_rounds": 2,
+    "use_isomorphism": true
+  }
+}
