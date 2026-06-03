@@ -29,11 +29,12 @@ synth_cards(52 卡) ─→ synth_dataset(貼圖+標註) ─→ train_yolo(GPU) �
 
 ### `vision/train_yolo.py`
 - **用途**:ultralytics 訓練(yolo11n,imgsz 960,GPU device=0)。
-- **關鍵**:`train(data, model, epochs, imgsz, batch=16, name, workers=0, cache='ram', patience, device, amp)` → 權重於 `runs/<name>/weights/best.pt`。
+- **關鍵**:`train(data, model, epochs, imgsz, batch=16, name, workers=8, cache='disk', patience, device, amp)` → 權重於 `runs/<name>/weights/best.pt`。
 - **效能實測結論**(RTX 5070 Ti / Windows / Py3.9):
-  - **`workers=0` 必須**:`workers>0` + `cache='ram'` 在此機台**崩潰**(spawn 要 pickle RAM 快取 → `UnpicklingError: pickle data was truncated` / `OSError 22`)。
-  - **`batch=16` 為甜蜜點**:imgsz=960 下 auto-batch(`-1`)只給 11(更慢);16 已逼近 VRAM 上限。
-  - `workers`/`batch`/`cache`/`patience`/`device`/`--no_amp` 仍開放 CLI 供實驗(如 cache='disk'+workers>0,未測)。真要更快只剩降 imgsz(犧牲小牌精度)。
+  - **`cache='disk' + workers=8` 為預設、最快**:實測 **~2.2x**(57→約 25 s/epoch)。訓練本是資料管線單線程卡住(CPU/GPU 都沒滿),並行 worker 即解。disk 快取(.npy)讓 Dataset 不含大陣列 → spawn 不崩。代價:一次性磁碟快取(~9GB)。
+  - **⚠ `cache='ram' + workers>0` 會崩**(spawn 要 pickle RAM 快取 → `UnpicklingError` / `OSError 22`);用 ram 須 `--workers 0`(序列、~57s)。
+  - **`batch=16` 為甜蜜點**:imgsz=960 下 auto-batch(`-1`)只給 11(更慢)。
+  - `workers`/`batch`/`cache`/`patience`/`device`/`--no_amp` 全開放 CLI。
 
 ### `vision/realdata.py`(主力資料來源)
 - **用途**:用**使用者標註的真實牌**做 copy-paste 增強(解決「合成不transfer」+「人工標太累」)。
