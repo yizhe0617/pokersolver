@@ -476,18 +476,39 @@ def run_detect_mode():
     run(title_key="德扑")
 
 
-def run_stream_mode(advisor: bool = True):
-    """即時串流:OBS 虛擬攝影機 → YOLO 辨識 → (advisor) 接 solver 出 GTO 建議。
-    優先用真卡 copy-paste 模型(n8real_cp);無權重則退回 band 辨識。
-    需先在 OBS 點「啟動虛擬攝影機」。按 q 離開、s 存檔。"""
+def _resolve_weights(cli_weights: str = None):
+    """依序解析 YOLO 權重路徑(優先級高→低),回傳第一個存在的字串路徑;找不到回 None:
+      1) --weights 參數
+      2) config.yaml 的 yolo.weights
+      3) <repo>/weights/best.pt        ← 丟檔即用(最簡單)
+      4) <repo 上層>/runs/{n8real_cp,n8real,n8cards}/weights/best.pt  ← 訓練輸出(相對 repo,跨機台通用)
+    """
     from pathlib import Path
-    # 依序找可用權重(真卡模型優先)
-    candidates = [
-        "C:/pokersolver/runs/n8real_cp/weights/best.pt",
-        "C:/pokersolver/runs/n8real/weights/best.pt",
-        "C:/pokersolver/runs/n8cards/weights/best.pt",
-    ]
-    weights = next((w for w in candidates if Path(w).exists()), None)
+    here = Path(__file__).resolve().parent
+    cands = []
+    if cli_weights:
+        cands.append((cli_weights, "--weights"))
+    try:
+        w = (load_config().get("yolo") or {}).get("weights")
+        if w:
+            cands.append((w, "config.yaml:yolo.weights"))
+    except Exception:
+        pass
+    cands.append((str(here / "weights" / "best.pt"), "weights/ 資料夾"))
+    for name in ("n8real_cp", "n8real", "n8cards"):
+        cands.append((str(here.parent / "runs" / name / "weights" / "best.pt"), f"runs/{name}"))
+    for path, src in cands:
+        if path and Path(path).exists():
+            logger.info("YOLO 權重來源(%s):%s", src, path)
+            return path
+    return None
+
+
+def run_stream_mode(advisor: bool = True, weights: str = None):
+    """即時串流:OBS 虛擬攝影機 → YOLO 辨識 → (advisor) 接 solver 出 GTO 建議。
+    權重解析見 _resolve_weights(--weights > config > weights/ > runs/);無權重則退回 band 辨識。
+    需先在 OBS 點「啟動虛擬攝影機」。按 q 離開、s 存檔。"""
+    weights = _resolve_weights(weights)
     if weights and advisor:
         logger.info(f"YOLO+Solver HUD 建議模式 → {weights}")
         from capture.stream_advisor import run_advisor_hud
@@ -524,6 +545,7 @@ if __name__ == "__main__":
     parser.add_argument("--multi",  action="store_true", help="多桌自動模式(主控台 + 每桌 HUD)")
     parser.add_argument("--detect", action="store_true", help="即時偵測畫框(測試辨識,需 N8 開啟)")
     parser.add_argument("--stream", action="store_true", help="即時串流多桌偵測(OBS 虛擬攝影機)")
+    parser.add_argument("--weights", default=None, help="YOLO 權重路徑(覆蓋自動搜尋;供 --stream)")
     parser.add_argument("--log",    default="INFO", help="日誌級別 (DEBUG/INFO/WARNING)")
     args = parser.parse_args()
 
@@ -553,6 +575,6 @@ if __name__ == "__main__":
     elif args.detect:
         run_detect_mode()
     elif args.stream:
-        run_stream_mode()
+        run_stream_mode(weights=args.weights)
     else:
         run_auto_mode()

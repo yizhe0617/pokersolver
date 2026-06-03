@@ -5,7 +5,7 @@
 
 ## 架構總覽
 
-- **進入點**:`main.py`,提供 `--manual` / `--test` / `--setup` / `--multi`(多桌自動)/ `--detect`(視窗畫框校正)/ `--stream`(實況串流多桌)/ 自動 等模式。
+- **進入點**:`main.py`,提供 `--manual` / `--test` / `--setup` / `--multi`(多桌自動)/ `--detect`(視窗畫框校正)/ `--stream`(實況串流多桌,可 `--weights` 指定權重)/ 自動 等模式。權重解析見 `_resolve_weights`(`--weights` > `config.yaml:yolo.weights` > `weights/best.pt` > `../runs/*/weights`)。
 - **核心流程**:`capture`(截圖辨識)→ `game_state`(狀態機)→ `solver`(產生設定並呼叫 TexasSolver)→ `hud`(顯示建議)。
 - **求解引擎**:透過 `solver/` 以 subprocess 呼叫外部 [TexasSolver](../TexasSolver/codemap.md) 的 `console_solver.exe`。
 - **獨立子套件**:`onlinepoker_coach/` 為可單獨執行的命令列版本(`python -m onlinepoker_coach`),與外層 `main.py` 為不同入口。

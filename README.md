@@ -95,8 +95,20 @@ mss/PrintWindow/WGC 一律抓不到。解法 = 把畫面/串流載入 OBS →「
 
 **流程**：
 1. OBS 載入牌桌畫面/串流 → 右下「啟動虛擬攝影機」。
-2. 準備 YOLO 權重(下方)。`main.py --stream` 會自動找 `runs/n8real_cp/weights/best.pt` 等。
+2. 準備 YOLO 權重(見下「權重載入」)。
 3. `python main.py --stream` → 各桌浮窗顯示建議。點 HUD 後 `Esc` 結束。
+
+**權重載入(怎麼接 best.pt)**——`--stream` 依下列**優先序**自動解析,第一個存在的就用:
+
+| 優先 | 來源 | 說明 |
+|---|---|---|
+| 1 | `--weights <路徑>` | 指令參數,最高優先。例 `python main.py --stream --weights D:/x/best.pt` |
+| 2 | `config.yaml` 的 `yolo.weights` | 持久設定 |
+| 3 | **`weights/best.pt`** | **把檔丟進 repo 的 `weights/` 即可,最簡單** |
+| 4 | `../runs/{n8real_cp,n8real,n8cards}/weights/best.pt` | 訓練輸出(相對 repo,跨機台通用) |
+
+> 拿到別人給的 `best.pt`:**丟進 `weights/best.pt` 直接 `--stream`** 即可。類別名稱已烤進 `.pt`,
+> 推論**不需要** classes.txt。`*.pt` 已被 gitignore,不會誤上傳。
 
 **訓練自己的 YOLO 權重**(真卡才認得真牌)：
 ```bash

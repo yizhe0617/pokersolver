@@ -76,6 +76,12 @@ recognition:
   ocr_lang: en
   monitor_index: 1
 
+# YOLO 卡牌偵測（--stream / --detect 模式)
+yolo:
+  # 權重路徑。留空則自動搜尋:weights/best.pt → ../runs/{n8real_cp,n8real,n8cards}/weights/best.pt
+  # 也可在指令用 --weights 覆蓋(優先級最高)。
+  weights: ""
+
 # 日誌設定
 logging:
   level: INFO

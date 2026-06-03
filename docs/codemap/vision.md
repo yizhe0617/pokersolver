@@ -59,8 +59,9 @@ synth_cards(52 卡) ─→ synth_dataset(貼圖+標註) ─→ train_yolo(GPU) �
   - 工具函式 `_iou()`、`_nms_cross()`、`_pick_best()` — SAHI cross-label NMS 用。
 - 可載 `.pt` 或 `.onnx`。
 
-> 串接:`capture/stream_advisor.py` 的 `run_advisor_hud()` capture_worker 呼叫 `det.detect_tables_two_stage(frame)`(主線)。`main.py --stream` 有權重(優先 `runs/n8real_cp`)即走此流程。
+> 串接:`capture/stream_advisor.py` 的 `run_advisor_hud()` capture_worker 呼叫 `det.detect_tables_two_stage(frame)`(主線)。`main.py --stream` 有權重即走此流程。
 >
+> **權重解析**(`main._resolve_weights`,優先序高→低):`--weights` 參數 → `config.yaml:yolo.weights` → `weights/best.pt`(丟檔即用)→ `../runs/{n8real_cp,n8real,n8cards}/weights/best.pt`(相對 repo)。類別名稱已烤進 `.pt`,推論不需 classes.txt。
 > **可用權重**:`runs/n8real_cp/weights/best.pt`(真卡 copy-paste 訓練,已驗證 transfer)。訓練資料來自 `vision/realdata.py`(使用者 labelImg 標註 → 裁真卡 → 拼貼)。
 
 ## 導覽
