@@ -11,12 +11,16 @@
 
 ## 功能特色
 
-- 🃏 **即時 GTO 策略建議**：每手牌在 10~20 秒內給出 GTO 最優行動頻率
+- 📺 **即時串流分析**：透過 OBS 虛擬攝影機讀取牌桌畫面 → YOLO 辨識 → 自動給建議（`--stream`）
+- 🃏 **即時 GTO 策略建議**：翻牌後每手在 10~20 秒內給出 GTO 最優行動頻率
+- 🪟 **多桌同時**：一畫面多桌各自獨立辨識、各自一個 HUD 浮窗
+- 🧠 **YOLO 卡牌辨識**：以真卡 copy-paste 訓練的 YOLO11 偵測底牌/公牌（取代舊模板匹配）
+- 📈 **翻前開牌建議**：依位置查 RFI 範圍圖表（不需 solver）；混合式位置偵測(盲注 OCR 為主 + 按鈕輔助)
+- 👥 **多人底池啟發式**：3+ 人時改用「勝率 + 底池賠率」參考(非 GTO，明確標低信心)
 - 📊 **HUD 透明疊加顯示**：永遠置頂、可拖曳、可調透明度
 - 🎯 **特定手牌策略**：精準查找你當前手牌組合的 GTO 頻率（非平均值）
 - ⚡ **快速求解優化**：「當前街道聚焦」模式，速度比完整求解快 20 倍以上
 - 🖱️ **手動輸入模式**：無需截圖設定即可立即使用
-- 🔍 **自動識別模式**：截圖 + 模板匹配自動讀取牌桌資訊
 
 ---
 
@@ -25,6 +29,10 @@
 - Python 3.9+
 - Windows 10/11（TexasSolver 僅支援 Windows）
 - [TexasSolver v0.2.0](https://github.com/bupticybee/TexasSolver/releases) — 需另行下載
+- **即時串流模式(`--stream`)額外需要**：
+  - NVIDIA GPU（YOLO 推論；torch CUDA）
+  - [OBS Studio](https://obsproject.com/) + 啟動「虛擬攝影機」(把牌桌畫面/串流送進虛擬相機)
+  - 已訓練的 YOLO 權重(見「即時串流模式」)
 
 ---
 
@@ -69,15 +77,43 @@ python main.py --manual
 | 指令 | 說明 |
 |------|------|
 | `python main.py --manual` | 手動輸入模式（**推薦新手先用這個**）|
+| `python main.py --stream` | **即時串流模式**：OBS 虛擬相機 → YOLO 辨識 → solver → HUD（主力）|
+| `python main.py --detect` | 即時畫框檢視（測試/校正 YOLO 偵測,不解算）|
 | `python main.py --test` | 測試 HUD 顯示效果（不需要 Solver）|
-| `python main.py --setup` | 執行截圖區域設定嚮導（自動模式前必做）|
-| `python main.py` | 自動截圖識別模式 |
+| `python main.py --setup` | 執行截圖區域設定嚮導（舊自動模式前必做）|
+| `python main.py` | 舊自動截圖識別模式（模板匹配）|
 
 ---
 
-## 自動模式：卡牌模板建立
+## 即時串流模式（`--stream`，主力)
 
-自動識別模式需要 52 張牌的截圖模板，需針對你使用的撲克平台製作。
+讀 OBS 虛擬攝影機畫面 → YOLO 偵測底牌/公牌 → 翻前查圖表 / 翻後接 solver → HUD 疊加。
+
+**為何用 OBS 虛擬相機**：部分客戶端(如 N8)對牌桌視窗開了抗截圖(`WDA_EXCLUDEFROMCAPTURE`)，
+mss/PrintWindow/WGC 一律抓不到。解法 = 把畫面/串流載入 OBS →「啟動虛擬攝影機」→ 本工具讀虛擬相機。
+> 需 **POV 第一視角**畫面才看得到自己底牌(觀戰視角底牌全蓋)。
+
+**流程**：
+1. OBS 載入牌桌畫面/串流 → 右下「啟動虛擬攝影機」。
+2. 準備 YOLO 權重(下方)。`main.py --stream` 會自動找 `runs/n8real_cp/weights/best.pt` 等。
+3. `python main.py --stream` → 各桌浮窗顯示建議。點 HUD 後 `Esc` 結束。
+
+**訓練自己的 YOLO 權重**(真卡才認得真牌)：
+```bash
+# 1) 用 labelImg 標真實截圖(52 類,見 labeling/classes.txt)
+# 2) 真卡 copy-paste 合成訓練集(+ 實機降質增強)
+python -m vision.realdata --labeled <你的標註資料夾>
+# 3) 訓練
+python -m vision.train_yolo --data C:/pokersolver/realset/cp_dataset/data.yaml --name n8real_cp --epochs 80
+```
+細節見 `docs/codemap/vision.md`。**接別套 YOLO / 對接 solver 的介面規格**見 `docs/detect_solver_interface.md`。
+
+---
+
+## 舊自動模式：卡牌模板建立(legacy)
+
+> 舊的「截圖 + 模板匹配」模式;新專案建議改用上面的 `--stream`(YOLO)。
+> 自動識別模式需要 52 張牌的截圖模板，需針對你使用的撲克平台製作。
 
 1. 在你的撲克平台上，等待各種牌出現在牌桌上
 2. 使用截圖工具截取**單張牌**的圖片（約 50×70 像素）
@@ -105,26 +141,32 @@ python main.py --manual
 ## 專案結構
 
 ```
-onlinepoker/
-├── main.py                  # 主程式（--setup / --manual / --test / 自動模式）
+pokersolver/
+├── main.py                  # 主程式（--stream / --detect / --manual / --test / --setup）
 ├── config.yaml.example      # 設定檔範本（複製為 config.yaml 後修改）
-├── requirements.txt
 ├── capture/
-│   ├── screen_capture.py    # 截圖模組
-│   ├── card_recognizer.py   # 卡牌識別（模板匹配）
-│   ├── ocr_reader.py        # OCR 讀取籌碼數字
-│   └── templates/           # 52張牌模板（需自行製作）
-├── game_state/
-│   └── state_manager.py     # 牌局狀態機
+│   ├── virtual_cam.py       # 讀 OBS 虛擬攝影機（繞過抗截圖）
+│   ├── stream_advisor.py    # 串流主流程：YOLO → (翻前圖表/翻後 solver) → HUD
+│   ├── stream_reader.py     # 綠氈分割多桌 + 卡牌辨識
+│   ├── position_detector.py # 混合式位置偵測（盲注 OCR + 按鈕）
+│   ├── ocr_reader.py        # RapidOCR 讀底池/籌碼數字
+│   └── card_recognizer.py   # 舊模板匹配（legacy）
+├── vision/                  # YOLO 卡牌偵測
+│   ├── detect_yolo.py       # CardYOLO：兩階段小英雄牌偵測
+│   ├── realdata.py          # 真卡 copy-paste + 實機降質 合成訓練集
+│   └── train_yolo.py        # ultralytics 訓練
+├── game_state/state_manager.py   # 牌局狀態機
 ├── solver/
 │   ├── config_generator.py  # 產生 TexasSolver 命令
+│   ├── json_runner.py       # state JSON → 當前街道指令 → 求解
+│   ├── preflop_advisor.py   # 翻前 RFI 開牌建議（不呼叫 solver）
+│   ├── multiway_advisor.py  # 多人底池啟發式（勝率+賠率，低信心）
 │   └── texas_solver.py      # Solver subprocess 介面（非同步 + 防 Race Condition）
-├── hud/
-│   ├── overlay.py           # HUD 透明疊加視窗
-│   └── setup_wizard.py      # 截圖區域設定嚮導
-└── utils/
-    ├── poker_utils.py        # 牌型轉換、位置計算、勝率估算
-    └── logger.py
+├── hud/multi_hud.py         # 每桌一個透明浮動 HUD
+├── utils/poker_utils.py     # 牌型轉換、位置、勝率(單挑/多人)估算
+└── docs/
+    ├── codemap/             # 各模組架構/模塊文件
+    └── detect_solver_interface.md   # 偵測→solver 對接規格（給協作者）
 ```
 
 ---
@@ -139,6 +181,9 @@ A: 將 `thread_num` 設為 `1`（預設值），多執行緒在部分 Windows �
 
 **Q: HUD 顯示的策略與我的手牌不符？**  
 A: 確保公牌欄位有輸入至少 3 張牌（Solver 僅支援翻牌後分析），且確認每次分析後只有一個 HUD 視窗在執行。
+
+**Q: 可以解多人底池嗎？**  
+A: TexasSolver 寫死「2 人(heads-up)」，多人(3+)給不了真 GTO 解。本工具在多人時改用「勝率 + 底池賠率」啟發式並**明確標示低信心**(`solver/multiway_advisor.py`)，僅供參考。翻前則用 RFI 圖表(與人數無關)。
 
 **Q: 可以用在 Mac/Linux 上嗎？**  
 A: TexasSolver 目前僅提供 Windows 版執行檔，其他平台需自行從原始碼編譯。
@@ -155,4 +200,6 @@ A: TexasSolver 目前僅提供 Windows 版執行檔，其他平台需自行從�
 ## 致謝
 
 - [TexasSolver](https://github.com/bupticybee/TexasSolver) — 優秀的開源 GTO 求解引擎
-- [EasyOCR](https://github.com/JaidedAI/EasyOCR) — 籌碼數字識別
+- [Ultralytics YOLO](https://github.com/ultralytics/ultralytics) — 卡牌偵測
+- [RapidOCR](https://github.com/RapidAI/RapidOCR) — 底池/籌碼數字識別（輕量,取代 EasyOCR）
+- [eval7](https://github.com/julianandrews/pyeval7) — 勝率估算

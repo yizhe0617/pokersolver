@@ -85,6 +85,40 @@
 
 ---
 
+---
+
+### `solver/preflop_advisor.py`（2026-06 新增）
+
+- **用途**：翻前開牌建議，查 RFI 範圍圖表，不呼叫外部 solver。供 `stream_advisor.py` preflop 分流使用。
+- **關鍵函式**：
+  - `advise_preflop(hero_cards, position, stack_bb)` — 主入口，回傳 strategy dict（格式與 HUD 相容）。
+    - 正規化 `hand_notation(hero_cards[0], hero_cards[1])` → 手牌符號（如 `'64s'`）。
+    - 查 `DEFAULT_RANGES[position]`（重用 `config_generator.DEFAULT_RANGES`）。
+    - 判斷 in_range → raise（`display="開牌 (raise) [符號]"`）或 fold（`display="棄牌 (fold) [符號]"`）。
+    - position=None 或 hero_cards 不足 → 回傳 wait strategy，不 crash。
+  - `is_hand_in_range(notation, range_str)` — O(n) token 比對，去掉 weight 後綴再比較。
+  - `range_pct(range_str)` — 粗估 range 百分比（len(tokens)/169×100）。
+- **回傳格式**：
+  ```python
+  {"actions": [{"action": "raise"/"fold", "frequency": 1.0, "display": "..."}],
+   "ev": None, "position": "BTN", "range_pct": 52.1, "in_range": True}
+  ```
+- **相依**：`solver.config_generator.DEFAULT_RANGES`、`utils.poker_utils.hand_notation`。
+
+### `solver/multiway_advisor.py`（2026-06 新增）
+
+- **用途**：多人底池（3+ 人）**啟發式**建議。TexasSolver 寫死 2 人（heads-up），多人給不了真解，故改用「勝率(vs N 家) + 底池賠率」給**參考**決策。**非 GTO、一律標低信心**。
+- **關鍵函式**：
+  - `advise_multiway(hero, board, n_opponents, pot, to_call, hero_role, iters)` — 主入口。`n_opponents`=對手數（不含 hero）。
+    - `estimate_equity_multiway()` 算勝率 → 乘 `_realization_factor()`（人數越多、OOP 越低）得「實現勝率」當決策依據；顯示仍用原始勝率。
+    - 有 `to_call` → 比 `get_pot_odds()`：差距 >`_MARGIN`(0.08) 給 call、<−0.08 給 fold、之間標「接近·參考」。無 `to_call` → 只給勝率事實。
+    - 回傳含 `confidence="low"`、`multiway=True`、`equity`、`pot_odds`；資訊寫進 `actions[].display`（前綴 `[多人N人·低信心]`），HUD 不需改即可顯示。
+- **誠實邊界**：勝率以隨機對手估（高估）；純賠率忽略後續街道（隱含賠率）；勝率≠實現 EV。僅數學決定性時給明確 fold/call。
+- **相依**：`utils.poker_utils.estimate_equity_multiway`、`get_pot_odds`。
+- **待接線**：`stream_advisor` 後翻分流要接此函式,需先有「活躍人數偵測」+「to_call OCR」（vision 待辦,需實機調校）。目前 postflop 仍全部走單挑 solver。
+
+---
+
 ## 導覽
 - ⬆ 專案總覽：[codemap.md](../../codemap.md)
 - ⬆ 工作根總覽：[codemap.md](../../../codemap.md)

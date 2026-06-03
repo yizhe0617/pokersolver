@@ -16,6 +16,13 @@ import time
 import yaml
 from pathlib import Path
 
+# Windows 終端常為 cp950,輸出 ♠♦ 等字元會 UnicodeEncodeError → 統一改用 UTF-8
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8")
+    except Exception:
+        pass
+
 from utils.logger import setup_logger, logger
 from utils.poker_utils import get_street, estimate_equity_vs_random
 
@@ -469,6 +476,32 @@ def run_detect_mode():
     run(title_key="德扑")
 
 
+def run_stream_mode(advisor: bool = True):
+    """即時串流:OBS 虛擬攝影機 → YOLO 辨識 → (advisor) 接 solver 出 GTO 建議。
+    優先用真卡 copy-paste 模型(n8real_cp);無權重則退回 band 辨識。
+    需先在 OBS 點「啟動虛擬攝影機」。按 q 離開、s 存檔。"""
+    from pathlib import Path
+    # 依序找可用權重(真卡模型優先)
+    candidates = [
+        "C:/pokersolver/runs/n8real_cp/weights/best.pt",
+        "C:/pokersolver/runs/n8real/weights/best.pt",
+        "C:/pokersolver/runs/n8cards/weights/best.pt",
+    ]
+    weights = next((w for w in candidates if Path(w).exists()), None)
+    if weights and advisor:
+        logger.info(f"YOLO+Solver HUD 建議模式 → {weights}")
+        from capture.stream_advisor import run_advisor_hud
+        run_advisor_hud(weights)        # 桌面透明置頂浮窗顯示建議
+    elif weights:
+        logger.info(f"YOLO 偵測模式(無 solver)→ {weights}")
+        from capture.stream_overlay import run_yolo
+        run_yolo(weights)
+    else:
+        logger.info("未找到 YOLO 權重 → 使用 band 辨識(可先訓練 vision.train_yolo)")
+        from capture.stream_overlay import run
+        run()
+
+
 # ──────────────────────────────
 # 主程式入口
 # ──────────────────────────────
@@ -490,6 +523,7 @@ if __name__ == "__main__":
     parser.add_argument("--test",   action="store_true", help="測試 HUD 模式")
     parser.add_argument("--multi",  action="store_true", help="多桌自動模式(主控台 + 每桌 HUD)")
     parser.add_argument("--detect", action="store_true", help="即時偵測畫框(測試辨識,需 N8 開啟)")
+    parser.add_argument("--stream", action="store_true", help="即時串流多桌偵測(OBS 虛擬攝影機)")
     parser.add_argument("--log",    default="INFO", help="日誌級別 (DEBUG/INFO/WARNING)")
     args = parser.parse_args()
 
@@ -518,5 +552,7 @@ if __name__ == "__main__":
         run_multi_mode()
     elif args.detect:
         run_detect_mode()
+    elif args.stream:
+        run_stream_mode()
     else:
         run_auto_mode()

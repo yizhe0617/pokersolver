@@ -208,6 +208,49 @@ def estimate_equity_vs_random(card1: str, card2: str, board: List[str]) -> float
     except Exception:
         return -1.0
 
+
+def estimate_equity_multiway(hero, board, n_opponents: int = 1,
+                             iters: int = 10000) -> float:
+    """蒙地卡羅估「hero vs N 個隨機對手」的攤牌勝率(含平分按人數折算)。
+      - n_opponents=1 等同單挑;人數越多勝率越低(如 AA:vs1≈85% / vs3≈64% / vs5≈49%)。
+      - 對手用「隨機全範圍」→ 對真實會續注的對手偏樂觀(高估),故多人建議須標低信心。
+      - 未安裝 eval7 回 -1.0。
+    hero/board: 牌字串如 'As','Kd'(rank 大寫、花色小寫 shdc)。"""
+    if n_opponents < 1:
+        n_opponents = 1
+    try:
+        import eval7
+        import random as _r
+    except ImportError:
+        return -1.0
+    try:
+        hero_cards = [eval7.Card(c) for c in hero]
+        board_cards = [eval7.Card(c) for c in board] if board else []
+        dead = set(hero) | set(board)
+        deck = [eval7.Card(r + s) for r in "23456789TJQKA" for s in "shdc"
+                if (r + s) not in dead]
+        need = 5 - len(board_cards)
+        draw_n = n_opponents * 2 + need
+        if draw_n > len(deck):
+            return -1.0
+        wins = 0.0
+        for _ in range(iters):
+            sample = _r.sample(deck, draw_n)
+            opp = [sample[2 * i:2 * i + 2] for i in range(n_opponents)]
+            runout = sample[2 * n_opponents:2 * n_opponents + need]
+            full_board = board_cards + runout
+            hs = eval7.evaluate(hero_cards + full_board)
+            opp_scores = [eval7.evaluate(o + full_board) for o in opp]
+            best = max(opp_scores)
+            if hs > best:
+                wins += 1.0
+            elif hs == best:                      # 平手 → 按平分人數折算
+                n_tie = sum(1 for sc in opp_scores if sc == hs)
+                wins += 1.0 / (n_tie + 1)
+        return wins / iters
+    except Exception:
+        return -1.0
+
 # ──────────────────────────────
 # 街道與行動工具
 # ──────────────────────────────

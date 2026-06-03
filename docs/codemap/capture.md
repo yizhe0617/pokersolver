@@ -57,7 +57,82 @@
   - `_parse_chip_amount(text)` — 靜態方法，處理貨幣符號、`k/m/b` 後綴與千位逗號（行 74–107）。
   - `preprocess_for_ocr(img)` — 轉灰階 → 放大 3 倍 → 自適應二值化（`ADAPTIVE_THRESH_GAUSSIAN_C`）→ 轉回 3 通道，改善小字體識別率（行 109–133）。
   - `FallbackOCR.read_number(img)` — 備援實作，呼叫 `pytesseract`，使用 `--psm 7` 單行模式；解析邏輯仍委派給 `OCRReader._parse_chip_amount()`（行 136–154）。
-- **備註**：EasyOCR 初始化耗時（首次約數秒），必須避免在每幀迴圈中重複建立實例；`FallbackOCR` 僅在 EasyOCR 不可用時啟用，準確率較低。
+- **備註**：OCR 引擎現為 **RapidOCR(onnxruntime)**（非 EasyOCR；`read_number` 不再用 allowlist,改由正則濾數字）；初始化耗時(首次約數秒)，必須避免每幀重建實例。新增 `run_ocr_pos(img)`：回傳 `[(text, x_center, y_center), …]`，供卡牌辨識依位置配對點數與花色。
+
+---
+
+## 模塊（實況串流擷取與多桌辨識,2026-06 新增）
+
+> 背景：N8 客戶端對視窗開了抗截圖(`WDA_EXCLUDEFROMCAPTURE`),直接截客戶端視窗一律失敗。
+> 解法:改擷取「實況串流畫面」(OBS 虛擬攝影機),一張畫面可含多桌 → 切割後各自辨識。
+
+### `capture/virtual_cam.py`
+- **用途**：讀取 OBS 虛擬攝影機(或任意攝影機)畫面,作為串流擷取來源;不受視窗最小化/被遮影響。
+- **關鍵**：`VirtualCam(width, height, index, backend=CAP_DSHOW)` — `_find_index()` 掃 0..5 找能讀到非全黑畫面的裝置;`read()` 回傳 BGR ndarray;`ok` 表是否開啟成功。
+
+### `capture/stream_reader.py`
+- **用途**：單張串流畫面 → 多桌辨識(英雄底牌 + 公牌)。
+- **關鍵**：
+  - `segment_tables(frame)` — 綠氈分割各桌 box,以長寬比(1.2–2.6)、尺寸、位置(排除底部綠地板)濾除假桌。
+  - `_read_cards(frame, y0,y1,x0,x1, ocr)` — **辨識配方**:切該帶「頂部點數列」放大 5x 整條 OCR(`run_ocr_pos`)取點數+位置;`_rank_char` 嚴格過濾(只收乾淨單一點數/10,擋底池/計時器);花色取**點數周圍卡背景色**(`n8_detector.suit_from_color`)。
+  - `analyze(frame, ocr)` — 對各桌讀 `BOARD_*`/`HERO_*` 帶,回傳 `[{box, hero:[(label,box)], board:[…]}]`;`draw()` 畫框+牌名。
+- **續調**：公牌 band 校準(常只抓到部分);花色受相鄰紅色 UI 干擾;桌數越多每桌越小越難讀。
+
+### `capture/stream_overlay.py`
+- **用途**：`main.py --stream` 進入點 — 虛擬攝影機 → `analyze` → 畫框即時顯示。
+- **關鍵**：`run(scale, ocr_interval)` — 節流:每 `ocr_interval` 秒重辨識一次,其餘畫面沿用上次結果;按 `q` 離開、`s` 存檔。
+
+---
+
+---
+
+### `capture/position_detector.py`（2026-06 更新）
+
+- **用途**：偵測桌框 crop 中的莊家按鈕（黃色「D」圓形）與盲注文字，並推算 hero 的位置名稱與 IP/OOP 角色。
+- **關鍵函式**：
+  - `detect_dealer_button(img_bgr)` — **主要按鈕偵測函式（改良版）**：HSV 黃/金色遮罩（H=14-35）+ 五道篩選：
+    - 圓形度 ≥ 0.45、長寬比 ≥ 0.45、尺寸比例 1%-6%（短邊）
+    - bbox 短邊 ≥ 12px（排除細窄文字框如「.5 BB」高度=11px）
+    - 中心像素 V ≥ 100（排除半透明文字覆蓋層，中心 V ≈ 40-80）
+    - 綠色桌毯背景核驗（H=50-95 或 130-162，周圍 ≥ 40% 桌毯色）
+    - 回傳 `{bbox, cx, cy, circularity}` 或 None。
+  - `detect_button(img_bgr)` — 向後相容包裝，等同呼叫 `detect_dealer_button()`。
+  - `estimate_hero_role(img_bgr, hero_region, board_region, button)` — 幾何判斷 ip/oop（heads-up / 固定下方版型）。
+  - `estimate_position_6max(crop, button)` — 純按鈕幾何的 6-max 座位映射（舊版邏輯，可靠度較低）。
+    - 6 個比例錨點 `_SEAT_ANCHORS_6MAX`（hero=bottom-center），找最近錨點 → offset → 查 `_OFFSET_TO_POSITION`（BTN/SB/BB/UTG/HJ/CO）。
+    - button=None 時 fallback 到幾何判斷 → `'ip'`。回傳 `(hero_role, position_name)`，不 crash。
+  - **`_parse_blind_value(text)`** — 解析盲注文字（'0.5 BB'/'1 BB' 等）為浮點數。
+  - **`_find_blind_seats(crop, ocr, debug)`** — OCR 找桌面 '0.5 BB'（SB）與 '1 BB'（BB）籌碼文字，
+    換算比例座標後對最近的 `_SEAT_ANCHORS_6MAX` 映射；SB/BB 交叉確認（距離小者優先）。
+    回傳 `(sb_seat, bb_seat, sb_info, bb_info)`。
+  - **`estimate_position_hybrid(crop, ocr, button, debug)`** — **混合式偵測（主要 API）**：
+    - 盲注 OCR（主）：找到 BB → `(0 - bb_seat) % 6` → 查 `_HERO_BB_OFFSET_TO_POSITION`（BB/UTG/HJ/CO/BTN/SB）。
+    - 按鈕交叉確認（輔）：btn_seat == expected_btn → confidence='high'；不一致以盲注為準 → 'medium'。
+    - Fallback：盲注失敗 → `estimate_position_6max` → confidence='low'。
+    - 回傳 `(hero_role, position_name, confidence)`。
+- **可靠度**：
+  - 盲注 OCR（翻前無人加注）：左桌 pos_table0 實測 PASS（confidence=high）；
+    加注後或翻後籌碼收走則讀不到，自動 fallback confidence=low（誠實回報）。
+  - 純按鈕幾何：單桌截圖 85%（213/250）；串流 crop 70-85%（依壓縮品質）；confidence=low。
+- **測試**：`_debug/test_dealer_button.py`（17 項，ALL PASS）；`_debug/test_hybrid_position.py`（混合式驗證）。
+
+---
+
+### `capture/stream_advisor.py`（2026-06 更新）
+
+- **用途**：OBS 虛擬攝影機 → YOLO 兩階段偵測 → 翻前/翻後分流 → HUD 即時建議。
+- **位置偵測（混合式）**：呼叫 `estimate_position_hybrid(crop, ocr, button=btn)`：
+  - 盲注 OCR 讀到 → 高/中信心位置（翻前才有效）。
+  - 盲注讀不到 → fallback 按鈕幾何 → confidence='low'。
+- **翻前/翻後分流**：
+  - preflop（board 空 + 2 手牌）→ `advise_preflop()` 查圖表 + 位置名稱 → HUD，不呼叫 solver。
+    - 低信心時傳 `pos_name=None`；strategy 加 `pos_uncertain=True` 提示 HUD 顯示「位置不確定」。
+  - postflop（board≥3 + 2 手牌）→ OCR 讀 pot/stack → `_build_state` → solver。
+    - 低信心時 fallback 幾何 `hero_role_pf`（不阻塞求解，誠實處理）。
+- **OCR 函式**：`_read_pot_ocr(crop)` / `_read_stack_ocr(crop)`，三層 fallback。
+- **OCR 單例**：`_get_ocr()` 延遲初始化，啟動時背景暖機，不阻塞主流程。
+- **state 欄位**：`position`、`pot_source`、`range_pct`；**新增** `pos_confidence`（'high'/'medium'/'low'）。
+- `run_advisor`（非 HUD 舊模式）完全不動。
 
 ---
 

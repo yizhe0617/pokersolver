@@ -51,6 +51,24 @@ class OCRReader:
                 return 0
         return [item[1] for item in sorted(result, key=_left_x)]
 
+    def run_ocr_pos(self, img: np.ndarray):
+        """執行 OCR,回傳 [(text, x_center, y_center), ...](原圖像素座標)。
+        供卡牌辨識用:取得每段文字的位置以配對點數與花色。"""
+        reader = self._get_reader()
+        result, _elapse = reader(img)
+        if not result:
+            return []
+        out = []
+        for item in result:
+            box, text = item[0], item[1]
+            try:
+                xs = [pt[0] for pt in box]
+                ys = [pt[1] for pt in box]
+                out.append((text, sum(xs) / len(xs), sum(ys) / len(ys)))
+            except Exception:
+                continue
+        return out
+
     def read_number(self, img: np.ndarray) -> Optional[float]:
         """
         從圖片讀取數字（籌碼/底池）
@@ -100,8 +118,11 @@ class OCRReader:
             return None
         text = text.strip().lower().replace('，', ',')
 
-        # "BB"(大盲)單位:直接取其中數字,不套倍率(注意不可誤判成十億 'b')
+        # "BB"(大盲)單位:取「緊鄰 bb 前」的數字(避免抓到玩家名裡的數字,如 GambleDuke0704)
         if 'bb' in text:
+            m = re.search(r'(\d[\d,]*\.?\d*)\s*bb', text)   # 優先:X BB 的 X
+            if m:
+                return float(m.group(1).replace(',', ''))
             m = re.search(r'\d[\d,]*\.?\d*', text)
             return float(m.group().replace(',', '')) if m else None
 

@@ -29,7 +29,8 @@
   - `is_in_position(hero_pos, villain_pos)` (L129) — 判斷 hero 是否相對 villain 佔位（IP）。
   - `get_pot_odds(call_amount, pot_size)` (L139) — 計算底池賠率，回傳需要的最低勝率（0–1 浮點數）。
   - `hand_strength_category(card1, card2)` (L169) — 快速手牌分類，回傳 `'premium'`、`'strong'`、`'playable'`、`'marginal'`，不依賴 `eval7`。
-  - `estimate_equity_vs_random(card1, card2, board)` (L186) — 呼叫 `eval7` 估算對隨機對手的精確勝率；`eval7` 未安裝或發生例外時回傳 `-1.0`。
+  - `estimate_equity_vs_random(card1, card2, board)` (L186) — 呼叫 `eval7` 估算對單一隨機對手（單挑）的精確勝率；`eval7` 未安裝或發生例外時回傳 `-1.0`。
+  - `estimate_equity_multiway(hero, board, n_opponents=1, iters=10000)` — 蒙地卡羅估「hero vs N 個隨機對手」攤牌勝率（含平分按人數折算）；多人底池建議用（`solver/multiway_advisor`）。對手用隨機全範圍 → 偏樂觀，故須標低信心。未裝 `eval7` 回 `-1.0`。
   - `get_street(board)` (L207) — 依公牌數量（0/3/4/5）判斷當前街道字串。
   - `format_amount(amount, big_blind)` (L221) — 將籌碼量格式化為 BB 單位字串。
   - `parse_action_string(action)` (L228) — 解析行動字串（如 `'raise 150'`），回傳 `(action_type, amount)` tuple。

@@ -352,16 +352,22 @@ class MultiHudManager:
         eff_stack:  float = float(state.get("effective_stack", 0.0))
         hero_role:  str   = state.get("hero_role", "")
 
+        # 位置名稱優先顯示（若有），fallback 到 hero_role
+        position:   str   = state.get("position", "")
+        pos_label        = position if position else (hero_role or "--")
+
         # 手牌字串（無花色符號轉換，保持原始格式如 'As','Kh'）
         hand_str = " ".join(hero_cards) if hero_cards else "--"
-        entry.lbl_hand.config(text=f"手牌: {hand_str}  位置: {hero_role or '--'}")
+        entry.lbl_hand.config(text=f"手牌: {hand_str}  位置: {pos_label}")
 
         # 公牌字串
         board_str = " ".join(c for c in board if c) if board else "preflop"
         entry.lbl_board.config(text=f"公牌: {board_str}")
 
-        # 底池/有效籌碼
-        entry.lbl_pot.config(text=f"底池: {pot:.1f}  有效籌碼: {eff_stack:.0f}")
+        # 底池/有效籌碼（加括號標示資料來源：[OCR] / [預設]）
+        pot_source: str = state.get("pot_source", "default")
+        src_tag         = "[OCR]" if pot_source == "ocr" else "[預設]"
+        entry.lbl_pot.config(text=f"底池: {pot:.1f} {src_tag}  籌碼: {eff_stack:.0f}")
 
         # ── 策略更新 ─────────────────────────
         if strategy is None:

@@ -22,6 +22,11 @@ config.yaml
 TexasSolver-v0.2.0-Windows/
 TexasSolver*/
 
+# YOLO / 模型權重（基礎模型自行下載；訓練權重在 repo 外的 runs/）
+*.pt
+*.onnx
+*.pkl
+
 # 求解結果與日誌（執行時產生）
 solver_runs/
 logs/
