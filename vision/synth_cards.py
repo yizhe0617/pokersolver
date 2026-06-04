@@ -13,7 +13,11 @@ from PIL import Image, ImageDraw, ImageFont
 
 RANKS = "23456789TJQKA"
 SUITS = "shdc"
-CLASSES = [r + s for r in RANKS for s in SUITS]   # 52,index 即 class id
+# 52 張牌 + 卡背(back,index 52)= 53 類。
+# 'back' = 一位對手「還在牌局」的整副蓋牌(**兩張卡背一起框成一個物件**):
+#   - 1 個 back 偵測 = 1 位對手 → 直接數框=對手數(免配對群聚)。
+#   - 雙卡圖案比單張更獨特 → 不易與桌邊/國旗等「單塊紅」混淆(色/模板自動法踩過此雷)。
+CLASSES = [r + s for r in RANKS for s in SUITS] + ["back"]   # 53,index 即 class id
 CLASS_TO_ID = {c: i for i, c in enumerate(CLASSES)}
 
 # N8 彩底(BGR)— 由真實截圖取色校正(較不飽和;合成時再加顏色抖動做域隨機化)

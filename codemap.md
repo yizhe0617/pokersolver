@@ -47,9 +47,11 @@ utils:被各層共用(牌型轉換、位置、勝率、log)
 | 常駐求解器 | `solver/persistent_solver.py` | 字典載一次、進程常駐重用 |
 | JSON 求解 | `solver/json_runner.py` | GameState JSON → 當前街道指令 → 求解 |
 | **翻前圖表建議** | `solver/preflop_advisor.py` | 翻前 RFI 開牌建議（查 DEFAULT_RANGES，不呼叫 solver）;`advise_preflop(hero_cards, position, stack_bb)` |
-| **多人底池建議** | `solver/multiway_advisor.py` | 3+ 人啟發式（勝率 vs N 家 + 底池賠率，**非 GTO·低信心**）;`advise_multiway(...)`。solver 僅單挑,多人替代方案。待接線(需活躍人數+to_call 偵測) |
+| **多人底池建議** | `solver/multiway_advisor.py` | 3+ 人啟發式（勝率 vs N 家 + 底池賠率，**非 GTO·低信心**）;`advise_multiway(...)`。**已接 stream_advisor**(對手≥2 觸發);活躍人數由 YOLO `back`(cp4),to_call 由 table_state |
+| **桌面狀態偵測** | `capture/table_state.py` | `read_to_call()`(動作按鈕讀跟注額,已接 multiway)。`count_active_opponents()`(色法數人)**已棄用**——改用 `CardYOLO.count_opponents()`(YOLO `back`,穩健) |
 | 每桌 HUD | `hud/multi_hud.py` | 單 root + 每桌 Toplevel 浮動 HUD |
-| 主控台 | `ui/control_panel.py` | Start/Stop + 各桌總覽 dashboard |
+| 主控台 | `ui/control_panel.py` | Start/Stop + 各桌總覽 dashboard(舊 --multi 模式) |
+| **Solver 主控面板** | `ui/solver_panel.py` | `--stream` HUD 用;即時調 CPU solver 收斂度(accuracy/迭代/執行緒)、引擎選擇(CPU live / GPU 離線禁用)。改 `solver_cfg`,solver_worker 每次解前讀 |
 | 即時畫框工具 | `capture/detect_overlay.py` | 抓視窗→偵測→畫框顯示(`main.py --detect`,測試/校正用) |
 | **實況串流擷取** | `capture/virtual_cam.py` | 讀 OBS 虛擬攝影機(繞過抗截圖,輸出乾淨 1440p) |
 | **單畫面多桌辨識** | `capture/stream_reader.py` | 綠氈分割多桌 → 英雄/公牌辨識(頂列OCR點數 + 卡背景色花色) |

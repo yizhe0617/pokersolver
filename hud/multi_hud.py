@@ -352,13 +352,19 @@ class MultiHudManager:
         eff_stack:  float = float(state.get("effective_stack", 0.0))
         hero_role:  str   = state.get("hero_role", "")
 
-        # 位置名稱優先顯示（若有），fallback 到 hero_role
+        # 位置名稱優先顯示（若有），fallback 到 hero_role；低信心標「?」(誠實)
         position:   str   = state.get("position", "")
         pos_label        = position if position else (hero_role or "--")
+        if state.get("pos_confidence") == "low":
+            pos_label += "?"
+
+        # 對手數（YOLO 卡背偵測;None=未偵測）
+        n_opp = state.get("n_opponents")
+        opp_str = f"  對手:{n_opp}" if n_opp is not None else ""
 
         # 手牌字串（無花色符號轉換，保持原始格式如 'As','Kh'）
         hand_str = " ".join(hero_cards) if hero_cards else "--"
-        entry.lbl_hand.config(text=f"手牌: {hand_str}  位置: {pos_label}")
+        entry.lbl_hand.config(text=f"手牌: {hand_str}  位置: {pos_label}{opp_str}")
 
         # 公牌字串
         board_str = " ".join(c for c in board if c) if board else "preflop"

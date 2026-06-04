@@ -21,7 +21,7 @@ synth_cards(52 卡) ─→ synth_dataset(貼圖+標註) ─→ train_yolo(GPU) �
 
 ### `vision/synth_cards.py`
 - **用途**:合成 N8「彩底白字」52 張卡(♠暗/♥紅/♦藍/♣綠 + 白色點數/花色)。
-- **關鍵**:`make_card(rank, suit, w, h)` → `(bgr, alpha)`(圓角卡 + 左上角點數/pip + 中央大點數);`CLASSES`(52 類固定順序,index=class id);`sheet()` 拼貼圖供肉眼比對。
+- **關鍵**:`make_card(rank, suit, w, h)` → `(bgr, alpha)`(圓角卡 + 左上角點數/pip + 中央大點數);`CLASSES`(**53 類**:52 張牌 + `back`(index 52,對手紅色蓋牌,供 multiway 數人);index=class id);`sheet()` 拼貼圖供肉眼比對。`back` 僅由真卡裁切(realdata),不合成渲染。
 
 ### `vision/synth_dataset.py`
 - **用途**:合成 YOLO 訓練集(免手工標註)。
@@ -52,6 +52,7 @@ synth_cards(52 卡) ─→ synth_dataset(貼圖+標註) ─→ train_yolo(GPU) �
 - **用途**:執行期推論;含全圖模式、SAHI 切片模式、兩階段模式(主線)。
 - **關鍵函式**:
   - `CardYOLO(weights, conf, imgsz).detect(frame)` → `[(label, conf, (x,y,w,h))]`
+  - `CardYOLO.count_opponents(table_bgr, conf=0.45, imgsz=1920)` → `(對手數, [confs])`：數 `back` 框(對手蓋牌對)供 multiway 判活躍人數;**需 53 類權重(cp4+)**,無 back 類別回 0(向後相容);back 對較大但 imgsz=1280 仍漏,故用 1920。
   - `CardYOLO.detect_tables_two_stage(frame, ...)` — **【主線 API】兩階段小英雄牌偵測**:Stage1 imgsz=1280 全桌推論得 board + 偶有 hero;Stage2a canvas 精辨 hero 框;Stage2b 向左一個卡寬推斷第二張 hero。`hero_bw_min=40` 過濾邊緣細條雜訊;`pass1_conf=0.20`/`hero_conf_min=0.30`/`pair_trigger_conf=0.55`。格式同 detect_tables(box/hero/board)。
   - `CardYOLO.detect_tables(frame)` — **【Fallback】** 逐桌裁切後以 imgsz 單次推論;ry 閾值已修正為 `0.32≤ry<0.62`(hero)、`0.08≤ry<0.32`(board),修正原 0.60 門檻過高漏偵實際 ry≈0.41 的英雄牌。
   - `CardYOLO.detect_tables_sahi(frame, tile_size=416, overlap=0.5, sahi_conf=0.35, sahi_imgsz=640, hero_ry=0.45)` — **【備用】SAHI 版本**。

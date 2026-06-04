@@ -124,15 +124,26 @@
 - **位置偵測（混合式）**：呼叫 `estimate_position_hybrid(crop, ocr, button=btn)`：
   - 盲注 OCR 讀到 → 高/中信心位置（翻前才有效）。
   - 盲注讀不到 → fallback 按鈕幾何 → confidence='low'。
+  - **位置快取 `pos_cache`(per 牌桌 ti)**:偵到 high/medium 即快取;同一手牌(`tuple(hero)` 相同)後續變 low(盲注入底池讀不到)→ **沿用快取位置**;hero 牌變(新一手)清快取;hero 空不動。修正「單挑盲注消失→位置中途亂跳」。
 - **翻前/翻後分流**：
   - preflop（board 空 + 2 手牌）→ `advise_preflop()` 查圖表 + 位置名稱 → HUD，不呼叫 solver。
     - 低信心時傳 `pos_name=None`；strategy 加 `pos_uncertain=True` 提示 HUD 顯示「位置不確定」。
-  - postflop（board≥3 + 2 手牌）→ OCR 讀 pot/stack → `_build_state` → solver。
-    - 低信心時 fallback 幾何 `hero_role_pf`（不阻塞求解，誠實處理）。
+    - **多人翻前**:`count_opponents()`(快取 key=`(hero,())`)≥2 → action display 加 `[多人N人]` 前綴(前綴在 pos_uncertain 拷貝前,不改 RFI);state 帶 `n_opponents`。
+  - postflop（board≥3 + 2 手牌）→ OCR 讀 pot/stack →「數對手 → 多人/單挑分流」：
+    - `det.count_opponents()` 數卡背(快取 per `(hero,board)` spot 避免每幀重跑 1920 推論)。
+    - **≥2 對手(3+人)→ `advise_multiway()`**(勝率+底池賠率,低信心,不進 solver);`to_call` 由 `table_state.read_to_call()`(失敗 None,只顯勝率)。state 帶 `n_opponents`。
+    - **否則單挑 → 既有 `_build_state` → solver**(路徑不變)。低信心時 fallback 幾何 `hero_role_pf`。
 - **OCR 函式**：`_read_pot_ocr(crop)` / `_read_stack_ocr(crop)`，三層 fallback。
 - **OCR 單例**：`_get_ocr()` 延遲初始化，啟動時背景暖機，不阻塞主流程。
 - **state 欄位**：`position`、`pot_source`、`range_pct`；**新增** `pos_confidence`（'high'/'medium'/'low'）。
 - `run_advisor`（非 HUD 舊模式）完全不動。
+
+### `capture/table_state.py`（2026-06 新增，groundwork）
+
+- **用途**：多人底池啟發式所需的 ① 活躍對手數 ② to_call。
+- **`count_active_opponents(table_bgr, hero_cx_frac)`**：`_card_back_mask()` 抓栗紅卡背 → 形狀過濾 → 鄰近群聚成座位 → 回 `(對手數, 'low')`。
+- **`read_to_call(frame, table_box, ocr)`**：OCR 桌底「動作按鈕列」。**ROI 收窄 y0=1.00h**(排除上方 hero 籌碼條,其數字也帶 BB=先前誤讀 143.4 主因);`_ocr_action_strip()` 以紅色 mask 定位按鈕列 y 範圍過濾 token;`check`→0、`Call X`→近 call 之金額、後備「Fold 右側第一金額=跟注額」、strip 空放寬 0.94h 重試。回 `(to_call|0|None, note)`。
+- **⚠ 現況**：靜態圖驗證**不夠準**——對手數過數(國旗/紅 UI 誤判)、to_call 抓到籌碼。**穩健版改用 YOLO `back` 類別**(檔尾 TODO);本檔色偵測暫當自動標註器。**未接 stream_advisor**。
 
 ---
 

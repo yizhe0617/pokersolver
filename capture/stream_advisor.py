@@ -269,14 +269,27 @@ def run_advisor_hud(weights: str, conf: float = 0.45):
         detect_button, estimate_position_6max, estimate_position_hybrid,
     )
     from solver.preflop_advisor import advise_preflop
+    from solver.multiway_advisor import advise_multiway
+    from capture.table_state import read_to_call
 
     cfg_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), "config.yaml")
     try:
-        solver_exe = (yaml.safe_load(open(cfg_path, encoding="utf-8")) or {}).get("solver", {}).get("executable", "")
+        _scfg = (yaml.safe_load(open(cfg_path, encoding="utf-8")) or {}).get("solver", {})
+        solver_exe = _scfg.get("executable", "")
     except Exception:
-        solver_exe = ""
+        _scfg, solver_exe = {}, ""
     if not solver_exe or not os.path.exists(solver_exe):
         print("✗ config.yaml 的 solver.executable 無效"); return
+    # 可即時調整的 solver 設定(主控面板改它,solver_worker 每次解前讀)。
+    # GPU 版(TexasSolverGPU)閉源 GUI 無 CLI → 不可 live 驅動,engine 僅 'cpu'。
+    solver_cfg = {
+        "engine":        "cpu",
+        "accuracy":      float(_scfg.get("accuracy", 0.5)),
+        "max_iteration": int(_scfg.get("iterations", 30)),
+        "threads":       int(_scfg.get("thread_num", 1)),
+        "bet_sizes":     tuple(_scfg.get("bet_sizes", [50, 75])),
+        "raise_sizes":   tuple(_scfg.get("raise_sizes", [60])),
+    }
 
     cam = VirtualCam()
     if not cam.ok:
@@ -291,6 +304,7 @@ def run_advisor_hud(weights: str, conf: float = 0.45):
     solve_q = queue.Queue()
     stop = {"v": False}
     latest = {}            # tkey -> (rect, state, strategy)
+    table_seen = {}        # tkey -> 最後偵測到的時間;pump 用來移除消失的桌(動態多桌)
 
     def solver_worker():
         runner = PersistentSolverRunner(solver_exe, timeout=90)
@@ -300,7 +314,13 @@ def run_advisor_hud(weights: str, conf: float = 0.45):
             except queue.Empty:
                 continue
             try:
-                res = solve_state(state, runner)
+                # 每次解前讀主控面板的即時設定(收斂度/執行緒/下注尺寸)
+                res = solve_state(state, runner,
+                                  max_iteration=solver_cfg["max_iteration"],
+                                  accuracy=solver_cfg["accuracy"],
+                                  threads=solver_cfg["threads"],
+                                  bet_sizes=solver_cfg["bet_sizes"],
+                                  raise_sizes=solver_cfg["raise_sizes"])
                 advice[spot] = _strategy_for_hud(res) if res.success else {
                     "actions": [{"action": "err", "frequency": 0.0, "display": "求解失敗"}]}
             except Exception as e:
@@ -308,7 +328,10 @@ def run_advisor_hud(weights: str, conf: float = 0.45):
                 advice[spot] = {"actions": [{"action": "err", "frequency": 0.0, "display": "求解錯誤"}]}
 
     def capture_worker():
-        seen = {}
+        seen = {}         # tkey → 卡牌去抖累積
+        backs_seen = {}   # (hero,board) → 對手數,快取避免每幀重跑 1920 推論
+        pos_cache = {}    # tkey → {hero_key,hero_role,pos_name,confidence};一手內快取上次有效位置
+        slots = {}        # tkey → HUD 視窗槽位(穩定配置)
         last_log = 0.0
         while not stop["v"]:
             try:
@@ -326,22 +349,30 @@ def run_advisor_hud(weights: str, conf: float = 0.45):
                 time.sleep(0.2)
                 continue
 
-            for ti, t in enumerate(tables):
+            for t in tables:
+                # ── 穩定位置 key(桌數/順序變動也不亂)+ HUD 槽位(動態多桌)──
+                bx, by, bw, bh = t["box"]
+                tkey = f"t_{(bx + bw // 2) // 250}_{(by + bh // 2) // 250}"
+                table_seen[tkey] = now
+                if tkey not in slots:
+                    used = set(slots.values())
+                    slots[tkey] = next(i for i in range(16) if i not in used)
+                rect = (60, 60 + slots[tkey] * 240, 300, 220)
+
                 # ── 去抖 ──────────────────────────────────────────────────
-                s = seen.setdefault(ti, {})
+                s = seen.setdefault(tkey, {})
                 for c in _dedupe(t["hero"]):
                     s[c] = (now, "hero")
                 for c in _dedupe(t["board"]):
                     s[c] = (now, "board")
-                s = {c: v for c, v in s.items() if now - v[0] <= 2.0}
-                seen[ti] = s
+                # 去抖窗:板牌一手內穩定(只增不減)→ 放長 5s 防間歇性漏偵;英雄牌 2s(棄牌變化快)
+                s = {c: v for c, v in s.items()
+                     if now - v[0] <= (5.0 if v[1] == "board" else 2.0)}
+                seen[tkey] = s
                 hero  = sorted([c for c, (tm, r) in s.items() if r == "hero"])
                 board = sorted([c for c, (tm, r) in s.items() if r == "board"])
-                tkey  = f"t{ti}"
-                rect  = (60, 60 + ti * 240, 300, 220)
 
                 # ── ① 位置偵測（混合式：盲注為主+按鈕為輔）────────────
-                bx, by, bw, bh = t["box"]
                 pos_confidence = "low"
                 try:
                     crop = frame[by:by + bh, bx:bx + bw]
@@ -358,12 +389,40 @@ def run_advisor_hud(weights: str, conf: float = 0.45):
                     logger.debug("位置偵測失敗: %s", e)
                     hero_role, pos_name, pos_confidence = "ip", None, "low"
 
+                # ── 位置快取:盲注入底池後 OCR 讀不到 → 沿用同一手牌上次有效(high/medium)位置 ──
+                hero_key_now = tuple(hero)
+                pc = pos_cache.get(tkey)
+                if pos_confidence in ("high", "medium"):
+                    pos_cache[tkey] = {"hero_key": hero_key_now, "hero_role": hero_role,
+                                       "pos_name": pos_name, "confidence": pos_confidence}
+                elif pos_confidence == "low" and pc is not None:
+                    if hero_key_now and pc["hero_key"] == hero_key_now:
+                        hero_role, pos_name, pos_confidence = (
+                            pc["hero_role"], pc["pos_name"], pc["confidence"])  # 同手牌→沿用
+                    elif hero_key_now and pc["hero_key"] != hero_key_now:
+                        del pos_cache[tkey]                                     # 新一手→清快取
+                    # hero 暫時偵測不到(空)→ 不動快取
+
                 # ── ② preflop 分流 ─────────────────────────────────────
                 if len(hero) == 2 and len(board) == 0:
                     # 翻前：查圖表，不呼叫 solver
                     # 低信心時傳 None pos_name，讓 advise_preflop 顯示「位置不確定」
                     effective_pos = pos_name if pos_confidence != "low" else None
                     strategy = advise_preflop(hero, effective_pos, _DEFAULT_STACK)
+                    # 多人翻前:數對手(卡背,快取 key 含空 board);≥2 對手→建議加「多人N人」前綴(不改 RFI)
+                    bkey_pf = (tuple(hero), ())
+                    if bkey_pf not in backs_seen:
+                        try:
+                            backs_seen[bkey_pf] = det.count_opponents(frame[by:by + bh, bx:bx + bw])[0]
+                        except Exception:
+                            backs_seen[bkey_pf] = 0
+                    n_opp_pf = backs_seen[bkey_pf]
+                    if n_opp_pf >= 2:
+                        strategy = dict(strategy)
+                        strategy["actions"] = [
+                            dict(a, display=f"[對手{n_opp_pf}人] " + (a.get("display") or ""))
+                            for a in strategy.get("actions", [])]
+                        strategy["n_opponents"] = n_opp_pf
                     if pos_confidence == "low":
                         # 在 strategy 中加入位置不確定的提示
                         strategy = dict(strategy)
@@ -378,6 +437,7 @@ def run_advisor_hud(weights: str, conf: float = 0.45):
                         "position":        pos_name or "",
                         "range_pct":       strategy.get("range_pct", 0.0),
                         "pos_confidence":  pos_confidence,
+                        "n_opponents":     n_opp_pf,
                     }
                     latest[tkey] = (rect, state, strategy)
 
@@ -399,26 +459,54 @@ def run_advisor_hud(weights: str, conf: float = 0.45):
                     else:
                         hero_role_pf = hero_role
 
-                    spot = (tuple(hero), tuple(board))
-                    if spot not in advice:
-                        advice[spot] = None   # 佔位：計算中
-                        state_for_solver = _build_state(
-                            hero, board, hero_role_pf, pot_bb, stack_bb, pos_name or "")
-                        state_for_solver["pot_source"] = pot_src
-                        solve_q.put((spot, state_for_solver))
-                    # 組 state（供 HUD 顯示）
-                    state = {
-                        "hero_cards":      hero,
-                        "board":           board,
-                        "pot":             pot_bb,
-                        "pot_source":      pot_src,
-                        "effective_stack": stack_bb,
-                        "hero_role":       hero_role_pf,
-                        "position":        pos_name or "",
-                        "range_pct":       0.0,
-                        "pos_confidence":  pos_confidence,
-                    }
-                    latest[tkey] = (rect, state, advice.get(spot))   # None=計算中
+                    # 數對手(卡背,快取 per spot);≥2 對手(3+人)→ 多人啟發式,否則單挑 solver
+                    bkey = (tuple(hero), tuple(board))
+                    if bkey not in backs_seen:
+                        try:
+                            backs_seen[bkey] = det.count_opponents(frame[by:by + bh, bx:bx + bw])[0]
+                        except Exception:
+                            backs_seen[bkey] = 0
+                    n_opp = backs_seen[bkey]
+
+                    if n_opp >= 2:
+                        # ── 多人:勝率+底池賠率啟發式(非 GTO,低信心),不進 solver ──
+                        spot = (tuple(hero), tuple(board), n_opp)
+                        if spot not in advice:
+                            try:
+                                to_call, _ = read_to_call(frame, t["box"], _get_ocr())
+                            except Exception:
+                                to_call = None
+                            advice[spot] = advise_multiway(
+                                hero, board, n_opp, pot_bb, to_call, hero_role_pf)
+                        state = {
+                            "hero_cards": hero, "board": board, "pot": pot_bb,
+                            "pot_source": pot_src, "effective_stack": stack_bb,
+                            "hero_role": hero_role_pf, "position": pos_name or "",
+                            "range_pct": 0.0, "pos_confidence": "low", "n_opponents": n_opp,
+                        }
+                        latest[tkey] = (rect, state, advice[spot])
+                    else:
+                        # ── 單挑:既有 solver 路徑 ──
+                        spot = (tuple(hero), tuple(board))
+                        if spot not in advice:
+                            advice[spot] = None   # 佔位：計算中
+                            state_for_solver = _build_state(
+                                hero, board, hero_role_pf, pot_bb, stack_bb, pos_name or "")
+                            state_for_solver["pot_source"] = pot_src
+                            solve_q.put((spot, state_for_solver))
+                        state = {
+                            "hero_cards":      hero,
+                            "board":           board,
+                            "pot":             pot_bb,
+                            "pot_source":      pot_src,
+                            "effective_stack": stack_bb,
+                            "hero_role":       hero_role_pf,
+                            "position":        pos_name or "",
+                            "range_pct":       0.0,
+                            "pos_confidence":  pos_confidence,
+                            "n_opponents":     n_opp,
+                        }
+                        latest[tkey] = (rect, state, advice.get(spot))   # None=計算中
 
                 # ── ④ 等待中 ───────────────────────────────────────────
                 else:
@@ -437,10 +525,24 @@ def run_advisor_hud(weights: str, conf: float = 0.45):
                     }
                     latest[tkey] = (rect, state, strategy)
 
+            # ── 動態多桌:消失 >4s 的桌 → 移除 HUD + 清各快取/槽位 ──
+            for k in list(slots.keys()):
+                if now - table_seen.get(k, 0) > 4.0:
+                    hud.remove(k)                       # 主執行緒銷毀(after(0),執行緒安全)
+                    for d in (slots, seen, pos_cache, latest, table_seen):
+                        d.pop(k, None)
+
             time.sleep(0.03)
 
     threading.Thread(target=solver_worker, daemon=True).start()
     threading.Thread(target=capture_worker, daemon=True).start()
+
+    # 主控面板(收斂度/執行緒/引擎選擇),即時改 solver_cfg → solver_worker 下次解套用
+    try:
+        from ui.solver_panel import SolverControlPanel
+        SolverControlPanel(hud.root, solver_cfg)
+    except Exception as e:
+        logger.warning("主控面板建立失敗(不影響 HUD): %s", e)
 
     def pump():
         """主執行緒:把背景緒算好的 latest 套用到 HUD(ensure+更新),並檢查結束。"""

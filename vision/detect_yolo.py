@@ -79,6 +79,29 @@ class CardYOLO:
             out.append((names[int(b.cls[0])], float(b.conf[0]), (x1, y1, x2 - x1, y2 - y1)))
         return out
 
+    def count_opponents(self, table_bgr: np.ndarray, conf: float = 0.45,
+                        imgsz: int = 1920, exclude_hero: bool = True) -> Tuple[int, list]:
+        """數對手「卡背對」(class 'back')→ 回 (對手數, [confidences])。
+        供 multiway 判斷活躍人數。back(成對)比單牌大,需 imgsz≥1920 才偵得到(1280 全漏)。
+        模型須為含 'back' 類別的 53 類權重(cp4+)。
+        exclude_hero:排除底部中央(hero 自己的明牌偶被誤判成 back),避免 opp 多算。"""
+        if "back" not in getattr(self.model, "names", {}).values():
+            return 0, []
+        H, W = table_bgr.shape[:2]
+        r = self.model.predict(table_bgr, conf=conf, imgsz=imgsz, device=0, verbose=False)[0]
+        names = r.names
+        confs = []
+        for b in r.boxes:
+            if names[int(b.cls[0])] != "back":
+                continue
+            if exclude_hero:
+                x1, y1, x2, y2 = b.xyxy[0].tolist()
+                cx, cy = (x1 + x2) / 2 / W, (y1 + y2) / 2 / H
+                if cy > 0.70 and 0.30 < cx < 0.70:   # hero 區(底部中央 face-up)→ 不算對手
+                    continue
+            confs.append(float(b.conf[0]))
+        return len(confs), confs
+
     def _detect_sahi_on_crop(
         self,
         crop: np.ndarray,
@@ -337,6 +360,8 @@ class CardYOLO:
                 bh_px = y2b - y1b
                 bw_px = x2b - x1b
 
+                if label == "back":      # 對手卡背由 count_opponents 處理,不當公牌/英雄牌
+                    continue
                 if ry < 0.05 or ry > 0.95:
                     continue
                 if ry >= hero_ry:
@@ -364,12 +389,12 @@ class CardYOLO:
                 canvas_res = self._canvas_detect_patch(
                     patch, self.model, canvas_size, canvas_imgsz, canvas_conf
                 )
-                if canvas_res:
+                if canvas_res and canvas_res[0][0] != "back":
                     label_use, conf_use = canvas_res[0]
                 else:
                     label_use, conf_use = hc["label"], hc["conf"]
 
-                if label_use not in seen_labels:
+                if label_use != "back" and label_use not in seen_labels:
                     hero_final.append({
                         "label": label_use, "cx": hc["cx"], "conf": conf_use,
                         "y1": hc["y1"], "y2": hc["y2"], "bw": hc["bw"], "bh": hc["bh"],
@@ -401,7 +426,7 @@ class CardYOLO:
                 )
                 if canvas_pair:
                     best_label, best_conf = max(canvas_pair, key=lambda t: t[1])
-                    if best_label not in seen_labels:
+                    if best_label != "back" and best_label not in seen_labels:
                         hero_final.append({
                             "label": best_label, "cx": pair_cx,
                             "conf": best_conf, "source": "pair-inferred",

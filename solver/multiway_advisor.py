@@ -41,8 +41,7 @@ def advise_multiway(hero: List[str], board: List[str], n_opponents: int,
                     pot: Optional[float] = None, to_call: Optional[float] = None,
                     hero_role: str = "ip", iters: int = 10000) -> Dict:
     """多人底池參考建議。n_opponents = 對手數(不含 hero);總人數 = n_opponents+1。"""
-    n_total = max(2, n_opponents + 1)
-    note = f"多人{n_total}人·低信心"
+    note = f"對手{n_opponents}人·低信心"
 
     eq = estimate_equity_multiway(hero, board, n_opponents, iters)
     if eq < 0:                                    # eval7 未裝或抽牌失敗

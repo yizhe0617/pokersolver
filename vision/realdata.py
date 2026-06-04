@@ -14,6 +14,7 @@ import argparse
 import glob
 import os
 import random
+import shutil
 from typing import List
 
 import cv2
@@ -174,7 +175,10 @@ def compose(out, n_train=2000, n_val=200, crops_dir=CROPS, bg_dir=BG, seed=0, de
     print(f"素材 {len(labels_pool)} 類、背景 {len(bgs)} 張、降質模擬={'開' if degrade else '關'}")
     for split, n in [("train", n_train), ("val", n_val)]:
         idir = os.path.join(out, "images", split); ldir = os.path.join(out, "labels", split)
-        os.makedirs(idir, exist_ok=True); os.makedirs(ldir, exist_ok=True)
+        for d in (idir, ldir):              # 清舊圖/標籤/.npy/.cache → 避免 ultralytics 載到 stale 快取
+            if os.path.isdir(d):
+                shutil.rmtree(d)
+            os.makedirs(d, exist_ok=True)
         for i in range(n):
             img, labs = _gen_one(bgs, lib, labels_pool, degrade)
             cv2.imwrite(os.path.join(idir, f"{split}_{i:05d}.jpg"), img)

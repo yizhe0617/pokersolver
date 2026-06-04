@@ -14,9 +14,10 @@
 - 📺 **即時串流分析**：透過 OBS 虛擬攝影機讀取牌桌畫面 → YOLO 辨識 → 自動給建議（`--stream`）
 - 🃏 **即時 GTO 策略建議**：翻牌後每手在 10~20 秒內給出 GTO 最優行動頻率
 - 🪟 **多桌同時**：一畫面多桌各自獨立辨識、各自一個 HUD 浮窗
-- 🧠 **YOLO 卡牌辨識**：以真卡 copy-paste 訓練的 YOLO11 偵測底牌/公牌（取代舊模板匹配）
-- 📈 **翻前開牌建議**：依位置查 RFI 範圍圖表（不需 solver）；混合式位置偵測(盲注 OCR 為主 + 按鈕輔助)
-- 👥 **多人底池啟發式**：3+ 人時改用「勝率 + 底池賠率」參考(非 GTO，明確標低信心)
+- 🧠 **YOLO 卡牌辨識**：以真卡 copy-paste 訓練的 YOLO11(53 類)偵測底牌/公牌 + **對手卡背**(取代舊模板匹配)
+- 👥 **自動數對手 + 多人偵測**：YOLO 偵測「卡背對」數活躍對手 → 翻前標「多人N人」、翻後 3+ 人自動切換建議
+- 📈 **翻前開牌建議**：依位置查 RFI 範圍圖表（不需 solver）；混合式位置偵測(盲注 OCR 為主 + 按鈕輔助,一手內快取防盲注消失亂跳)
+- 🎲 **多人底池啟發式**：3+ 人時改用「勝率 + 底池賠率」參考(非 GTO，明確標低信心)
 - 📊 **HUD 透明疊加顯示**：永遠置頂、可拖曳、可調透明度
 - 🎯 **特定手牌策略**：精準查找你當前手牌組合的 GTO 頻率（非平均值）
 - ⚡ **快速求解優化**：「當前街道聚焦」模式，速度比完整求解快 20 倍以上
@@ -158,15 +159,16 @@ pokersolver/
 ├── config.yaml.example      # 設定檔範本（複製為 config.yaml 後修改）
 ├── capture/
 │   ├── virtual_cam.py       # 讀 OBS 虛擬攝影機（繞過抗截圖）
-│   ├── stream_advisor.py    # 串流主流程：YOLO → (翻前圖表/翻後 solver) → HUD
+│   ├── stream_advisor.py    # 串流主流程：YOLO → (翻前圖表/翻後 solver/多人啟發式) → HUD
 │   ├── stream_reader.py     # 綠氈分割多桌 + 卡牌辨識
-│   ├── position_detector.py # 混合式位置偵測（盲注 OCR + 按鈕）
+│   ├── position_detector.py # 混合式位置偵測（盲注 OCR + 按鈕，一手內快取）
+│   ├── table_state.py       # to_call（動作按鈕 OCR）；多人啟發式用
 │   ├── ocr_reader.py        # RapidOCR 讀底池/籌碼數字
 │   └── card_recognizer.py   # 舊模板匹配（legacy）
-├── vision/                  # YOLO 卡牌偵測
-│   ├── detect_yolo.py       # CardYOLO：兩階段小英雄牌偵測
+├── vision/                  # YOLO 偵測（53 類：52 牌 + 對手卡背 back）
+│   ├── detect_yolo.py       # CardYOLO：兩階段小英雄牌偵測 + count_opponents（數卡背）
 │   ├── realdata.py          # 真卡 copy-paste + 實機降質 合成訓練集
-│   └── train_yolo.py        # ultralytics 訓練
+│   └── train_yolo.py        # ultralytics 訓練（disk+workers 快取，~2x）
 ├── game_state/state_manager.py   # 牌局狀態機
 ├── solver/
 │   ├── config_generator.py  # 產生 TexasSolver 命令
