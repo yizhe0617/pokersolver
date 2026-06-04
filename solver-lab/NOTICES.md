@@ -9,6 +9,7 @@
 | 來源 | 授權 | 借了什麼 | 對應我方 crate |
 |------|------|---------|--------------|
 | `b-inary/postflop-solver` | **AGPL-3.0-or-later** | DCFR 迴圈、終端 equity 掃描、bunching 數學(包含-排除)、建樹/bet-size、range/card/hand 表示與評估 | slab-core / slab-eval / slab-tree / slab-cfr / slab-equity / slab-bunching |
+| `krukah/robopoker` | **MIT** | 架構發想初期參考其手牌評估演算法概念;**實際移植來源已改為 postflop-solver `hand.rs`**(N-L1 澄清演進) | slab-eval(概念) |
 | `bupticybee/TexasSolver`(CPU) | **AGPL v3** | console 驅動協定**概念**(次要交叉檢查 oracle) | slab-cli(概念) |
 | `b-inary/desktop-postflop`(M4 屆時) | **AGPL-3.0** | Tauri + Vue 前端結構/元件/command 介面 | slab-ui |
 

@@ -44,10 +44,10 @@ postflop-solver 是**單一 crate**,內部分:`interface.rs`(Game/GameNode trait
 | `hand.rs`/`hand_table.rs`(評估器)| **`slab-eval`** | near-verbatim port |
 | `action_tree.rs`/`bet_size.rs`(建樹)| **`slab-tree`** | TreeConfig/Action/BetSize |
 | `solver.rs`(泛型 DCFR)+ `game/`(具體狀態+儲存+Game impl)| **`slab-cfr`** | 我們架構本就把「DCFR 迴圈 + infoset/regret/strategy 儲存」歸 slab-cfr |
-| `game/evaluation.rs`(終端 equity)| **`slab-equity`** | CPU 參考實作;被 slab-cfr 的 Game::evaluate 呼叫 |
+| `game/evaluation.rs`(終端 equity)| **`slab-equity`** | CPU 參考;**只吃 data-only 切片、不依賴 `slab-cfr`**(避免 Cargo 循環依賴,N-M5);由 slab-cfr 的 Game::evaluate 抽欄位呼叫 |
 | `bunching.rs` + bunching 終端整合 | **`slab-bunching`** + slab-equity | M2 |
 
-> 📌 **唯一新增**:`slab-core` 內新增 `game` 子模組(放 `Game`/`GameNode` trait);`slab-cfr` 需**新增對 `slab-eval` 的依賴**(算 hand_strength 用)。其餘沿用 M0 Cargo 依賴圖。
+> 📌 **唯一新增**:`slab-core` 內新增 `game` 子模組(放 `Game`/`GameNode` trait)+ 共用型別 **`StrengthItem`**(N-M5);`slab-cfr` 需**新增對 `slab-eval` 的依賴**(算 hand_strength 用)。**`slab-equity` 維持只依賴 `slab-core`、不可依賴 `slab-cfr`(否則循環)**。其餘沿用 M0 Cargo 依賴圖。
 
 ---
 
