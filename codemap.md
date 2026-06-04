@@ -61,6 +61,8 @@ utils:被各層共用(牌型轉換、位置、勝率、log)
 > **擷取限制(重要)**:N8 客戶端對牌桌視窗開了抗截圖 `WDA_EXCLUDEFROMCAPTURE`(0x11)→ mss/PrintWindow/WGC 對該視窗一律抓不到。**解法**:抓「實況串流畫面」而非客戶端本體 —— OBS 載入串流 →「啟動虛擬攝影機」→ `capture/virtual_cam.py` 讀取。需 **POV 第一視角**串流才看得到英雄底牌(觀戰視角底牌全蓋)。
 > 續調:公牌(board)band 校準;桌數越多每桌越小、辨識越難(建議 1–2 桌)。
 
+> ⚠️ **`solver-lab/`(隔離平行專案,非本專案一部分)**:repo 內另有 `solver-lab/` 資料夾,為「開源解算器整合計畫」的發想沙盒 —— **與本專案程式碼不互通、不納入本 codemap 與 AGENTS.md 同步規則**,自帶文件見 [solver-lab/README.md](./solver-lab/README.md)。
+
 ## 導覽
 
 - ⬆ 工作根總覽:[codemap.md](../codemap.md)
