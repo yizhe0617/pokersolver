@@ -1,0 +1,34 @@
+# solver-lab 引擎 workspace(Phase 1 / Tier A+)
+# 隔離平行專案;與 pokersolver / TexasSolver 程式碼不互通。設計見 Phase1-架構設計書.md。
+[workspace]
+resolver = "2"
+members = [
+    "crates/slab-core",
+    "crates/slab-eval",
+    "crates/slab-tree",
+    "crates/slab-bunching",
+    "crates/slab-equity",
+    "crates/slab-equity-cuda",
+    "crates/slab-cfr",
+    "crates/slab-cli",
+    "crates/slab-ui",
+]
+
+[workspace.package]
+edition = "2021"
+version = "0.0.0"
+license = "AGPL-3.0-or-later"
+
+[workspace.dependencies]
+slab-core = { path = "crates/slab-core" }
+slab-eval = { path = "crates/slab-eval" }
+slab-tree = { path = "crates/slab-tree" }
+slab-bunching = { path = "crates/slab-bunching" }
+slab-equity = { path = "crates/slab-equity" }
+slab-equity-cuda = { path = "crates/slab-equity-cuda" }
+slab-cfr = { path = "crates/slab-cfr" }
+
+# 發布前的最佳化(M3 GPU/效能用);M0 僅佔位。
+[profile.release]
+lto = "thin"
+codegen-units = 1

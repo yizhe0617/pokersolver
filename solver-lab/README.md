@@ -2,11 +2,11 @@
 
 > ⚠️ **隔離宣告 / ISOLATION NOTICE**
 >
-> - 本資料夾(`C:\pokersolver\pokersolver\solver-lab\`)是 **pokersolver repo 內的隔離子資料夾**(平行專案),目前處於**初期發想階段**;與主程式**僅資料夾/程式碼層級不互通**(同 repo 版控)。
+> - 本資料夾(`C:\pokersolver\pokersolver\solver-lab\`)是 **pokersolver repo 內的隔離子資料夾**(平行專案),**已進入 Phase 1 動工(M0 起,2026-06-05)**;與主程式**僅資料夾/程式碼層級不互通**(同 repo 版控)。
 > - **與現有 `pokersolver` / `TexasSolver` / `TexasSolverGPU` 完全不互通**:不共用程式碼、不互相 import、不共用設定。
 > - **不納入**工作根 `codemap.md`、各專案 `codemap.md`、`changelog.md` 的同步規則(AGENTS.md §3/§5 不套用到本資料夾)。
-> - **此階段不寫任何 code、不改動其他專案的任何檔案**。僅收集構想、需求、候選方案與決策。
-> - 未來若要正式開工,再另議是否拉出獨立 git repo、是否建立本資料夾專屬的 AGENTS.md 規則。
+> - **本資料夾內已開始寫 code**(Phase 1 / Tier A+ 引擎,Rust workspace);**但仍不改動其他專案的任何檔案、不與之互通**。發想全紀錄見下、設計見 [Phase1-架構設計書.md](./Phase1-架構設計書.md)。
+> - **已正式開工(M0)**;是否日後拉出獨立 git repo、建立本資料夾專屬的 AGENTS.md 規則,待後續評估。
 
 ---
 
@@ -18,7 +18,7 @@
 
 **價值主張**:商業超級解算器(GTO Wizard Ultra)**月費 $279–359**,因雲端 NN 推論 + 秒級多路要 GPU 叢集。**開源界目前無對等品。**
 
-**狀態**:🟡 初期發想。Claude 邊收邊整理、邊問釐清。問題以 **Qx** 編號(見 §10)。
+**狀態**:🟢 **已動工(Phase 1 M0 完成,2026-06-05)**:Rust workspace(9 `slab-` crate)+ `slab-core` 型別落地,`cargo build`/`test` 綠。發想全紀錄與 **Qx**(見 §10)續為設計依據;下一步 M1。
 
 > ✅ **已查證(2026-06-04,deep-research + 補查,見 [查證結果.md](./查證結果.md))**:
 > - **Desktop Postflop**(AGPL/Rust+Tauri/精確 bunching/DCFR/停更)、**Robopoker**(MIT/13 rbp-crates/Postgres 14+)、**Shark 2.0**(真!24parida,C++,剪枝)、**MCCFVFP**(真論文 arXiv 2309.03084 NeurIPS'24)、**TexasSolverGPU**(確認**閉源** EULA/GUI-only)、**GTO Wizard**(9-max 翻前/3-way 翻後,abstraction-free+DDLS)、**CUDA 12.8=Blackwell**、**Supremus/DeepStack/ReBeL/flop-subsets** 皆真。
@@ -266,6 +266,7 @@
 - 2026-06-04 — **🔎 查證 sweep 完成**(deep-research:6 角度/31 源/149 主張/前 25 條對抗式查核 + Claude 補查 Q3–Q11)。見 [查證結果.md](./查證結果.md)。**Desktop Postflop / Robopoker(13 rbp-crates+Postgres)/ Shark 2.0(24parida,真)/ MCCFVFP(arXiv 2309.03084 NeurIPS'24)/ TexasSolverGPU(確認閉源)/ GTO Wizard / Supremus / flop-subsets / CUDA 12.8=Blackwell** 皆證實。**🔴 修正:Robopoker 實跑 ~1TB RAM、Pluribus 等級零 benchmark → 只能借演算法重寫。** 🟠 剔除未證實:Parallel CFR「47–54ms」、EVPA、4×PioSolver、rust-cuda 對 Blackwell。Q9 查證 sweep 結案。
 - 2026-06-05 — **📐 Phase 1(Tier A+)架構設計書完成**:依 D1–D4 + 查證結果,產出單語言 **Rust 引擎 + CUDA C++ equity kernel(粗界面 FFI)** 的模組設計 —— 9 個 `slab-` crate、**DCFR+** 核心(拍板 Q23)、精確 bunching 模組、CPU–GPU 異構 equity 管線、雙消費面(study Tauri / live CLI 進程邊界接回 pokersolver)、M0–M4 里程碑與驗收、Tier B 接縫。後補兩處釐清:**棄牌範圍=牌庫條件化非賽局樹玩家(§1.1/§6.1)**、**bunching 更 GTO 非猜牌的 blocker 類比(§6)**。見 [Phase1-架構設計書.md](./Phase1-架構設計書.md)。**仍不動 code。**
 - 2026-06-05 — **🔧 環境 pre-flight**:本機 **CUDA Toolkit 13.1**(≫sm_120 門檻 12.8)+ **RTX 5070 Ti / 16GB / driver 610.47** → GPU equity kernel 地基**確認可行**(架構書 §10 頭號風險解除);**Rust 工具鏈未裝 → M0 前置須裝 rustup**。仍不動 code。
+- 2026-06-05 — **🔨 M0 動工完成**:建 Rust workspace(9 個 `slab-` crate)+ `slab-core` 型別(`Card`/`Range`/`Spot`/`Bunching`…,含 1326 組合索引、int16 量化、棄牌範圍=`Option` 非賽局樹玩家);裝 **Rust 1.96 + VS Build Tools 2022(MSVC linker)**、確認 CUDA 13.1。**`cargo build` / `cargo test` 全綠**(`slab-core` 5 測試過,含「型別可表示 HU 後翻 spot」M0 驗收點);其餘 8 crate 空殼待 M1–M4。**正式從發想跨入實作。**
 
 ---
 

@@ -1,0 +1,9 @@
+[package]
+name = "slab-equity-cuda"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish = false
+description = "CUDA C++ equity kernel + 粗界面 FFI 綁定(M3;M0 不編譯 CUDA)"
+
+[dependencies]

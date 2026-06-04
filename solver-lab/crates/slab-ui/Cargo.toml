@@ -1,0 +1,10 @@
+[package]
+name = "slab-ui"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish = false
+description = "study 前端(Tauri + Vue,承 Desktop Postflop UI 風格);M0 佔位、Tauri scaffold 於 M4"
+
+[dependencies]
+slab-core.workspace = true

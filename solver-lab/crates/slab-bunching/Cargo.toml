@@ -1,0 +1,10 @@
+[package]
+name = "slab-bunching"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish = false
+description = "精確 ≤4 蓋牌組合數修正 → 修正後牌阻/牌庫機率(牌庫條件化,非賽局樹玩家)"
+
+[dependencies]
+slab-core.workspace = true

@@ -199,7 +199,7 @@
 
 | 里程碑 | 內容 | 驗收標準 |
 |--------|------|----------|
-| **M0 骨架** | Cargo workspace + 9 crate 空殼 + `slab-core` 型別 + CI 編譯 | `cargo build` 全綠;型別可表示一個 HU 後翻 spot |
+| **M0 骨架** ✅ | Cargo workspace + 9 crate 空殼 + `slab-core` 型別 + CI 編譯 | ✅ **達成(2026-06-05)**:`cargo build`/`test` 全綠,`slab-core` 5 測試過(含「型別可表示 HU 後翻 spot」) |
 | **M1 HU CFR(純 CPU)** | `slab-tree` + `slab-cfr`(DCFR+)+ `slab-eval` + `slab-equity` CPU 參考實作 | 一個已知 HU 後翻 spot,**收斂到與 TexasSolver/Desktop Postflop 一致的策略**(可接受誤差內) |
 | **M2 精確 bunching** | `slab-bunching` 精確組合數 + 併入終端權重 | 開 bunching 後終端 CFV **逐數字對齊 Desktop Postflop bunching 輸出** |
 | **M3 GPU equity** | `slab-equity-cuda` kernel + 粗界面 FFI + 常駐載入 | GPU 結果 = CPU 參考(誤差內);**對中大型 spot 有實測加速**(對照 M1 純 CPU);RTX 5070 Ti / CUDA ≥12.8 跑通 |
@@ -215,7 +215,7 @@
 | 風險 / 未決 | 內容 | 緩解 / 待辦 |
 |------------|------|------------|
 | **CUDA / Blackwell** | ✅ **已驗(2026-06-05 pre-flight)**:本機 **CUDA Toolkit 13.1**(≫12.8 門檻)+ **RTX 5070 Ti / 16GB VRAM / driver 610.47** → sm_120 地基無虞 | 剩 M3 實際以 nvcc 編 sm_120 並跑通(待 code) |
-| **Rust 工具鏈未裝** | pre-flight:本機 **rustc/cargo NOT FOUND**(D3 引擎語言) | **M0 前置**:裝 rustup + stable toolchain(動工前先補) |
+| **Rust / MSVC 工具鏈** ✅ | pre-flight 時 rustc/cargo + MSVC 皆缺 | ✅ **已補(2026-06-05)**:Rust **1.96**(msvc)+ **VS Build Tools 2022**(C++ workload;linker 由 rustc 自動偵測,免 dev shell)→ `cargo build/test` 綠 |
 | **DCFR+ 收斂正確性** | 自寫 CFR 易有細微 bug | M1 以 TexasSolver/Desktop Postflop 為 oracle 對照 |
 | **bunching×GPU 正確性** | 精確權重併入 kernel 不可失真 | §6.3 黃金對照;先 CPU 參考再 GPU |
 | **FFI 粒度** | 太細會回到 batch⑤ 損耗 | 強制「一批一呼叫 + 樹常駐 GPU」設計 |

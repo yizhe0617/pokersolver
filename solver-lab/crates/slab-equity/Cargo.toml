@@ -1,0 +1,11 @@
+[package]
+name = "slab-equity"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish = false
+description = "equity 計算介面;CPU 參考實作(正確性對照)+ 呼叫 GPU 後端(slab-equity-cuda)"
+
+[dependencies]
+slab-core.workspace = true
+slab-equity-cuda.workspace = true

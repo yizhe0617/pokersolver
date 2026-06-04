@@ -1,0 +1,15 @@
+[package]
+name = "slab-cli"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish = false
+description = "live 介面(stdio/JSON);鏡像 TexasSolver console 驅動模式,進程邊界接回 pokersolver"
+
+[[bin]]
+name = "slab"
+path = "src/main.rs"
+
+[dependencies]
+slab-core.workspace = true
+slab-cfr.workspace = true

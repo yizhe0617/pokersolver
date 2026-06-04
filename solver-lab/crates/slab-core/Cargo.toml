@@ -1,0 +1,9 @@
+[package]
+name = "slab-core"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish = false
+description = "solver-lab 引擎共用型別(撲克表示、範圍、量化、HU 後翻 spot)"
+
+[dependencies]

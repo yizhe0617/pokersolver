@@ -1,0 +1,5 @@
+# Rust 建置產物 —— 勿提交(大型二進位,違反本 repo「純文字、無大檔」紀律)
+/target/
+**/*.rs.bk
+
+# 注意:Cargo.lock 為文字檔且本 workspace 含執行檔(slab-cli),故「保留」提交。

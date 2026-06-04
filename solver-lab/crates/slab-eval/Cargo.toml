@@ -1,0 +1,10 @@
+[package]
+name = "slab-eval"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish = false
+description = "手牌強度評估(7 取 5、快速 rank);借鑑 Robopoker rbp-cards 演算法、自寫重實作"
+
+[dependencies]
+slab-core.workspace = true

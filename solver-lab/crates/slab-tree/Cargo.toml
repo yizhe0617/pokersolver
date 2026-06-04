@@ -1,0 +1,10 @@
+[package]
+name = "slab-tree"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish = false
+description = "HU 後翻賽局樹建構;下注尺寸樹、raise-cap(Shark 式選單,可選)"
+
+[dependencies]
+slab-core.workspace = true
