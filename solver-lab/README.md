@@ -267,6 +267,7 @@
 - 2026-06-05 — **📐 Phase 1(Tier A+)架構設計書完成**:依 D1–D4 + 查證結果,產出單語言 **Rust 引擎 + CUDA C++ equity kernel(粗界面 FFI)** 的模組設計 —— 9 個 `slab-` crate、**DCFR+** 核心(拍板 Q23)、精確 bunching 模組、CPU–GPU 異構 equity 管線、雙消費面(study Tauri / live CLI 進程邊界接回 pokersolver)、M0–M4 里程碑與驗收、Tier B 接縫。後補兩處釐清:**棄牌範圍=牌庫條件化非賽局樹玩家(§1.1/§6.1)**、**bunching 更 GTO 非猜牌的 blocker 類比(§6)**。見 [Phase1-架構設計書.md](./Phase1-架構設計書.md)。**仍不動 code。**
 - 2026-06-05 — **🔧 環境 pre-flight**:本機 **CUDA Toolkit 13.1**(≫sm_120 門檻 12.8)+ **RTX 5070 Ti / 16GB / driver 610.47** → GPU equity kernel 地基**確認可行**(架構書 §10 頭號風險解除);**Rust 工具鏈未裝 → M0 前置須裝 rustup**。仍不動 code。
 - 2026-06-05 — **🔨 M0 動工完成**:建 Rust workspace(9 個 `slab-` crate)+ `slab-core` 型別(`Card`/`Range`/`Spot`/`Bunching`…,含 1326 組合索引、int16 量化、棄牌範圍=`Option` 非賽局樹玩家);裝 **Rust 1.96 + VS Build Tools 2022(MSVC linker)**、確認 CUDA 13.1。**`cargo build` / `cargo test` 全綠**(`slab-core` 5 測試過,含「型別可表示 HU 後翻 spot」M0 驗收點);其餘 8 crate 空殼待 M1–M4。**正式從發想跨入實作。**
+- 2026-06-05 — **📋 改造計畫(M1–M4)完成**:依「讀真實源碼錨定、零幻覺」原則,clone **postflop-solver**(repo 外 `_refs/`,AGPL/D4 純自用不觸發)精讀 CFR(DCFR α1.5/β0.5/γ3.0)、終端 equity(排序強度 2-pass 掃描)、bunching(包含-排除)、建樹/range/eval 全鏈,產出 `改造計畫/{index,M1,M2,M3,M4}.md`。**M1/M2 逐函式機械級**(每步附 postflop-solver `file:line` 錨點 + EV/exploitability 驗收;未逐行讀處標 `gate` 不編造),**M3/M4 結構級+grounding gate**(不編造 CUDA/Tauri)。oracle=postflop-solver(跑 `examples/basic.rs` 取黃金解);多輪追問定 10 項決策。**已驗:M0 `slab-core` 的 card 編碼/combo_index 與源碼一致。**
 
 ---
 
