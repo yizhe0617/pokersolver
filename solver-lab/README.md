@@ -264,6 +264,7 @@
 - 2026-06-04 — batch⑫:論證**硬塞 Robopoker 有損抽象(L2)是死路**(精確×模糊矛盾 / CFR×MCCFR 不相容 / river 抽象 3.02GB+Postgres+120GB / artifacts 如 K3s>K5s)。**收斂結論:否決「Tier A 用抽象做多人」;M2 只取 `rbp-cards`;Q22(bunching-as-prior)基本放棄。** 多人要品質只剩 abstraction-free 的 Tier B,要便宜走近似——對齊 GTO Wizard 放棄抽象的理由。
 - 2026-06-04 — **🎯 拍板(D1/D2/D4)**:D1 野心=**分階段先 Tier A+ 再 Tier B**(解 Q15);D2 定位=**兩者都要**(study UI + 接回 pokersolver live,解 Q13);D4 授權=**純自用不分發** → AGPL 多半不觸發、可自由 fork(解 Q8)。**D3 語言/GPU = Rust 引擎 + CUDA C++ kernel(FFI 粗界面)**(解 Q11/Q17;wgpu 排除——你只 NVIDIA + 要 NN)。詳見 [決策摘要.md](./決策摘要.md)。
 - 2026-06-04 — **🔎 查證 sweep 完成**(deep-research:6 角度/31 源/149 主張/前 25 條對抗式查核 + Claude 補查 Q3–Q11)。見 [查證結果.md](./查證結果.md)。**Desktop Postflop / Robopoker(13 rbp-crates+Postgres)/ Shark 2.0(24parida,真)/ MCCFVFP(arXiv 2309.03084 NeurIPS'24)/ TexasSolverGPU(確認閉源)/ GTO Wizard / Supremus / flop-subsets / CUDA 12.8=Blackwell** 皆證實。**🔴 修正:Robopoker 實跑 ~1TB RAM、Pluribus 等級零 benchmark → 只能借演算法重寫。** 🟠 剔除未證實:Parallel CFR「47–54ms」、EVPA、4×PioSolver、rust-cuda 對 Blackwell。Q9 查證 sweep 結案。
+- 2026-06-05 — **📐 Phase 1(Tier A+)架構設計書完成**:依 D1–D4 + 查證結果,產出單語言 **Rust 引擎 + CUDA C++ equity kernel(粗界面 FFI)** 的模組設計 —— 9 個 `slab-` crate、**DCFR+** 核心(拍板 Q23)、精確 bunching 模組、CPU–GPU 異構 equity 管線、雙消費面(study Tauri / live CLI 進程邊界接回 pokersolver)、M0–M4 里程碑與驗收、Tier B 接縫。見 [Phase1-架構設計書.md](./Phase1-架構設計書.md)。**仍不動 code。**
 
 ---
 
