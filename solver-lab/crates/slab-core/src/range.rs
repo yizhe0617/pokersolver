@@ -13,7 +13,11 @@ pub const NUM_COMBOS: usize = NUM_CARDS * (NUM_CARDS - 1) / 2;
 /// 把一手底牌映成 `0..NUM_COMBOS` 的穩定索引(上三角編號)。
 ///
 /// 對 `lo < hi`(`HoleCards` 保證)的兩張牌索引 `(i, j)`:
-/// `index = i * 52 - i*(i+1)/2 + (j - i - 1)`。
+/// `index = i * NUM_CARDS - i*(i+1)/2 + (j - i - 1)`。
+///
+/// ✅ **與 postflop-solver `card_pair_to_index(c1,c2) = c1*(101-c1)/2 + c2 - 1` 數學等價**
+/// (恆等式 `i*52 - i(i+1)/2 + (j-i-1) ≡ i*(101-i)/2 + j - 1`;已**逐值**驗證,見
+/// `lib.rs::tests::combo_index_matches_oracle_formula`)→ 與 oracle 對照位址無需轉換層。
 pub fn combo_index(h: HoleCards) -> usize {
     let [lo, hi] = h.cards();
     let i = lo.index() as usize;

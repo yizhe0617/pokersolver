@@ -57,6 +57,23 @@ mod tests {
         assert!(seen.into_iter().all(|x| x), "未覆蓋全部 1326 組合");
     }
 
+    /// H1 保險:逐值確認 `combo_index` 與 postflop-solver `card_pair_to_index`
+    /// 公式 `c1*(101-c1)/2 + c2 - 1`(c1<c2)等價。雙射是必要非充分,這裡逐值對照。
+    #[test]
+    fn combo_index_matches_oracle_formula() {
+        for i in 0..52u8 {
+            for j in (i + 1)..52u8 {
+                let h = HoleCards::new(
+                    Card::from_index(i).unwrap(),
+                    Card::from_index(j).unwrap(),
+                )
+                .unwrap();
+                let oracle = i as usize * (101 - i as usize) / 2 + j as usize - 1;
+                assert_eq!(combo_index(h), oracle, "(i,j)=({i},{j}) 與 oracle 公式不符");
+            }
+        }
+    }
+
     #[test]
     fn hole_cards_reject_pair_of_same_card() {
         let c = Card::new(Rank::Ace, Suit::Spades);

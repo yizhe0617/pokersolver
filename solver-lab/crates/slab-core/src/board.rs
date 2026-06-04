@@ -38,7 +38,8 @@ impl Board {
         match self.cards.len() {
             3 => Street::Flop,
             4 => Street::Turn,
-            _ => Street::River,
+            5 => Street::River,
+            _ => unreachable!("Board::new 保證長度為 3/4/5"),
         }
     }
 

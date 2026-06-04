@@ -268,6 +268,7 @@
 - 2026-06-05 — **🔧 環境 pre-flight**:本機 **CUDA Toolkit 13.1**(≫sm_120 門檻 12.8)+ **RTX 5070 Ti / 16GB / driver 610.47** → GPU equity kernel 地基**確認可行**(架構書 §10 頭號風險解除);**Rust 工具鏈未裝 → M0 前置須裝 rustup**。仍不動 code。
 - 2026-06-05 — **🔨 M0 動工完成**:建 Rust workspace(9 個 `slab-` crate)+ `slab-core` 型別(`Card`/`Range`/`Spot`/`Bunching`…,含 1326 組合索引、int16 量化、棄牌範圍=`Option` 非賽局樹玩家);裝 **Rust 1.96 + VS Build Tools 2022(MSVC linker)**、確認 CUDA 13.1。**`cargo build` / `cargo test` 全綠**(`slab-core` 5 測試過,含「型別可表示 HU 後翻 spot」M0 驗收點);其餘 8 crate 空殼待 M1–M4。**正式從發想跨入實作。**
 - 2026-06-05 — **📋 改造計畫(M1–M4)完成**:依「讀真實源碼錨定、零幻覺」原則,clone **postflop-solver**(repo 外 `_refs/`,AGPL/D4 純自用不觸發)精讀 CFR(DCFR α1.5/β0.5/γ3.0)、終端 equity(排序強度 2-pass 掃描)、bunching(包含-排除)、建樹/range/eval 全鏈,產出 `改造計畫/{index,M1,M2,M3,M4}.md`。**M1/M2 逐函式機械級**(每步附 postflop-solver `file:line` 錨點 + EV/exploitability 驗收;未逐行讀處標 `gate` 不編造),**M3/M4 結構級+grounding gate**(不編造 CUDA/Tauri)。oracle=postflop-solver(跑 `examples/basic.rs` 取黃金解);多輪追問定 10 項決策。**已驗:M0 `slab-core` 的 card 編碼/combo_index 與源碼一致。**
+- 2026-06-05 — **🔎 改造計畫深度審查 + adjudication**:外部審查(`審查備忘.md`,19 findings)→ Claude 逐項裁定。**駁回旗艦 H1**(`combo_index` 與 oracle 等價,審查反例算錯;**已加逐值測試 `combo_index_matches_oracle_formula`,6/6 綠**),修正 M4(GPU/CPU 混淆)、M7(NaN→0 非 i16::MIN);**採納 ~15 項並落地** —— 程式碼(`board` exhaustive/`quant` finite-assert/`range` 注釋/`Cargo` lib-bin 註記/新增 `NOTICES.md`)+ 計畫(M1-A2 API 遷移、M1-E1 折扣映射+測試、M1-D 累加器前處理+GPU 預留、M2-A `atomic_float` 逐字+ordering、M3-G0 baseline+int16 前置、fixture 路徑釘死)。`cargo test` 仍全綠。
 
 ---
 

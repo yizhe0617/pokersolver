@@ -67,7 +67,7 @@ postflop-solver 是**單一 crate**,內部分:`interface.rs`(Game/GameNode trait
 ## 4. 黃金 oracle 準備(M1/M2 共用,先做一次)
 
 1. `cd C:\pokersolver\_refs\postflop-solver`
-2. `cargo run --release --example basic`(本機 Rust 1.96 已裝)→ 擷取輸出(exploitability、`available_actions`、equity/EV、strategy)存成 **golden fixture**(置於 `solver-lab/crates/<crate>/tests/fixtures/` 或 `改造計畫/fixtures/`)。
+2. `cargo run --release --example basic`(本機 Rust 1.96 已裝)→ 擷取輸出(exploitability、`available_actions`、equity/EV、strategy)存成 **golden fixture**,**釘死路徑 `solver-lab/crates/slab-cfr/tests/fixtures/`**(L1;與 M1-H `oracle_basic.rs` 一致,避免 CI 路徑分歧)。
 3. `examples/basic.rs` 內**已含自驗斷言**(root `[Check, Bet(120), Bet(216), AllIn(900)]`、IP `[Fold, Call, Raise(300)]`、`ip_cards=250`、`strategy=750`、KsJs strategy=0、`target_exploitability=pot×0.005`)→ 這些直接當第一層 golden。
 4. M1 各街道驗收 = 我們引擎對「同一 `CardConfig`+`TreeConfig`」解出的 EV/exploitability 與 golden 在容差內一致。
 
