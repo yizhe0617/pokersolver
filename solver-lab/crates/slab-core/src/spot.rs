@@ -42,9 +42,9 @@ pub struct Spot {
     pub oop_range: Range,
     pub ip_range: Range,
     /// 起始底池(籌碼)。
-    pub starting_pot: u32,
+    pub starting_pot: i32,
     /// 有效堆疊(籌碼)。
-    pub effective_stack: u32,
+    pub effective_stack: i32,
     /// `None` = M1(均勻牌庫,**不含**任何棄牌範圍);`Some` = M2(牌庫條件化)。
     pub bunching: Option<Bunching>,
 }

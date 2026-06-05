@@ -30,7 +30,7 @@
 
 ### 1.2 Phase 1 明確不做(OUT)
 - ❌ 多人(3+ 人)精確解 —— bunching 成本在終端節點超線性惡化,多人精確幾近物理對撞(batch⑨)。多人留 Tier B 或近似。
-- ❌ **L2 有損抽象**(K-Means/Sinkhorn 桶化)—— batch⑫ 否決(壞精確 + 爆硬體 + artifacts)。**只取 Robopoker `rbp-cards` 的評估演算法概念,不接抽象、不接 `rbp-database`。**
+- ❌ **L2 有損抽象**(K-Means/Sinkhorn 桶化)—— batch⑫ 否決(壞精確 + 爆硬體 + artifacts)。**評估演算法直接移植 `postflop-solver`,不接任何抽象。**
 - ❌ DDLS / CFVnet / 任何需訓練的價值網路 —— 那是 Tier B。
 - ❌ Postgres / 伺服器級依賴 —— 違背「點兩下就跑」。
 
@@ -127,8 +127,8 @@
 
 ### 5.2 粗界面 FFI 設計(關鍵,規避 batch⑤ 損耗)
 - **邊界形狀**:`fn batch_equity(packed: &EquityBatch) -> Vec<Cfv>`,**一次呼叫處理「一整批終端節點」**,不是每節點一次。
-- **資料一次過界**:CPU 把該迭代所有(或一大塊)終端節點的 {hero reach、villain reach、board、bunching 修正權重} 打包成連續緩衝 → 單次 FFI 拷貝進 GPU → kernel 跑完 → 單次拷回 CFV。
-- **理想**:賽局樹/equity 表**一次載入 GPU 常駐**(Supremus 概念),迭代間只搬「會變的 reach 向量」→ 進一步壓低 PCIe 往返。
+- **資料一次過界(R5-H1)**:CPU 端將一批終端節點的動態資料(如 `cfreach` 等)打包成連續緩衝 → 單次 FFI 拷貝進 GPU。**注意:Global 唯讀表(如 `hand_strength` 與 `bunching_arena`)嚴禁打包在每節點中**,必須單次載入 GPU 常駐,Batch 內僅傳遞 index 以免塞爆 PCIe。
+- **理想**:靜態的 equity 相關表**一次載入 GPU 常駐**,迭代間只搬「會變的 reach 向量」→ 進一步壓低 PCIe 往返。(R6-H1: 賽局樹遍歷完全在 CPU 執行,**無需**將賽局樹載入 GPU)。
 - → **粗粒度 = FFI 呼叫次數低到可忽略**,batch⑤ 的「每秒數百萬次 context switch」不會發生。
 
 ### 5.3 CUDA kernel(slab-equity-cuda)
@@ -137,9 +137,9 @@
 - **建置**:`build.rs` 呼叫 `nvcc`;**目標 sm_120(Blackwell / RTX 50)需 CUDA Toolkit ≥ 12.8**(查證確認;⚠️本機 RTX 5070 Ti 屬 Blackwell,務必 ≥12.8)。
 - **D3 印證**:走 **CUDA C++**,**不賭 rust-cuda 對 Blackwell**(查證:rust-cuda 已復活但未確認 sm_120)、**不要 wgpu**(跨廠商對單一 NVIDIA + 未來 NN 無益)。
 
-### 5.4 VRAM 預算 + int16 上 GPU(正交優化)
-- 送 GPU 前 CPU 先做**同構合併 + int16** → 減少過界資料量與 VRAM 佔用(VRAM < RAM,更該省)。
-- equity 表 / 大型常駐結構評估 int16 或半精度存放;累加用較寬類型避免溢位。
+### 5.4 記憶體預算與 Float32 傳輸 (R6-M1)
+- GPU kernel 只接收 `f32` 的 `cfreach` 向量,`int16` 壓縮純屬 CPU 端(`strategy`/`regret`)的記憶體優化。GPU 計算時只吃解壓縮後的 `f32` 向量,與 CPU 的 `int16` 儲存格式完全解耦。
+- equity 表 / 大型常駐結構(如 `bunching_arena`)使用標準 Float32 或 Float16 存放,視精度需求而定。
 
 ---
 
@@ -222,7 +222,7 @@
 | **家用硬體校準(Q20)** | 「家用」= 你的 **RTX 5070 Ti**(非 DGX Spark) | 目標訂在單張消費級 GPU 可跑 HU 精確秒級;多人不在此 phase |
 | **bunching-as-prior(Q22)** | batch⑫ 基本否決 | Phase 1 **不碰**(bunching 只走 HU 精確終端,不餵抽象) |
 | **live 協定** | 與 TexasSolver console 契約對齊程度 | M4 定;先以最小 JSON 指令集起步 |
-| **`rbp-cards` 重寫工作量** | 奈秒評估自寫需驗證效能 | M1 以基準測試比對;必要時退而求其次用成熟評估法 |
+| **`postflop-solver hand.rs` 移植工作量** | 奈秒評估移植需驗證效能 | M1 以基準測試比對與源碼效能 |
 
 ---
 
