@@ -81,7 +81,7 @@
 | crate | 職責 | 借鑑來源(演算法/概念) | 授權考量 |
 |-------|------|----------------------|----------|
 | **`slab-core`** | 共用型別:`Card`/`Hand`/`Board`/`Range`/`Action`/`Street`、錯誤型別、int16 縮放工具 | 通用撲克表示 | 自寫 |
-| **`slab-eval`** | 手牌強度評估(7 張取最佳 5 張、快速 rank) | **Robopoker `rbp-cards`** 的「奈秒評估」**演算法**(查表/位元法),**重寫** | 借概念;MIT 友善 |
+| **`slab-eval`** | 手牌強度評估(7 張取最佳 5 張、快速 rank) | **實際移植來源 = postflop-solver `hand.rs`+`hand_table.rs`**(near-verbatim port);概念初期參考 Robopoker `rbp-cards`(R3-L1,見 [NOTICES.md](./NOTICES.md) / 改造計畫 M1-A1) | postflop AGPL;Robopoker MIT(僅概念) |
 | **`slab-tree`** | HU 後翻賽局樹建構;下注尺寸樹、raise-cap(Shark 式選單,**可選**) | Desktop Postflop 樹結構 + Shark 2.0 剪枝**選單概念** | 借概念 |
 | **`slab-bunching`** | **精確** ≤4 蓋牌組合數修正 → 修正後牌阻/牌庫機率(§6) | Desktop Postflop **bunching 數學**(唯一精確實作) | AGPL 數學;自寫實作 |
 | **`slab-equity`** | equity 計算介面;**CPU 參考實作**(正確性對照) + 呼叫 GPU 後端 | 標準 showdown equity | 自寫 |
