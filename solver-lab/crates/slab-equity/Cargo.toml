@@ -4,8 +4,10 @@ edition.workspace = true
 version.workspace = true
 license.workspace = true
 publish = false
-description = "equity 計算介面;CPU 參考實作(正確性對照)+ 呼叫 GPU 後端(slab-equity-cuda)"
+description = "equity 計算介面;data-only 純函式(CPU 參考)。GPU 後端由 slab-cfr 協調(見 M3-D)"
 
 [dependencies]
 slab-core.workspace = true
-slab-equity-cuda.workspace = true
+# 注意(R4-H1):**不**依賴 slab-equity-cuda —— slab-equity 為純演算法、不感知 GPU。
+# 否則 M3 的 CUDA build.rs 會把 CUDA 需求傳染給所有依賴 slab-equity 的 crate(CI/無卡環境 build 失敗)。
+# GPU 後端切換在 slab-cfr::SlabGame::evaluate,由它直接呼叫 slab-equity-cuda(M3-D / N-M5 / R3-M5)。

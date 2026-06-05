@@ -4,7 +4,7 @@ edition.workspace = true
 version.workspace = true
 license.workspace = true
 publish = false
-description = "手牌強度評估(7 取 5、快速 rank);借鑑 Robopoker rbp-cards 演算法、自寫重實作"
+description = "手牌強度評估(7 取 5、快速 rank);near-verbatim port from postflop-solver hand.rs+hand_table.rs(AGPL);概念初期參考 Robopoker(見 NOTICES)"
 
 [dependencies]
 slab-core.workspace = true

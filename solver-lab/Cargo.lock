@@ -13,7 +13,6 @@ dependencies = [
 name = "slab-cfr"
 version = "0.0.0"
 dependencies = [
- "slab-bunching",
  "slab-core",
  "slab-equity",
  "slab-tree",
@@ -36,7 +35,6 @@ name = "slab-equity"
 version = "0.0.0"
 dependencies = [
  "slab-core",
- "slab-equity-cuda",
 ]
 
 [[package]]

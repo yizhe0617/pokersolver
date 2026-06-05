@@ -9,5 +9,6 @@ description = "DCFR+ 主迴圈、infoset/regret/strategy 儲存(int16)、同構�
 [dependencies]
 slab-core.workspace = true
 slab-tree.workspace = true
-slab-bunching.workspace = true
 slab-equity.workspace = true
+# slab-eval 於 M1-C0 加(算 hand_strength);slab-bunching 於 M2-B 加。
+# (R4-H3:M1 不需 slab-bunching,提前帶會被 M2 crate 的編譯問題拖累。)
