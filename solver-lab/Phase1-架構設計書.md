@@ -90,7 +90,7 @@
 | **`slab-cli`** | stdio/JSON **live 介面**(§7.2);可常駐(dictionary 載一次) | 鏡像 TexasSolver `console_solver` 的驅動模式**概念** | 自寫 |
 | **`slab-ui`** | **Tauri + Vue** study 前端(承 Desktop Postflop UI) | Desktop Postflop 前端(可 fork) | AGPL;D4 自用不觸發 |
 
-> 🔒 **`slab-eval` 重寫聲明**:Robopoker 是 MIT,但本案路線是「重寫」而非連結——`slab-eval` 照其**演算法思路**自寫,不 `cargo add robopoker`、不接 `rbp-database`(查證:Robopoker 實跑 ~1TB RAM,不可當引擎跑)。
+> 🔒 **`slab-eval` 移植聲明(R3-L1/R5-L2 更新)**:**實際移植來源 = postflop-solver `hand.rs`+`hand_table.rs`(AGPL,near-verbatim)**;Robopoker(MIT)僅初期概念參考、**非**移植來源,不 `cargo add robopoker`、不接 `rbp-database`(查證:Robopoker 實跑 ~1TB RAM,不可當引擎跑)。
 
 ---
 
@@ -190,7 +190,7 @@
 ## 8. 授權與隔離合規(D4 + 鐵律)
 
 - **D4 純自用不分發** → 🟢 **AGPL 多半不觸發**:可自由 fork Desktop Postflop 前端、借其 bunching 數學、借 TexasSolver 概念。**唯一保留**:日後若對外分發 / 讓他人經網路使用 → AGPL 生效 → 故**保留出處紀錄**(每個借鑑點在 crate 註記來源),保留彈性。
-- **`slab-eval`** 走 MIT 來源(Robopoker)的演算法、自寫實作,風險最低。
+- **`slab-eval`** = **postflop-solver `hand.rs`+`hand_table.rs` 的 near-verbatim port(AGPL)**;D4 純自用不觸發(Robopoker 僅初期概念參考、非移植來源)。R5-L2 殘留修正。
 - **隔離**:本資料夾自帶文件、**不**納主 codemap/changelog;live 接回走進程邊界(§7.2),維持與 pokersolver 程式碼不互通。
 
 ---
