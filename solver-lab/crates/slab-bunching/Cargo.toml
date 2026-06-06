@@ -8,3 +8,4 @@ description = "精確 ≤4 蓋牌組合數修正 → 修正後牌阻/牌庫機�
 
 [dependencies]
 slab-core.workspace = true
+rayon.workspace = true

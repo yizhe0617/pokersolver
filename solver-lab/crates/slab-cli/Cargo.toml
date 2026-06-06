@@ -16,3 +16,8 @@ slab-cfr.workspace = true
 slab-tree.workspace = true
 slab-bunching.workspace = true
 slab-equity.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

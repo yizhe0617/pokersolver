@@ -4,6 +4,15 @@
 //! 棄牌範圍只作**牌庫條件化**、**非賽局樹玩家**;修正後權重在 CPU 算好,再餵 equity
 //! kernel(kernel 無需懂 bunching)。詳見 `Phase1-架構設計書.md` §6。
 //!
-//! 正確性驗收:終端 CFV 須逐數字對齊 Desktop Postflop bunching 輸出(M2 oracle)。
+//! 正確性驗收:終端 CFV 須逐數字對齊 postflop-solver bunching 輸出(M2 oracle)。
 //!
-//! 狀態:**M0 空殼**,實作於 M2。
+//! 狀態:**M2-A 進行中** —— `atomic`(lock-free f32/f64)+ `comb`(組合數系統索引)已落地;
+//! `data`(BunchingData 三相 inclusion-exclusion)移植中。多 fold(rayon)後續。
+//!
+//! 📌 整體 near-verbatim port from postflop-solver `src/{atomic_float,bunching}.rs`(AGPL 衍生)。
+
+mod atomic;
+mod comb;
+mod data;
+
+pub use data::BunchingData;

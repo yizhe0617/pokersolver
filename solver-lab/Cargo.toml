@@ -22,6 +22,11 @@ version = "0.0.0"
 license = "AGPL-3.0-or-later"
 
 [workspace.dependencies]
+# 外部:rayon(平行,M1-X3;計畫允許 std+rayon+serde 最小依賴)。
+rayon = "1"
+# serde(I/O,M4-A slab-cli JSON 協定;計畫允許)。
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 slab-core = { path = "crates/slab-core" }
 slab-eval = { path = "crates/slab-eval" }
 slab-tree = { path = "crates/slab-tree" }

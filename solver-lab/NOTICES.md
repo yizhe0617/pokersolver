@@ -13,6 +13,14 @@
 | `bupticybee/TexasSolver`(CPU) | **AGPL v3** | console 驅動協定**概念**(次要交叉檢查 oracle) | slab-cli(概念) |
 | `b-inary/desktop-postflop`(M4 屆時) | **AGPL-3.0** | Tauri + Vue 前端結構/元件/command 介面 | slab-ui |
 
+> **⚠️ 移植深度標注(R7 + M2-A/B/C)**:下列 crate 採 **near-verbatim port** → 法律上**構成 postflop-solver 的 AGPL 衍生作品**(非 clean-room),日後若分發須完整履行 AGPL:
+> - `slab-eval`:`hand.rs` 位元評估演算法 + `hand_table.rs` 全部常數表逐字。
+> - `slab-cfr` solver/game/evaluation:DCFR+ 求解、終端評估、建樹 chance fanout 逐函式對照(per-node storage 為安全改寫,但邏輯逐行對齊);**M2-B `set_bunching_effect`** 逐函式對照 `game/base.rs:805-993`(river 路徑)。
+> - `slab-equity`:終端 equity `evaluation.rs:41-151`(M1)+ **bunching `sliceop.rs:150-237`(`inner_product`/`inner_product_cond`)+ `evaluation.rs:271-322`(`evaluate_*_bunching`,M2-C)逐字**(安全索引取代 get_unchecked,chunk-8 浮點累加序保留)。
+> - `slab-bunching`(M2-A):`atomic_float.rs` 逐字 + `bunching.rs` 的 `COMB_TABLE` 常數表 / 組合數索引 / 三相 inclusion-exclusion 邏輯逐字。
+>
+> **其餘 crate 以「借演算法、單語言重寫」為原則,移植深度應控制在 clean-room 範圍**(抄結構/數學概念 ≠ 抄逐行實作)。
+
 ## 出處紀錄方式
 - 每個移植函式在程式碼註解標 `📌 來源 <file>:<line>`(同改造計畫的錨點格式)。
 - 改造計畫 `M1.md`/`M2.md` 的 📌 錨點即逐函式對照表。

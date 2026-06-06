@@ -1,0 +1,10 @@
+# solver-lab 專用編譯設定(Phase C / SIMD)。
+# 📌 本機為 AVX-512 全套 CPU(avx512f/bw/dq/vl/vnni/bf16 + fma,Zen5-class),
+#    但預設 x86-64 baseline 只用 SSE2(4-wide f32)。開 target-cpu=native 讓 LLVM
+#    自動向量化「per-lane map」熱迴圈(regret-matching、DCFR 折扣更新)到 AVX2/512 寬度。
+#
+# 位元正確性:Rust 預設不把 a*b+c 融成 FMA(需顯式 mul_add),且 f32 reduction
+#    無 reassoc 不會被自動向量化 → 只有逐 lane 獨立的 map 迴圈被加寬,每 lane 仍是
+#    同一 IEEE-754 運算 → 與 SSE2 基準逐位元一致(由 13 個 oracle 交叉驗證 gate 把關)。
+[build]
+rustflags = ["-C", "target-cpu=native"]

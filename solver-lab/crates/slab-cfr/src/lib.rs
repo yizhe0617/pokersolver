@@ -1,8 +1,16 @@
-//! `slab-cfr` — 引擎核心:**DCFR+** 主迴圈。
-//!
-//! 拍板 Q23 = **DCFR+**(通用最快、Supremus 實證、精確全樹更新、無採樣噪音)。
-//! infoset/regret/strategy 以 int16 儲存(L1,`slab_core::QuantScale`);同構合併(L1)
-//! 在送 GPU 前由 CPU 做。折扣/遺憾匹配規則設計成可換 trait(日後 PCFR+/MCCFVFP)。
-//! 詳見 `Phase1-架構設計書.md` §4.3。
-//!
-//! 狀態:**M0 空殼**,實作於 M1。
+// crates/slab-cfr/src/lib.rs
+//
+// slab-cfr — DCFR+ 主迴圈、遊戲狀態、節點 arena
+//
+// M1-C 新增模組:node.rs / game.rs / storage.rs
+// M1-E:solver.rs(DCFR+ 求解迴圈;solve_iteration/run_iterations。exploitability/finalize 待 E1b)
+
+pub mod compress;
+pub mod node;
+pub mod game;
+pub mod solver;
+pub mod storage;
+
+pub use node::SlabNode;
+pub use game::{CardConfig, SlabGame};
+pub use storage::STORAGE_MODEL;

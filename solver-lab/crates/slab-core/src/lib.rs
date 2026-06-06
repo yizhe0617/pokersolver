@@ -6,6 +6,7 @@
 pub mod action;
 pub mod board;
 pub mod card;
+pub mod game;
 pub mod hand;
 pub mod quant;
 pub mod range;
@@ -14,6 +15,10 @@ pub mod spot;
 pub use action::Action;
 pub use board::{Board, Street};
 pub use card::{Card, Rank, Suit, NUM_CARDS};
+pub use game::{
+    Game, GameNode, StrengthItem, PLAYER_OOP, PLAYER_IP, PLAYER_CHANCE, PLAYER_MASK,
+    PLAYER_CHANCE_FLAG, PLAYER_TERMINAL_FLAG, PLAYER_FOLD_FLAG,
+};
 pub use hand::HoleCards;
 pub use quant::QuantScale;
 pub use range::{combo_index, Range, NUM_COMBOS};

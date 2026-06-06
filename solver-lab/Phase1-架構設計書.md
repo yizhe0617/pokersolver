@@ -14,6 +14,7 @@
 - **不做**(推 Tier B / Phase 2):多人(6-max)、L2 有損抽象、DDLS、CFVnet、跨深度 nodelocking。
 - **一句話架構**:`Rust 引擎(建樹 + DCFR+ 迭代 + bunching 機率)──粗界面 FFI 批次──> CUDA C++ equity kernel`;同一引擎核心對外開**兩個消費面**(D2):**study UI(Tauri)** 與 **live CLI(進程邊界接回 pokersolver)**。
 - **為何叫 A+ 而非 A**:純 CPU 古典(Tier A)精確但慢;A+ 在**唯一適合 GPU 的熱點(終端 equity 大批次計算)**上 offload,**保住精確、拿到加速、又不引入神經網路**——這是 §0「免費 + 精確 + 家用」最有機會成立的路(batch⑩ 法1)。
+- **階段對標(R7 校準)**:Phase 1 的成功標準 = **對標 Desktop Postflop / postflop-solver(同等精確 + GPU 加速 + 更好 UI)**,**非**對標 GTO Wizard AI(那是 Tier B 長期北極星)。oracle 即 postflop-solver → 定位與驗收一致;別把 Tier B 的標準套到 Phase 1。
 
 ---
 
@@ -207,6 +208,10 @@
 | **L1 壓縮** | int16 + 同構(穿插 M1–M3) | RAM/VRAM 量測下降、策略不失真 |
 
 > **P3 多路(Tier A 近似)/ P4 Tier B(DDLS+CFVnet)** 不在 Phase 1;見 §11。
+
+> **🪜 MVP / 降風險選項(R7,記錄待命)**:若想更早有端到端可展示成果、或 M1 工作量超期,可採「**先包後替**」路徑——先寫 `slab-cli` 包裝 postflop-solver 進程(借其引擎)+ `slab-ui` 跑通端到端,再逐子系統(`slab-eval`→`slab-cfr`→…)以自寫模組替換。**注意**:postflop-solver 為 AGPL,純自用驅動其進程在 D4 下可行,但日後分發需審 AGPL §13(見 §8)。此為**選項、非取代**從零重寫的 M1 主線。
+
+> **📊 GPU 投資回報門檻(R7,M3 前置決策)**:M2 完成後、進 M3 **前**,先做一次定量實驗——用 postflop-solver(或 M2 的 slab CPU 參考)**開 bunching** 解一個典型中型 turn spot(雙方各 ~200 combo),記錄達 exploitability ≤ pot×0.005 的**迭代數與耗時**。**若純 CPU 已能在數十秒內收斂 → M3(GPU)優先度下調**(M1+M2+M4 的純 CPU 精確解本身即完整可用的 Phase 1 交付物)。GPU 達標門檻建議:中型 spot **≥3× CPU 加速**(對照 M3.md G0-1 的 back-of-envelope 粗估)。
 
 ---
 

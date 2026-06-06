@@ -1,0 +1,590 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>SOLVER·LAB — GTO Study (mockup)</title>
+<!--
+  slab-ui 風格 mockup（M4 風格交付）— 靜態，詳細前端由別人實作。
+  美學：felt & brass instrument（撲克氈黑 + 黃銅金 + 精密數據儀表）。
+  資料綁定點以 data-bind="<slab-cli JSON 路徑>" 標註，見 style-spec.md。
+  字體：Bricolage Grotesque（標題）/ IBM Plex Mono（數據）。
+-->
+<link rel="preconnect" href="https://fonts.googleapis.com" />
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+<link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,500;12..96,700;12..96,800&family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+<style>
+  :root {
+    /* ── 基底（felt）── */
+    --felt:        #0b0e0c;
+    --felt-2:      #0f1411;
+    --panel:       #131915;
+    --panel-2:     #171e19;
+    --raise-edge:  #1d2620;
+    --line:        rgba(228, 222, 200, 0.09);
+    --line-strong: rgba(228, 222, 200, 0.16);
+    /* ── 墨（文字）── */
+    --ink:      #e8e3d4;
+    --ink-dim:  #9aa093;
+    --ink-faint:#5f655b;
+    /* ── 黃銅（品牌/互動）── */
+    --brass:        #d4a548;
+    --brass-bright: #efc878;
+    --brass-deep:   #a87f2e;
+    /* ── 動作色盤（categorical，氈上易讀）── */
+    --fold:  #46555f;
+    --check: #2f9e8f;
+    --call:  #57b06a;
+    --bet:   #d99a3a;
+    --raise: #d96b3a;
+    --allin: #c64a44;
+    --grid-empty: #0c100d;
+    --radius: 3px;
+    --mono: "IBM Plex Mono", ui-monospace, monospace;
+    --disp: "Bricolage Grotesque", system-ui, sans-serif;
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+
+  html, body { height: 100%; }
+
+  body {
+    font-family: var(--mono);
+    color: var(--ink);
+    background:
+      radial-gradient(120% 90% at 50% -10%, #15201a 0%, var(--felt) 55%, #07090700 100%),
+      var(--felt);
+    background-attachment: fixed;
+    font-size: 13px;
+    line-height: 1.4;
+    -webkit-font-smoothing: antialiased;
+    overflow: hidden;
+  }
+
+  /* 顆粒紋理疊層（氛圍） */
+  body::before {
+    content: "";
+    position: fixed; inset: 0;
+    pointer-events: none;
+    z-index: 9999;
+    opacity: 0.035;
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='140' height='140'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='3'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
+  }
+
+  /* ── 版面 ── */
+  .app {
+    height: 100vh;
+    display: grid;
+    grid-template-rows: 52px 1fr;
+    grid-template-columns: 296px 1fr 332px;
+    grid-template-areas:
+      "top top top"
+      "rail board detail";
+  }
+
+  /* ── 頂列 ── */
+  .topbar {
+    grid-area: top;
+    display: flex; align-items: center; gap: 20px;
+    padding: 0 20px;
+    border-bottom: 1px solid var(--line-strong);
+    background: linear-gradient(180deg, var(--panel-2), var(--felt-2));
+  }
+  .wordmark {
+    font-family: var(--disp);
+    font-weight: 800;
+    font-size: 17px;
+    letter-spacing: 0.04em;
+    color: var(--ink);
+    display: flex; align-items: baseline; gap: 2px;
+  }
+  .wordmark .dot { color: var(--brass); }
+  .wordmark .tag {
+    font-family: var(--mono); font-weight: 500;
+    font-size: 9px; letter-spacing: 0.22em;
+    color: var(--ink-faint); text-transform: uppercase;
+    margin-left: 8px; align-self: center;
+    padding: 2px 7px; border: 1px solid var(--line); border-radius: 100px;
+  }
+  .top-readouts { margin-left: auto; display: flex; gap: 26px; align-items: center; }
+  .ro { display: flex; flex-direction: column; gap: 1px; }
+  .ro .k { font-size: 8.5px; letter-spacing: 0.18em; text-transform: uppercase; color: var(--ink-faint); }
+  .ro .v { font-size: 13px; color: var(--ink); font-weight: 500; }
+  .ro .v.good { color: var(--brass-bright); }
+  .pulse {
+    width: 7px; height: 7px; border-radius: 50%;
+    background: var(--call); box-shadow: 0 0 8px var(--call);
+    animation: pulse 2.4s infinite ease-in-out;
+  }
+  @keyframes pulse { 0%,100%{opacity:1;} 50%{opacity:0.35;} }
+
+  /* ── 共用面板 ── */
+  .panel-label {
+    font-family: var(--mono); font-size: 9px; font-weight: 600;
+    letter-spacing: 0.24em; text-transform: uppercase;
+    color: var(--brass); margin-bottom: 10px;
+    display: flex; align-items: center; gap: 8px;
+  }
+  .panel-label::after { content: ""; flex: 1; height: 1px; background: var(--line); }
+
+  /* ── 左軌（spot 輸入）── */
+  .rail {
+    grid-area: rail;
+    border-right: 1px solid var(--line-strong);
+    background: linear-gradient(180deg, var(--felt-2), var(--felt));
+    padding: 18px 16px; overflow-y: auto;
+  }
+  .field { margin-bottom: 14px; }
+  .field > label {
+    display: block; font-size: 9.5px; letter-spacing: 0.12em;
+    text-transform: uppercase; color: var(--ink-dim); margin-bottom: 5px;
+  }
+  .input, textarea.input {
+    width: 100%; background: var(--felt); color: var(--ink);
+    border: 1px solid var(--line-strong); border-radius: var(--radius);
+    padding: 7px 9px; font-family: var(--mono); font-size: 12px;
+    resize: none; outline: none; transition: border-color .15s, box-shadow .15s;
+  }
+  .input:focus, textarea.input:focus {
+    border-color: var(--brass-deep);
+    box-shadow: 0 0 0 1px var(--brass-deep), 0 0 14px rgba(212,165,72,.12);
+  }
+  .range-tag { color: var(--check); }
+  .row2 { display: grid; grid-template-columns: 1fr 1fr; gap: 9px; }
+  .row3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 7px; }
+
+  /* board card chips */
+  .board-input { display: flex; gap: 6px; }
+  .cardchip {
+    flex: 1; aspect-ratio: 3/4; border-radius: var(--radius);
+    display: flex; align-items: center; justify-content: center;
+    font-weight: 600; font-size: 15px; position: relative;
+    border: 1px solid var(--line-strong); background: var(--felt);
+    color: var(--ink-faint);
+  }
+  .cardchip.dealt { background: #f4f0e4; border-color: #d8d2bf; box-shadow: 0 2px 8px rgba(0,0,0,.4); }
+  .cardchip.dealt.s-d { color: #2a6fb0; }   /* diamonds */
+  .cardchip.dealt.s-h { color: #c0392b; }   /* hearts */
+  .cardchip.dealt.s-c { color: #1f7a3d; }   /* clubs */
+  .cardchip.dealt.s-s { color: #1a1a1a; }   /* spades */
+  .cardchip .street { position: absolute; bottom: 2px; font-size: 6.5px; letter-spacing: .1em; color: var(--ink-faint); font-weight: 500; text-transform: uppercase; }
+
+  /* toggles & knobs */
+  .knob-row { display: flex; align-items: center; justify-content: space-between; padding: 8px 0; border-bottom: 1px solid var(--line); }
+  .knob-row:last-child { border-bottom: none; }
+  .knob-row .kl { font-size: 11px; color: var(--ink); }
+  .knob-row .kl small { display: block; font-size: 8.5px; color: var(--ink-faint); letter-spacing: .04em; }
+  .seg { display: inline-flex; border: 1px solid var(--line-strong); border-radius: 100px; overflow: hidden; }
+  .seg button {
+    background: transparent; color: var(--ink-dim); border: none;
+    font-family: var(--mono); font-size: 10px; letter-spacing: .08em;
+    padding: 4px 10px; cursor: pointer; transition: all .15s;
+  }
+  .seg button.on { background: var(--brass); color: #1a140a; font-weight: 600; }
+  .toggle { width: 38px; height: 21px; border-radius: 100px; background: var(--felt); border: 1px solid var(--line-strong); position: relative; cursor: pointer; transition: background .2s; }
+  .toggle::after { content:""; position:absolute; top: 2px; left: 2px; width: 15px; height: 15px; border-radius: 50%; background: var(--ink-faint); transition: all .2s; }
+  .toggle.on { background: rgba(212,165,72,.25); border-color: var(--brass-deep); }
+  .toggle.on::after { left: 19px; background: var(--brass-bright); }
+
+  .solve-btn {
+    width: 100%; margin-top: 16px; padding: 12px;
+    font-family: var(--disp); font-weight: 700; font-size: 14px;
+    letter-spacing: 0.08em; text-transform: uppercase;
+    color: #1a140a; cursor: pointer; border: none; border-radius: var(--radius);
+    background: linear-gradient(180deg, var(--brass-bright), var(--brass));
+    box-shadow: 0 1px 0 var(--brass-bright) inset, 0 6px 18px rgba(212,165,72,.18);
+    transition: transform .1s, box-shadow .2s;
+  }
+  .solve-btn:hover { box-shadow: 0 1px 0 var(--brass-bright) inset, 0 8px 26px rgba(212,165,72,.32); }
+  .solve-btn:active { transform: translateY(1px); }
+
+  /* ── 中央（board + nav + grid）── */
+  .board {
+    grid-area: board; overflow: hidden;
+    display: flex; flex-direction: column; padding: 16px 22px;
+  }
+  /* nav 麵包屑 */
+  .nav-path { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; margin-bottom: 14px; font-size: 11px; }
+  .crumb {
+    padding: 4px 11px; border-radius: 100px; border: 1px solid var(--line-strong);
+    background: var(--panel); color: var(--ink-dim); cursor: pointer;
+    display: flex; align-items: center; gap: 6px; transition: all .15s;
+  }
+  .crumb:hover { border-color: var(--brass-deep); color: var(--ink); }
+  .crumb.active { background: var(--brass); color: #1a140a; border-color: var(--brass); font-weight: 600; }
+  .crumb .amt { font-weight: 600; }
+  .crumb-sep { color: var(--ink-faint); }
+  .crumb.chance { border-style: dashed; }
+
+  /* 中央上排：board 大圖 + node 資訊 */
+  .stage { display: flex; gap: 22px; align-items: center; margin-bottom: 16px; }
+  .board-cards { display: flex; gap: 7px; }
+  .bc {
+    width: 42px; height: 58px; border-radius: 4px;
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    font-weight: 700; font-size: 19px; line-height: 1;
+    background: #f4f0e4; box-shadow: 0 3px 10px rgba(0,0,0,.45);
+    position: relative; animation: deal .4s backwards;
+  }
+  .bc small { font-size: 11px; margin-top: 2px; }
+  .bc.s-d { color: #2a6fb0; } .bc.s-h { color: #c0392b; } .bc.s-c { color: #1f7a3d; } .bc.s-s { color: #1a1a1a; }
+  .bc.empty { background: var(--felt); border: 1px dashed var(--line-strong); color: var(--ink-faint); box-shadow: none; }
+  @keyframes deal { from { opacity: 0; transform: translateY(-8px) rotate(-4deg); } }
+  .node-meta { display: flex; flex-direction: column; gap: 6px; }
+  .to-act { font-family: var(--disp); font-weight: 700; font-size: 15px; }
+  .to-act .who { color: var(--brass-bright); }
+  .pot-info { font-size: 11px; color: var(--ink-dim); }
+  .pot-info b { color: var(--ink); font-weight: 600; }
+  .avail { display: flex; gap: 6px; }
+  .avail .a {
+    font-size: 10px; padding: 3px 9px; border-radius: 100px;
+    border: 1px solid var(--line-strong); color: var(--ink-dim);
+    display: flex; align-items: center; gap: 5px;
+  }
+  .avail .a .sw { width: 8px; height: 8px; border-radius: 2px; }
+
+  /* view 切換 */
+  .grid-head { display: flex; align-items: center; margin-bottom: 10px; gap: 14px; }
+  .grid-head .panel-label { margin: 0; flex: 0 0 auto; }
+  .view-seg { margin-left: auto; }
+
+  /* ── 13×13 矩陣（主角）── */
+  .matrix-wrap { flex: 1; display: flex; align-items: center; justify-content: center; min-height: 0; }
+  .matrix {
+    display: grid; grid-template-columns: repeat(13, 1fr); gap: 2px;
+    width: min(100%, calc(100vh - 320px)); aspect-ratio: 1;
+    padding: 8px; background: var(--felt-2);
+    border: 1px solid var(--line-strong); border-radius: 5px;
+    box-shadow: inset 0 0 40px rgba(0,0,0,.4);
+  }
+  .cell {
+    position: relative; border-radius: 2px; overflow: hidden;
+    cursor: pointer; background: var(--grid-empty);
+    border: 1px solid transparent;
+    transition: transform .08s, border-color .12s, box-shadow .12s;
+    animation: cellin .5s backwards;
+  }
+  @keyframes cellin { from { opacity: 0; transform: scale(.6); } }
+  .cell .bars { position: absolute; inset: 0; display: flex; }
+  .cell .bars span { height: 100%; }
+  .cell .heat { position: absolute; inset: 0; }
+  .cell .lbl {
+    position: absolute; top: 2px; left: 3px; z-index: 2;
+    font-size: 8.5px; font-weight: 600; letter-spacing: -.02em;
+    color: rgba(255,255,255,.92); text-shadow: 0 1px 2px rgba(0,0,0,.7);
+  }
+  .cell .val {
+    position: absolute; bottom: 2px; right: 3px; z-index: 2;
+    font-size: 7.5px; color: rgba(255,255,255,.82); text-shadow: 0 1px 2px rgba(0,0,0,.8);
+  }
+  .cell.pair { border-color: rgba(239,200,120,.28); }
+  .cell:hover { transform: scale(1.18); z-index: 5; border-color: var(--brass-bright); box-shadow: 0 4px 16px rgba(0,0,0,.6); }
+  .cell.sel { border-color: var(--brass-bright); box-shadow: 0 0 0 2px var(--brass-bright), 0 4px 16px rgba(0,0,0,.6); z-index: 4; }
+
+  /* ── 右欄（detail）── */
+  .detail {
+    grid-area: detail; border-left: 1px solid var(--line-strong);
+    background: linear-gradient(180deg, var(--felt-2), var(--felt));
+    padding: 18px 16px; overflow-y: auto;
+  }
+  .hand-head { display: flex; align-items: baseline; gap: 10px; margin-bottom: 4px; }
+  .hand-head .h { font-family: var(--disp); font-weight: 800; font-size: 30px; letter-spacing: -.01em; }
+  .hand-head .combos { font-size: 10px; color: var(--ink-faint); }
+  .hand-sub { font-size: 10px; color: var(--ink-dim); margin-bottom: 16px; }
+
+  .stat-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 18px; }
+  .stat { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 9px 11px; }
+  .stat .sk { font-size: 8.5px; letter-spacing: .16em; text-transform: uppercase; color: var(--ink-faint); }
+  .stat .sv { font-size: 18px; font-weight: 600; margin-top: 3px; }
+  .stat .sv.ev-pos { color: var(--call); } .stat .sv.ev-neg { color: var(--allin); }
+
+  /* per-action 策略條 */
+  .act-bars { display: flex; flex-direction: column; gap: 9px; margin-bottom: 20px; }
+  .act-bar .top { display: flex; justify-content: space-between; font-size: 10px; margin-bottom: 4px; }
+  .act-bar .top .name { display: flex; align-items: center; gap: 6px; color: var(--ink); }
+  .act-bar .top .name .sw { width: 9px; height: 9px; border-radius: 2px; }
+  .act-bar .top .freq { color: var(--ink-dim); font-weight: 500; }
+  .act-bar .track { height: 7px; background: var(--felt); border-radius: 100px; overflow: hidden; }
+  .act-bar .track .fill { height: 100%; border-radius: 100px; animation: grow .6s ease-out backwards; }
+  @keyframes grow { from { width: 0 !important; } }
+
+  /* 範圍動作頻率（aggregate） */
+  .agg { display: flex; height: 26px; border-radius: var(--radius); overflow: hidden; margin-bottom: 6px; border: 1px solid var(--line); }
+  .agg span { display: flex; align-items: center; justify-content: center; font-size: 9px; color: rgba(0,0,0,.6); font-weight: 600; }
+  .legend { display: flex; flex-wrap: wrap; gap: 8px 14px; margin-top: 10px; }
+  .legend .li { display: flex; align-items: center; gap: 5px; font-size: 10px; color: var(--ink-dim); }
+  .legend .li .sw { width: 10px; height: 10px; border-radius: 2px; }
+
+  .summary { margin-top: 20px; padding-top: 16px; border-top: 1px solid var(--line); }
+  .summary .sr { display: flex; justify-content: space-between; padding: 5px 0; font-size: 11px; }
+  .summary .sr .k { color: var(--ink-dim); }
+  .summary .sr .v { color: var(--ink); font-weight: 500; }
+
+  ::-webkit-scrollbar { width: 8px; }
+  ::-webkit-scrollbar-thumb { background: var(--raise-edge); border-radius: 100px; }
+  ::-webkit-scrollbar-track { background: transparent; }
+</style>
+</head>
+<body>
+<div class="app">
+
+  <!-- ═══ 頂列 ═══ -->
+  <header class="topbar">
+    <div class="wordmark">SOLVER<span class="dot">·</span>LAB <span class="tag">Tier&nbsp;A+ · HU 精確</span></div>
+    <div class="top-readouts">
+      <div class="ro"><span class="k">Exploitability</span><span class="v good" data-bind="solve.exploitability">0.0021 <small style="color:var(--ink-faint)">% pot</small></span></div>
+      <div class="ro"><span class="k">Game value</span><span class="v" data-bind="solve.game_value_oop">−0.56&nbsp;<span style="color:var(--ink-faint)">/</span>&nbsp;+0.56</span></div>
+      <div class="ro"><span class="k">Nodes</span><span class="v" data-bind="solve.memory_bytes">533K · 1.1 GB</span></div>
+      <div class="ro"><span class="k">Backend</span><span class="v">CPU · DCFR+</span></div>
+      <div class="ro" style="flex-direction:row; align-items:center; gap:7px;"><span class="pulse"></span><span class="v" style="font-size:11px">engine ready</span></div>
+    </div>
+  </header>
+
+  <!-- ═══ 左軌：spot 輸入 ═══ -->
+  <aside class="rail">
+    <div class="panel-label">Spot</div>
+    <div class="field">
+      <label>OOP range <span class="range-tag">· 250 combos</span></label>
+      <textarea class="input" rows="2" data-bind="solve.oop_range">66+, A8s+, AJo+, K9s+, KQo, QTs+, JTs, 96s+, 75s+, 54s</textarea>
+    </div>
+    <div class="field">
+      <label>IP range <span class="range-tag">· 189 combos</span></label>
+      <textarea class="input" rows="2" data-bind="solve.ip_range">QQ-22, AQs-A2s, ATo+, K5s+, KJo+, Q8s+, J8s+, T7s+</textarea>
+    </div>
+    <div class="field">
+      <label>Board</label>
+      <div class="board-input">
+        <div class="cardchip dealt s-c">K<small>♣</small><span class="street">flop</span></div>
+        <div class="cardchip dealt s-d">9<small>♦</small><span class="street">flop</span></div>
+        <div class="cardchip dealt s-s">4<small>♠</small><span class="street">flop</span></div>
+        <div class="cardchip">+<span class="street">turn</span></div>
+        <div class="cardchip">+<span class="street">river</span></div>
+      </div>
+    </div>
+    <div class="row2 field">
+      <div><label>Pot</label><input class="input" value="60" data-bind="solve.pot" /></div>
+      <div><label>Stack</label><input class="input" value="190" data-bind="solve.stack" /></div>
+    </div>
+    <div class="field">
+      <label>Bet sizes / Raise</label>
+      <div class="row2">
+        <input class="input" value="33%, 75%" data-bind="solve.bet_sizes" />
+        <input class="input" value="2.5x" data-bind="solve.raise_sizes" />
+      </div>
+    </div>
+
+    <div class="panel-label" style="margin-top:20px">Knobs</div>
+    <div class="knob-row">
+      <div class="kl">Iterations <small>DCFR+ 主迴圈</small></div>
+      <input class="input" style="width:74px; text-align:right" value="1000" data-bind="solve.iterations" />
+    </div>
+    <div class="knob-row">
+      <div class="kl">Accuracy <small>target % pot</small></div>
+      <input class="input" style="width:74px; text-align:right" value="0.30" data-bind="solve.target" />
+    </div>
+    <div class="knob-row">
+      <div class="kl">Bunching <small>精確去牌</small></div>
+      <div class="toggle" onclick="this.classList.toggle('on')" data-bind="solve.bunching_fold_ranges"></div>
+    </div>
+    <div class="knob-row">
+      <div class="kl">int16 壓縮 <small>記憶體砍半</small></div>
+      <div class="toggle on" onclick="this.classList.toggle('on')" data-bind="solve.compression"></div>
+    </div>
+    <div class="knob-row">
+      <div class="kl">Backend</div>
+      <div class="seg"><button class="on">CPU</button><button>GPU</button></div>
+    </div>
+
+    <button class="solve-btn">Solve ▸</button>
+  </aside>
+
+  <!-- ═══ 中央：board + nav + 矩陣 ═══ -->
+  <main class="board">
+    <!-- 導覽麵包屑（action history → slab-cli navigate） -->
+    <nav class="nav-path" data-bind="node.history">
+      <div class="crumb">Root</div>
+      <span class="crumb-sep">›</span>
+      <div class="crumb">OOP Check</div>
+      <span class="crumb-sep">›</span>
+      <div class="crumb">IP <span class="amt" style="color:var(--bet)">Bet 20</span></div>
+      <span class="crumb-sep">›</span>
+      <div class="crumb active">OOP · to act</div>
+    </nav>
+
+    <div class="stage">
+      <div class="board-cards" data-bind="node.board">
+        <div class="bc s-c">K<small>♣</small></div>
+        <div class="bc s-d">9<small>♦</small></div>
+        <div class="bc s-s">4<small>♠</small></div>
+        <div class="bc empty">turn</div>
+        <div class="bc empty">river</div>
+      </div>
+      <div class="node-meta">
+        <div class="to-act"><span class="who" data-bind="node.current_player">OOP</span> to act · facing Bet 20</div>
+        <div class="pot-info">Pot <b>100</b> · to call <b>20</b> · SPR <b>1.7</b></div>
+        <div class="avail" data-bind="node.available_actions">
+          <span class="a"><span class="sw" style="background:var(--fold)"></span>Fold</span>
+          <span class="a"><span class="sw" style="background:var(--call)"></span>Call</span>
+          <span class="a"><span class="sw" style="background:var(--raise)"></span>Raise 50</span>
+          <span class="a"><span class="sw" style="background:var(--allin)"></span>All-in 190</span>
+        </div>
+      </div>
+    </div>
+
+    <div class="grid-head">
+      <div class="panel-label" style="margin:0">Strategy matrix · OOP</div>
+      <div class="seg view-seg" id="viewSeg">
+        <button class="on" data-view="strategy">Strategy</button>
+        <button data-view="ev">EV</button>
+        <button data-view="equity">Equity</button>
+      </div>
+    </div>
+
+    <div class="matrix-wrap">
+      <div class="matrix" id="matrix"><!-- JS 生成 169 cell --></div>
+    </div>
+  </main>
+
+  <!-- ═══ 右欄：選中手牌 detail ═══ -->
+  <aside class="detail">
+    <div class="panel-label">Hand detail</div>
+    <div class="hand-head"><span class="h" id="dHand">AKs</span><span class="combos" id="dCombos">4 combos · 1.2% range</span></div>
+    <div class="hand-sub" id="dSub">點選矩陣任一格查看逐手解。</div>
+
+    <div class="stat-grid">
+      <div class="stat"><div class="sk">EV (chips)</div><div class="sv ev-pos" id="dEv">+38.4</div></div>
+      <div class="stat"><div class="sk">Equity</div><div class="sv" id="dEq">61.2%</div></div>
+    </div>
+
+    <div class="panel-label">Action strategy</div>
+    <div class="act-bars" id="dActs"><!-- JS --></div>
+
+    <div class="panel-label">Range frequency</div>
+    <div class="agg" id="agg"></div>
+    <div class="legend" id="legend"></div>
+
+    <div class="summary">
+      <div class="sr"><span class="k">Exploitability</span><span class="v">0.0021% pot</span></div>
+      <div class="sr"><span class="k">Game value (OOP)</span><span class="v">−0.557 bb</span></div>
+      <div class="sr"><span class="k">Tree nodes</span><span class="v">533,116</span></div>
+      <div class="sr"><span class="k">Memory (int16)</span><span class="v">548 MB</span></div>
+      <div class="sr"><span class="k">Solve time</span><span class="v">2.4 min · 1000 it</span></div>
+    </div>
+  </aside>
+</div>
+
+<script>
+/* ───────────────────────────────────────────────────────────────────────────
+   mockup 資料生成（樣本）。真實前端改以 slab-cli JSON 餵入：
+     strategy 矩陣 ← {"cmd":"strategy"} 的 hands[] + strategy[action][hand]
+     EV/equity   ← {"cmd":"values","player":0} 的 ev[]/equity[]
+   此處以 hand strength 推出合理樣貌，純展示風格。
+   ─────────────────────────────────────────────────────────────────────────── */
+const RANKS = ['A','K','Q','J','T','9','8','7','6','5','4','3','2'];
+const ACTIONS = [
+  { key:'fold',  name:'Fold',     color:getCSS('--fold')  },
+  { key:'call',  name:'Call',     color:getCSS('--call')  },
+  { key:'bet',   name:'Bet 20',   color:getCSS('--bet')   },
+  { key:'raise', name:'Raise 50', color:getCSS('--raise') },
+  { key:'allin', name:'All-in',   color:getCSS('--allin') },
+];
+function getCSS(v){ return getComputedStyle(document.documentElement).getPropertyValue(v).trim(); }
+
+// 每個 169 標籤的 strength 0..1（pair > suited > offsuit，高牌加權）
+function strength(i, j) {
+  const hi = Math.min(i, j), lo = Math.max(i, j);
+  const pair = i === j;
+  const suited = i < j;            // 上三角 = suited
+  const rv = (12 - hi) / 12;        // 高張接近 1
+  const rv2 = (12 - lo) / 12;
+  let s = 0.45*rv + 0.30*rv2;
+  if (pair) s += 0.34 + 0.02*rv;
+  else if (suited) s += 0.10;
+  const conn = 1 - Math.min(Math.abs(i-j),4)/4;
+  s += 0.06*conn*suited;
+  return Math.max(0, Math.min(1, s));
+}
+// strength → 動作混合
+function mix(s) {
+  // 弱：fold/call；中：call/bet 混；強:bet/raise；極強:raise/allin
+  let f=0,c=0,b=0,r=0,a=0;
+  if (s < 0.28)        { f = 1 - s*1.6; c = 1-f; }
+  else if (s < 0.52)   { c = 0.55 + (0.5-s); b = 1-c; }
+  else if (s < 0.74)   { b = 0.62; c = 0.18; r = 0.20; }
+  else if (s < 0.9)    { b = 0.40; r = 0.50; a = 0.10; }
+  else                 { r = 0.55; a = 0.40; b = 0.05; }
+  const t=f+c+b+r+a; return { fold:f/t, call:c/t, bet:b/t, raise:r/t, allin:a/t };
+}
+function heat(v, lo, hi) { // 值 → 黃銅↔藍 diverging
+  const t = Math.max(0, Math.min(1, (v-lo)/(hi-lo)));
+  const cold=[46,79,110], warm=[239,200,120];
+  const c = cold.map((x,k)=> Math.round(x + (warm[k]-x)*t));
+  return `rgb(${c[0]},${c[1]},${c[2]})`;
+}
+
+const cells = [];
+const matrix = document.getElementById('matrix');
+for (let i=0;i<13;i++) for (let j=0;j<13;j++) {
+  const hi=Math.min(i,j), lo=Math.max(i,j), pair=i===j, suited=i<j;
+  const label = pair ? RANKS[i]+RANKS[i] : RANKS[hi]+RANKS[lo]+(suited?'s':'o');
+  const s = strength(i,j);
+  const m = mix(s);
+  const ev = (s-0.5)*90 + (Math.random()-0.5)*4;
+  const eq = Math.max(0.02, Math.min(0.98, s*0.85 + 0.12 + (Math.random()-0.5)*0.04));
+  const el = document.createElement('div');
+  el.className = 'cell' + (pair?' pair':'');
+  el.style.animationDelay = ((i+j)*7)+'ms';
+  el.dataset.label = label; el.dataset.s = s;
+  el.innerHTML =
+    `<div class="bars">`+ACTIONS.map(a=>`<span style="width:${(m[a.key]*100).toFixed(1)}%;background:${a.color}"></span>`).join('')+`</div>`+
+    `<div class="heat" style="display:none"></div>`+
+    `<span class="lbl">${label}</span><span class="val"></span>`;
+  el._mix=m; el._ev=ev; el._eq=eq; el._label=label; el._s=s;
+  el.addEventListener('click', ()=>selectCell(el));
+  matrix.appendChild(el); cells.push(el);
+}
+
+function setView(v) {
+  cells.forEach(el=>{
+    const bars=el.querySelector('.bars'), hm=el.querySelector('.heat'), val=el.querySelector('.val');
+    if (v==='strategy'){ bars.style.display='flex'; hm.style.display='none'; val.textContent=''; }
+    else if (v==='ev'){ bars.style.display='none'; hm.style.display='block'; hm.style.background=heat(el._ev,-45,45); val.textContent=(el._ev>=0?'+':'')+el._ev.toFixed(0); }
+    else { bars.style.display='none'; hm.style.display='block'; hm.style.background=heat(el._eq,0,1); val.textContent=(el._eq*100).toFixed(0); }
+  });
+}
+document.querySelectorAll('#viewSeg button').forEach(b=>b.addEventListener('click',()=>{
+  document.querySelectorAll('#viewSeg button').forEach(x=>x.classList.remove('on'));
+  b.classList.add('on'); setView(b.dataset.view);
+}));
+
+function selectCell(el){
+  cells.forEach(c=>c.classList.remove('sel')); el.classList.add('sel');
+  document.getElementById('dHand').textContent = el._label;
+  const pair = el._label.length===2, suited = el._label.endsWith('s');
+  const combos = pair?6:(suited?4:12);
+  document.getElementById('dCombos').textContent = `${combos} combos · ${(combos/1326*100).toFixed(1)}% range`;
+  document.getElementById('dSub').textContent = pair?'口袋對子':(suited?'同花':'非同花');
+  const ev=el._ev, eq=el._eq;
+  const dEv=document.getElementById('dEv'); dEv.textContent=(ev>=0?'+':'')+ev.toFixed(1); dEv.className='sv '+(ev>=0?'ev-pos':'ev-neg');
+  document.getElementById('dEq').textContent=(eq*100).toFixed(1)+'%';
+  const m=el._mix;
+  document.getElementById('dActs').innerHTML = ACTIONS.filter(a=>m[a.key]>0.005).map(a=>`
+    <div class="act-bar"><div class="top"><span class="name"><span class="sw" style="background:${a.color}"></span>${a.name}</span><span class="freq">${(m[a.key]*100).toFixed(1)}%</span></div>
+    <div class="track"><div class="fill" style="width:${(m[a.key]*100).toFixed(1)}%;background:${a.color}"></div></div></div>`).join('');
+}
+
+// 範圍 aggregate 頻率（樣本平均）
+(function(){
+  const sum={fold:0,call:0,bet:0,raise:0,allin:0}; let n=0;
+  cells.forEach(el=>{ const w=el._label.length===2?6:(el._label.endsWith('s')?4:12); for(const k in sum) sum[k]+=el._mix[k]*w; n+=w; });
+  const agg=document.getElementById('agg');
+  agg.innerHTML = ACTIONS.map(a=>{const p=sum[a.key]/n*100; return p>0.5?`<span style="width:${p}%;background:${a.color}">${p.toFixed(0)}</span>`:'';}).join('');
+  document.getElementById('legend').innerHTML = ACTIONS.map(a=>`<span class="li"><span class="sw" style="background:${a.color}"></span>${a.name}</span>`).join('');
+})();
+
+setView('strategy');
+// 預選一個展示格（AKs）
+selectCell(cells.find(c=>c._label==='AKs'));
+</script>
+</body>
+</html>
