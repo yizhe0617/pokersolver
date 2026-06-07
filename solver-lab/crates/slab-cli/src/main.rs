@@ -19,6 +19,7 @@
 mod protocol;
 mod solution_store; // 解庫(lib-build):方案序列化 + build/lookup 命令
 mod lib_build; // 解庫(lib-build):批次驅動(spot 清單 → 解 → 寫庫 + 索引)+ build-lib/lookup-lib 子命令
+mod lib_suitmap; // 解庫:非-canonical flop 查表(花色置換 σ → canonical 代表)+ lookup-flop 子命令
 
 use protocol::{handle, Request};
 use slab_cfr::game::SlabGame;
@@ -26,14 +27,20 @@ use std::io::{BufRead, Write};
 use std::panic::AssertUnwindSafe;
 
 fn main() {
-    // 解庫(lib-build)子命令(批次,非 stdio 引擎):`slab build-lib <spec.json> <out_dir>` / `slab lookup-lib <out_dir> <key>`。
+    // 解庫(lib-build)子命令(批次,非 stdio 引擎):`slab build-lib <spec.json> <out_dir> [--i16]` / `slab lookup-lib <out_dir> <key>`。
     let args: Vec<String> = std::env::args().collect();
-    match args.get(1).map(String::as_str) {
+    // 旗標(可置於任意位置):`--i16` int16 壓縮(blob 減半);`--resume` 跳過已建方案檔續建。
+    let build_opts = lib_build::BuildOpts {
+        compress_i16: args.iter().any(|a| a == "--i16"),
+        resume: args.iter().any(|a| a == "--resume"),
+    };
+    let pos: Vec<&String> = args.iter().filter(|a| !matches!(a.as_str(), "--i16" | "--resume")).collect();
+    match pos.get(1).map(|s| s.as_str()) {
         Some("build-lib") => {
-            let (spec, out) = (args.get(2), args.get(3));
+            let (spec, out) = (pos.get(2), pos.get(3));
             let r = match (spec, out) {
-                (Some(s), Some(o)) => lib_build::run_cli(s, o),
-                _ => Err("用法:slab build-lib <spec.json> <out_dir>".into()),
+                (Some(s), Some(o)) => lib_build::run_cli(s, o, build_opts),
+                _ => Err("用法:slab build-lib <spec.json> <out_dir> [--i16] [--resume]".into()),
             };
             if let Err(e) = r {
                 eprintln!("build-lib 失敗:{e}");
@@ -42,7 +49,7 @@ fn main() {
             return;
         }
         Some("lookup-lib") => {
-            let (out, key) = (args.get(2), args.get(3));
+            let (out, key) = (pos.get(2), pos.get(3));
             let r = match (out, key) {
                 (Some(o), Some(k)) => lib_build::run_lookup_cli(o, k),
                 _ => Err("用法:slab lookup-lib <out_dir> <key>".into()),
@@ -54,13 +61,26 @@ fn main() {
             return;
         }
         Some("build-flop-lib") => {
-            let (template, out) = (args.get(2), args.get(3));
+            let (template, out) = (pos.get(2), pos.get(3));
             let r = match (template, out) {
-                (Some(t), Some(o)) => lib_build::run_build_flop_lib_cli(t, o),
-                _ => Err("用法:slab build-flop-lib <template.json> <out_dir>(1755 canonical flops)".into()),
+                (Some(t), Some(o)) => lib_build::run_build_flop_lib_cli(t, o, build_opts),
+                _ => Err("用法:slab build-flop-lib <template.json> <out_dir> [--i16] [--resume](1755 canonical flops)".into()),
             };
             if let Err(e) = r {
                 eprintln!("build-flop-lib 失敗:{e}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        Some("lookup-flop") => {
+            // 任意 flop → 庫中 canonical 代表 + σ(花色置換)。第 4 引數可選 initial_state(預設 flop)。
+            let (out, flop, state) = (pos.get(2), pos.get(3), pos.get(4));
+            let r = match (out, flop) {
+                (Some(o), Some(f)) => lib_suitmap::run_lookup_flop_cli(o, f, state.map(|s| s.as_str())),
+                _ => Err("用法:slab lookup-flop <out_dir> <flop> [initial_state]".into()),
+            };
+            if let Err(e) = r {
+                eprintln!("lookup-flop 失敗:{e}");
                 std::process::exit(1);
             }
             return;

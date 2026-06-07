@@ -1281,6 +1281,65 @@ impl crate::game::SlabGame {
         assert_eq!(off, blob.len(), "load_strategy_blob:blob 長度 {} 須 = strat_total_len {off}(spot 結構須相同)", blob.len());
     }
 
+    /// **解庫(int16 壓縮)**:全決策節點的**正規化平均策略**串成 flat blob(與 [`strategy_blob`] **同佈局**:
+    /// `node_arena` 序、每節點 `num_actions × num_hands` row-major)。每值 ∈ [0,1](per-hand 機率;全零手 → 均勻
+    /// `1/num_actions`)。int16 壓縮存 `round(p·32767)`,查表端 [`load_strategy_blob`] 注回(視為累積)+ 讀取端
+    /// 再正規化(`normalized_strategy` 除 per-hand 總和)→ 還原機率(量化容差 ~1e-4)。**僅非壓縮**。
+    pub fn normalized_strategy_blob(&self) -> Vec<f32> {
+        assert!(!self.compression_enabled, "normalized_strategy_blob:lib 以非壓縮解/存");
+        let mut out = Vec::new();
+        for n in &self.node_arena {
+            if n.is_terminal() || n.is_chance() {
+                continue;
+            }
+            out.extend(normalized_strategy(n.strategy(), n.num_actions));
+        }
+        out
+    }
+
+    /// **解庫(非-canonical flop 查表)**:把「結構相同的同構樹(全域花色置換 σ)」之策略 blob `src`
+    /// 翻譯注入本 game —— 逐決策節點以 `hand_perm[player]` 重排**手維度**(action 維度不動):
+    /// `dst[a][h] = src[a][hand_perm[player][h]]`。`hand_perm[p][h]` = 本(actual)game player p 第 h 手
+    /// 經 σ 後在 src(canonical)game 對應的手索引(由 [`crate::...`] 端的 hand_index_perm 算出)。
+    ///
+    /// **前提**:本 game 與 `src` 來源 game **逐決策節點對應**(同 betting 樹 ⇒ 同 `node_arena` 序、
+    /// 同 num_actions;花色對稱範圍 ⇒ 同 num_hands)。river-initial(無 chance 發牌)時必然成立;
+    /// flop/turn-initial 因同構縮減可能逐節點不對應 → 不適用(留待後續 board-frame 翻譯)。**僅非壓縮**。
+    pub fn load_translated_strategy_blob(&mut self, src: &[f32], hand_perm: &[Vec<usize>; 2]) {
+        assert!(!self.compression_enabled, "load_translated_strategy_blob:查表 game 須非壓縮重建");
+        let mut off = 0usize;
+        for n in &self.node_arena {
+            if n.is_terminal() || n.is_chance() {
+                continue;
+            }
+            let p = n.player();
+            debug_assert!(p < 2, "決策節點 player 須 0/1,got {p}");
+            let perm = &hand_perm[p];
+            let nh = perm.len();
+            let len = n.strategy().len();
+            assert_eq!(
+                len % nh.max(1),
+                0,
+                "load_translated_strategy_blob:節點策略長 {len} 非 num_hands {nh} 倍數(樹/範圍不對應?)"
+            );
+            let na = len.checked_div(nh).unwrap_or(0);
+            let dst = n.strategy.as_mut_slice();
+            for a in 0..na {
+                let base = a * nh;
+                for h in 0..nh {
+                    dst[base + h] = src[off + base + perm[h]];
+                }
+            }
+            off += len;
+        }
+        assert_eq!(
+            off,
+            src.len(),
+            "load_translated_strategy_blob:src 長度 {} 須 = strat_total_len {off}(spot 結構須相同)",
+            src.len()
+        );
+    }
+
     // ─────────────────────────────────────────────────────────────────────
     // M4 interpreter — 導覽 + 節點查詢(M4-1;無同構,彩虹 spot)
     // 📌 對齊 oracle game/interpreter.rs。M4-1 省略同構 swap(turn_swap/river_swap 恆 None),M4-3 補。
