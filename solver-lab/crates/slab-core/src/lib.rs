@@ -1,6 +1,6 @@
 //! `slab-core` — solver-lab 引擎共用型別(撲克表示、範圍、量化、HU 後翻 spot)。
 //!
-//! 隔離平行專案;設計見 `Phase1-架構設計書.md` §3。狀態:M0。
+//! 隔離平行專案;設計見 `Phase1-架構設計書.md` §3。狀態:M1-A 完成(+ M1-X2 `Range::is_suit_isomorphic`)。
 //! 與 `pokersolver` / `TexasSolver` 程式碼**不互通**。
 
 pub mod action;
@@ -125,8 +125,8 @@ mod tests {
         // M1:無 bunching(均勻牌庫)
         let spot_m1 = Spot {
             board: board.clone(),
-            oop_range: oop.clone(),
-            ip_range: ip.clone(),
+            oop_range: oop,
+            ip_range: ip,
             starting_pot: 60,
             effective_stack: 1000,
             bunching: None,

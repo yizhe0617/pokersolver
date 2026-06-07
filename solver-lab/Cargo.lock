@@ -3,6 +3,16 @@
 version = 4
 
 [[package]]
+name = "cc"
+version = "1.2.63"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "556e016178bb5662a08681bbe0f00f8e17631781a4dfc8c45e466e4b185ec27f"
+dependencies = [
+ "find-msvc-tools",
+ "shlex",
+]
+
+[[package]]
 name = "crossbeam-deque"
 version = "0.8.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -32,6 +42,12 @@ name = "either"
 version = "1.16.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "91622ff5e7162018101f2fea40d6ebf4a78bbe5a49736a2020649edf9693679e"
+
+[[package]]
+name = "find-msvc-tools"
+version = "0.1.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5baebc0774151f905a1a2cc41989300b1e6fbb29aff0ceffa1064fdd3088d582"
 
 [[package]]
 name = "itoa"
@@ -127,6 +143,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "shlex"
+version = "2.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
+
+[[package]]
 name = "slab-bunching"
 version = "0.0.0"
 dependencies = [
@@ -142,6 +164,7 @@ dependencies = [
  "slab-bunching",
  "slab-core",
  "slab-equity",
+ "slab-equity-cuda",
  "slab-eval",
  "slab-tree",
 ]
@@ -173,6 +196,9 @@ dependencies = [
 [[package]]
 name = "slab-equity-cuda"
 version = "0.0.0"
+dependencies = [
+ "cc",
+]
 
 [[package]]
 name = "slab-eval"

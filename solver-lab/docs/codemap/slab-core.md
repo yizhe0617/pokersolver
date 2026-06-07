@@ -22,7 +22,7 @@
 
 | 檔案 | 公開 API | 說明 |
 |------|---------|------|
-| **lib.rs** | re-export 全部下列型別 | crate 入口;`pub mod` + `pub use`。含 6 個 M0 型別測試(card 往返、combo_index 雙射/對 oracle 公式、HoleCards 拒同牌、quant 往返、可建 HU spot)。 |
+| **lib.rs** | re-export 全部下列型別 | crate 入口;`pub mod` + `pub use`。含 6 個型別單元測試(card 往返、combo_index 雙射/對 oracle 公式、HoleCards 拒同牌、quant 往返、可建 HU spot)。 |
 | **card.rs** | `Suit`(Clubs=0..Spades=3)、`Rank`(Two=0..Ace=12)、`Card`(u8)、`NUM_CARDS=52`;`Card::new/from_index/index/rank/suit`、`Display` | 單張牌與花色/點數;`index=rank*4+suit`。 |
 | **hand.rs** | `HoleCards`(`{lo,hi}` 保證 `lo<hi`)、`new/cards/contains` | 兩張底牌(無序,內部排序便於組合索引)。 |
 | **range.rs** | `NUM_COMBOS=1326`、`combo_index(HoleCards)`、`Range`(`[f32;1326]`)、`impl FromStr`、`new/set/get_weight/clear/raw_data/is_suit_symmetric/is_suit_isomorphic/index_to_hole/get_hands_weights/len/is_empty/iter/weight` | 手牌範圍。**FromStr = 手寫 token parser(零 regex)**:pair/suited/offsuit/4-char + `+`/`-`/`:weight` + 拒重複牌(near-verbatim port from oracle range.rs 解析語義)。`index_to_hole` 用閉式(card.rs:99-103);`get_hands_weights(board_mask)` 回不與 board 衝突的組合。**`is_suit_isomorphic(s1,s2)`(M1-X2)**:兩花色互換後權重不變(供 slab-cfr `CardConfig::isomorphism` 建花色等價類;有別於 `is_suit_symmetric` 的「全 4 花色對稱」)。 |

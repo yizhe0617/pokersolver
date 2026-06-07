@@ -22,7 +22,7 @@
 | 檔案 | 公開 API | 說明 |
 |------|---------|------|
 | **lib.rs** | `pub use hand::Hand` | crate 入口 + AGPL 衍生作品聲明。 |
-| **hand.rs** | `Hand{cards:[usize;7],num_cards}`;`new/add_card(Card)/contains/evaluate()->u16` | 評估器;另有 `pub(crate) add_card_index(usize)`(熱路徑/測試)、私有 `evaluate_internal/keep_n_msb/find_straight`(逐字照搬 hand.rs:1-130)。測試:`ranks_are_ordered_sanity`(每次跑)+ `#[ignore] test_all_hands`(133M 窮舉 gate,`cargo test -p slab-eval --release -- --ignored`)。 |
+| **hand.rs** | `Hand{cards:[usize;7],num_cards}`;`new/add_card(Card)/contains/evaluate()->u16` | 評估器;另有 `pub(crate) add_card_index(usize)`(熱路徑/測試)、私有 `evaluate_internal/keep_n_msb/find_straight`(逐字照搬 oracle hand.rs;本 crate hand.rs:19-144〔輔助 19-40 + evaluate_internal 44-144〕)。測試:`ranks_are_ordered_sanity`(每次跑)+ `#[ignore] test_all_hands`(133M 窮舉 gate,`cargo test -p slab-eval --release -- --ignored`)。 |
 | **hand_table.rs** | `pub(crate) const HAND_TABLE: [i32; 4824]` | 7 張評估查表;**逐字複製** oracle `hand_table.rs:1-561`,未改一字。 |
 
 > 變更同步:評估邏輯異動須回跑 133M gate;授權相關異動同步 NOTICES。

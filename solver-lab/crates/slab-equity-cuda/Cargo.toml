@@ -4,6 +4,10 @@ edition.workspace = true
 version.workspace = true
 license.workspace = true
 publish = false
-description = "CUDA C++ equity kernel + 粗界面 FFI 綁定(M3;M0 不編譯 CUDA)"
+description = "CUDA C++ equity kernel + 粗界面 FFI 綁定(M3;Phase G toolchain 證明)"
 
 [dependencies]
+
+[build-dependencies]
+# Phase G:用 cc 的 CUDA 支援呼叫 nvcc(Windows 下自動設定 MSVC host 編譯器環境)。
+cc = "1"

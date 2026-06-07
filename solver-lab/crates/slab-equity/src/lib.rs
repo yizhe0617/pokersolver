@@ -8,6 +8,9 @@
 //! 狀態:**M1-D 完成**(river 無 rake 的 fold + showdown 2-pass 純函式);
 //! **M2-C 完成**(bunching 終端:inner_product / inner_product_cond + evaluate_*_bunching)。
 
+// clippy:終端 fold/showdown 純函式參數本多(payoff/cfreach/per-hand offsets/strength…,對齊 oracle)→ 允許。
+#![allow(clippy::too_many_arguments)]
+
 mod evaluation;
 
 pub use evaluation::{

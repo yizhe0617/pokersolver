@@ -13,6 +13,9 @@
 //! ```
 //! 引擎載一次後常駐;後續 navigate/strategy/values 重用同一解,無需重解。
 
+// clippy:協定 doc 的清單後段落沿用現排版(純 doc 風格,零行為)。
+#![allow(clippy::doc_lazy_continuation)]
+
 mod protocol;
 
 use protocol::{handle, Request};

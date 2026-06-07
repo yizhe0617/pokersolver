@@ -6,6 +6,9 @@
 //!
 //! 狀態:**M1-A1 完成**(評估器 + 4824 查表移植;窮舉類別計數 gate 見 `hand::tests::test_all_hands`)。
 
+// clippy:`HAND_TABLE: [i32; 4824]` 是逐字移植的查表常數(const 內聯查表為刻意設計)→ 允許 `large_const_arrays`。
+#![allow(clippy::large_const_arrays)]
+
 mod hand;
 mod hand_table;
 

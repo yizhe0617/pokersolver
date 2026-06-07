@@ -488,7 +488,7 @@ impl std::str::FromStr for Range {
         let mut tokens: Vec<&str> = s.split(',').collect();
 
         // 移除末尾空元素(尾逗號)
-        if tokens.last().map_or(false, |t| t.is_empty()) {
+        if tokens.last().is_some_and(|t| t.is_empty()) {
             tokens.pop();
         }
 
@@ -561,8 +561,8 @@ fn validate_combo_token(token: &str) -> Result<(), String> {
     }
 
     // plus 範圍:去掉 '+' 再驗證
-    if token.ends_with('+') {
-        validate_single_combo(&token[..token.len() - 1])?;
+    if let Some(stripped) = token.strip_suffix('+') {
+        validate_single_combo(stripped)?;
         return Ok(());
     }
 

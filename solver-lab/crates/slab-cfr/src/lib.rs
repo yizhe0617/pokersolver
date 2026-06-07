@@ -5,11 +5,33 @@
 // M1-C 新增模組:node.rs / game.rs / storage.rs
 // M1-E:solver.rs(DCFR+ 求解迴圈;solve_iteration/run_iterations。exploitability/finalize 待 E1b)
 
+// clippy 風格決議(已驗證引擎的刻意風格;非預設加速、refactor 無益且有擾動位元風險):
+//   - `needless_range_loop`:DCFR+/equity 熱迴圈刻意用 index loop(per-hand 對應、與平行 chunk 索引一致)。
+//   - `too_many_arguments`:solver/評估熱函式參數本多(避免額外結構體配置)。
+//   - `excessive_precision`:oracle 黃金常數(測試)以全精度書寫(= 文件化 oracle 輸出,值不變)。
+//   - `field_reassign_with_default`:測試以 `default()` + 逐欄賦值建 SlabNode 較清楚(僅測試 setup)。
+//   - `unnecessary_unwrap`:評估路徑保留 `.expect("...")` 防禦性斷言(documents invariant;分支已先檢 None)。
+//   - `doc_lazy_continuation`:doc 註解的清單後段落沿用現排版(純 doc 風格,零行為)。
+#![allow(
+    clippy::needless_range_loop,
+    clippy::too_many_arguments,
+    clippy::excessive_precision,
+    clippy::field_reassign_with_default,
+    clippy::unnecessary_unwrap,
+    clippy::doc_lazy_continuation
+)]
+
 pub mod compress;
 pub mod node;
 pub mod game;
 pub mod solver;
 pub mod storage;
+// M3 Phase 1(S1):從 SlabGame 抽取 river GPU CFR 上傳資料(僅 gpu feature;純讀、不改既有引擎)。
+#[cfg(feature = "gpu")]
+pub mod gpu_export;
+// M3 M1:dense 終端(thread-per-row-transposed)上傳資料建構 + 對齊 gate(純讀、不改既有引擎)。
+#[cfg(feature = "gpu")]
+pub mod gpu_dense_terminal;
 
 pub use node::SlabNode;
 pub use game::{CardConfig, SlabGame};

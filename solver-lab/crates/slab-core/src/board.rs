@@ -20,7 +20,7 @@ impl Board {
     /// 建立公共牌;張數須為 3/4/5 且不重複,否則回傳 `None`。
     pub fn new(cards: Vec<Card>) -> Option<Board> {
         match cards.len() {
-            3 | 4 | 5 => {
+            3..=5 => {
                 for i in 0..cards.len() {
                     for j in (i + 1)..cards.len() {
                         if cards[i] == cards[j] {

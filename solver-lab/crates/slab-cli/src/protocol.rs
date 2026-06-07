@@ -60,7 +60,7 @@ fn parse_cards(s: &str) -> Result<Vec<Card>, String> {
     if compact.is_empty() {
         return Ok(Vec::new());
     }
-    if compact.chars().count() % 2 != 0 {
+    if !compact.chars().count().is_multiple_of(2) {
         return Err(format!("牌字串長度須為偶數: '{s}'"));
     }
     let chars: Vec<char> = compact.chars().collect();
@@ -108,6 +108,8 @@ fn hand_label(c1: Card, c2: Card) -> String {
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
+// clippy:`Solve(SpotConfig)` 變體較大,但這是 JSON 協定 enum、SpotConfig 刻意內聯(免 Box 增加協定複雜度)→ 允許。
+#[allow(clippy::large_enum_variant)]
 pub enum Request {
     Ping,
     Solve(SpotConfig),

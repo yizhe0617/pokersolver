@@ -1070,9 +1070,14 @@ impl SlabGame {
                 } else {
                     self.node_arena[node_idx].cfvalues.vec_mut().resize(size, 0.0);
                 }
-                // M4-4 修正(對抗驗證 confirmed):chance 節點若 prev_action==Chance(all-in 後自動發牌鏈)→
-                //   has_cfvalues_ip()==true → 須配 IP 節點級 CFV,否則 finalize 末 save_cfvalues_ip 被長度守衛跳過、
-                //   expected_values(IP) 在此類節點讀空 → 靜默錯。對齊 oracle base.rs:795(prev_action Chance 亦設 num_elements_ip)。
+                // M4-4 修正:chance 節點若 prev_action==Chance(all-in 後自動發牌鏈)→ slab `has_cfvalues_ip()`
+                //   (=`matches!(prev_action,None|Chance)`)為 true → 此處配 IP 節點級 CFV,使 finalize 末
+                //   save_cfvalues_ip 不被長度守衛跳過(消 allocate⟺save 不一致)。
+                //   ⚠️ 對齊註記校正(M4-4 follow-up 對抗驗證):oracle 的 has_cfvalues_ip(=num_elements_ip!=0)對
+                //   **chance 節點恆 false**(num_elements_ip 僅 push_actions〔決策節點〕設、push_chances 不設)→
+                //   oracle 對此類節點**不配** cfvalues_ip。slab 述詞較寬故配+寫,但這些節點 amount==effective_stack
+                //   →interpreter 不可導覽(is_terminal_node 短路)→ 該欄不可達、求解不用 = **良性分歧**。
+                //   「對齊 oracle base.rs:795-797」僅對**決策節點** subgame-root 精確(見 m4_4_oracle_allin_chain gate 說明)。
                 let ip_size = if self.node_arena[node_idx].has_cfvalues_ip() {
                     self.num_private_hands(1) // IP = player 1
                 } else {
@@ -1486,8 +1491,8 @@ impl SlabGame {
                     let possible = |turn: u8, river: u8| -> bool {
                         (1u64 << turn) & skip_turn_mask == 0
                             && !iso_card_river[(turn & 3) as usize].contains(&river)
-                            && fixed_turn.map_or(true, |t| t == turn)
-                            && fixed_river.map_or(true, |r| r == river)
+                            && fixed_turn.is_none_or(|t| t == turn)
+                            && fixed_river.is_none_or(|r| r == river)
                     };
                     if !possible(board1, board2) && !possible(board2, board1) {
                         continue;
@@ -2453,7 +2458,7 @@ mod tests {
         // 標準寫法範圍本即花色對稱(不指定具體花色)。
         let sym: Range = "88+,A8s+,AJo+,K9s+,KQo,QTs+,JTs".parse().unwrap();
         let cfg = CardConfig {
-            range: [sym.clone(), sym],
+            range: [sym, sym],
             flop: [qh, jh, two_h],
             turn: None,
             river: None,
@@ -2491,7 +2496,7 @@ mod tests {
         let three_c = Card::new(Rank::Three, Suit::Clubs);
         let sym: Range = "88+,A8s+,AJo+,K9s+".parse().unwrap();
         let cfg = CardConfig {
-            range: [sym.clone(), sym],
+            range: [sym, sym],
             flop: [qh, eight_d, three_c],
             turn: None,
             river: None,
@@ -2519,7 +2524,7 @@ mod tests {
         let three_c = Card::new(Rank::Three, Suit::Clubs);
         let sym: Range = "88+,A8s+,AJo+,K9s+".parse().unwrap();
         let cfg = CardConfig {
-            range: [sym.clone(), sym],
+            range: [sym, sym],
             flop: [ah, eight_h, three_c],
             turn: None,
             river: None,
@@ -2951,6 +2956,178 @@ mod tests {
         let ev_oop_nav = wmean(&game.expected_values(0), &nw_oop);
         assert!((ev_ip_nav - 79.878162).abs() < TOL, "NAV int16 EV_IP(cfvalues_c)={ev_ip_nav} vs f32 79.88");
         assert!((ev_oop_nav - 241.725638).abs() < TOL, "NAV int16 EV_OOP(cfvalues_cache)={ev_oop_nav} vs f32 241.73");
+    }
+
+    // ── M4-4(c):all-in 鏈 chance 節點 IP cfvalues_ip 專屬 gate(follow-up) ──────────────
+    //
+    // **結構事實 1(決定本 gate 的設計;此「IP 查詢」實為不可達 dead path)**:flop all-in + call 後,
+    //   build 出 chance→chance→terminal 的 all-in 自動發牌鏈;其中 river-deal chance 節點 `prev_action==Chance`。
+    //   **但** `is_terminal_node() = node.is_terminal() || node.amount==effective_stack`(interpreter.rs:81;
+    //   slab solver.rs:1284 逐字移植):雙方全下後 amount==effective_stack → 整條 all-in 鏈在 interpreter
+    //   **視為終端、`play` 會 panic、不可導覽** → 該 chance 節點的 IP `cfvalues_ip` **無法經 public 導覽查詢**
+    //   (oracle/slab 皆然)。∴ M4-4 對抗驗證所述「expected_values(IP) 讀空→靜默錯」實為**不可達路徑**
+    //   (該 IP 讀分支對「可導覽 subgame-root」——決策節點 prev_action∈{None,Chance}——已由 m4_2/m4_3 ROOT/PT_EV_IP 涵蓋)。
+    // **結構事實 2(對抗驗證揭示,對齊宣稱之校正)**:oracle 的 `has_cfvalues_ip`(=`num_elements_ip!=0`)對
+    //   **chance 節點恆 false**——`num_elements_ip` 僅在 push_actions〔決策節點,base.rs:795-797 依該決策節點 prev_action〕設,
+    //   push_chances〔chance 節點〕不設。故 oracle 對 all-in 鏈 chance 節點**不配** cfvalues_ip(len 0);
+    //   slab 的述詞 `matches!(prev_action,None|Chance)` 較寬 → 對這些**不可達** chance 節點仍配+寫
+    //   = **良性分歧**(finalize-only 顯示欄、求解不用、不可達);故 M4-4 修正「對齊 oracle base.rs:796」一語
+    //   僅對**決策節點** subgame-root 精確,對 chance 節點實為 slab 特有。**修正本身良性**(消 allocate/save 不一致),
+    //   但若要嚴格對齊 oracle 可改收斂 has_cfvalues_ip 述詞(後端改動,需走完整協定;見 README changelog follow-up 註)。
+    // 故本 follow-up 以兩面 grounding 驗收(而非不可能的導覽 IP EV 交叉比對):
+    //     (A) **oracle 數值 grounding**:同 spot solve → exploitability + ROOT 賽局價值 +
+    //         **可導覽的 all-in 進入點**(flop AllIn→IP Call,is_terminal_node()==true)的 expected_values
+    //         對 oracle 一致。此進入點 EV 需窮舉 turn×river runout(經 chance→chance→showdown)
+    //         才算得出 → 對其交叉驗證 = all-in 鏈(含被修正節點)求解 + 評估正確的證據。
+    //     (B) **白箱 allocate⟺save-guard 一致性回歸**(見下,robust 於 has_cfvalues_ip 述詞選擇):
+    //         all-in 鏈 chance 節點的 cfvalues_ip 長度須與 has_cfvalues_ip() 一致、has 時須已寫入。
+    //         此即修正本身的回歸:**修正前 has==true 卻 len==0(不一致)→ 本斷言即 fail**。
+    // Ground truth `_refs/postflop-solver/examples/slab_m4_4_allin_chance_ip.rs`(SPR 0.75 spot,1000 迭代;
+    //   OOP 均衡 shove ~30.4% → all-in 線 reach 充足、EV 穩定):
+    //   EXPLOITABILITY 0.000614 / NUM 15,15 / ROOT_EV_OOP wmean 31.073897 / ROOT_EV_IP wmean 31.268048
+    //   / ALLIN_PT_EV_OOP wmean 55.330487 / ALLIN_PT_EV_IP wmean 104.227629。
+    // 跑:cargo test -p slab-cfr --release -- --ignored m4_4_oracle_allin_chain
+    #[test]
+    #[ignore = "heavy: all-in 鏈 flop spot(2 層 chance + showdown),1000 迭代;以 --release -- --ignored 跑"]
+    fn m4_4_oracle_allin_chain_ip_cross_validation() {
+        const ROOT_EV_OOP: f64 = 31.073897;
+        const ROOT_EV_IP: f64 = 31.268048;
+        const ALLIN_PT_EV_OOP: f64 = 55.330487;
+        const ALLIN_PT_EV_IP: f64 = 104.227629;
+        const TOL: f64 = 2.0; // 1000 迭代 DCFR+ 對 oracle;絕對 EV ~31-104 量級(reach 加權,穩定)
+
+        let mut game =
+            SlabGame::new(make_flop_card_config(), make_flop_allin_action_tree()).unwrap();
+        let expl = game.solve(1000, 0.0);
+
+        // 基本結構
+        assert_eq!(game.num_private_hands(0), 15, "OOP 手牌數");
+        assert_eq!(game.num_private_hands(1), 15, "IP 手牌數");
+        assert!(expl < 0.05, "all-in spot exploitability={expl} 應收斂(<0.05)");
+
+        let wmean = |vals: &[f32], w: &[f32]| -> f64 {
+            let wsum: f64 = w.iter().map(|&x| x as f64).sum();
+            if wsum > 0.0 {
+                vals.iter().zip(w.iter()).map(|(&v, &x)| v as f64 * x as f64).sum::<f64>() / wsum
+            } else {
+                0.0
+            }
+        };
+
+        // ── (A1) ROOT 賽局價值對 oracle ──
+        game.back_to_root();
+        game.cache_normalized_weights();
+        let rw0 = game.interp_weights[0].clone();
+        let rw1 = game.interp_weights[1].clone();
+        let root_oop = wmean(&game.expected_values(0), &rw0);
+        let root_ip = wmean(&game.expected_values(1), &rw1);
+        assert!((root_oop - ROOT_EV_OOP).abs() < TOL, "ROOT_EV_OOP slab={root_oop} oracle={ROOT_EV_OOP}");
+        assert!((root_ip - ROOT_EV_IP).abs() < TOL, "ROOT_EV_IP slab={root_ip} oracle={ROOT_EV_IP}");
+
+        // ── (A2) 導覽到 all-in 進入點:OOP AllIn → IP Call(動態定位動作索引)──
+        game.back_to_root();
+        let ra = game.available_actions();
+        let allin = ra
+            .iter()
+            .position(|a| matches!(a, Action::AllIn(_)))
+            .expect("root 應含 OOP AllIn");
+        game.play(allin);
+        let ia = game.available_actions();
+        let call = ia
+            .iter()
+            .position(|a| matches!(a, Action::Call))
+            .expect("IP 面對 all-in 應有 Call");
+        game.play(call);
+        // 雙方全下 → amount==effective_stack → interpreter 視為終端、不可再 play(對齊 oracle)。
+        assert!(game.is_terminal_node(), "AllIn→Call 後 amount==effective_stack → is_terminal_node()==true");
+        assert!(!game.is_chance_node(), "all-in 進入點在 interpreter 不算 chance(終端短路)");
+        game.cache_normalized_weights();
+        let aw0 = game.interp_weights[0].clone();
+        let aw1 = game.interp_weights[1].clone();
+        let pt_oop = wmean(&game.expected_values(0), &aw0);
+        let pt_ip = wmean(&game.expected_values(1), &aw1);
+        assert!((pt_oop - ALLIN_PT_EV_OOP).abs() < TOL, "ALLIN_PT_EV_OOP slab={pt_oop} oracle={ALLIN_PT_EV_OOP}");
+        assert!((pt_ip - ALLIN_PT_EV_IP).abs() < TOL, "ALLIN_PT_EV_IP slab={pt_ip} oracle={ALLIN_PT_EV_IP}");
+
+        // ── (B) 白箱回歸:all-in 鏈 chance 節點的 **allocate ⟺ save-guard 一致性不變量** ──
+        // 修正前的 bug 本質 = **不一致**:has_cfvalues_ip()==true(slab 述詞)使 finalize 末
+        //   `save_cfvalues_ip` 嘗試寫,但 allocate_memory chance 分支未配 → cfvalues_ip.len()==0 →
+        //   長度守衛(solver.rs:919)靜默跳過。本不變量直接鎖該一致性:
+        //     `cfvalues_ip.len() == if has_cfvalues_ip() { num_ip } else { 0 }`,且 has 時須已寫入(finite、非全零)。
+        // **修正前 has_cfvalues_ip()==true 但 len==0 → 即違反 → fail。**
+        // 設計刻意以「述詞→長度」的一致性(而非硬寫 len==num_ip)表述,故對 has_cfvalues_ip 述詞選擇穩健:
+        //   ⚠️ 結構事實(對抗驗證揭示):**oracle 的 `has_cfvalues_ip` 對 chance 節點恆 false**
+        //   (oracle `num_elements_ip` 僅 push_actions〔決策節點〕設、push_chances〔chance 節點〕不設),
+        //   故 oracle 對 all-in 鏈 chance 節點**不配** cfvalues_ip(len 0);slab 述詞 `matches!(prev_action,None|Chance)`
+        //   較寬 → 對這些**不可達**節點仍配+寫(良性分歧:finalize-only 顯示欄、求解不用、interpreter 不可達)。
+        //   若日後把 slab 述詞收斂成決策節點限定(嚴格對齊 oracle),此不變量自動允許 len==0(免改本 gate)。
+        let num_ip = game.num_private_hands(1);
+        let mut count = 0usize;
+        let mut total_abs = 0.0f64;
+        for node in &game.node_arena {
+            if node.is_chance() && matches!(node.prev_action, Action::Chance(_)) {
+                // 此即 all-in 鏈 chance 節點(prev_action==Chance、chance 型別)。
+                let expect_len = if node.has_cfvalues_ip() { num_ip } else { 0 };
+                assert_eq!(
+                    node.cfvalues_ip.len(),
+                    expect_len,
+                    "all-in 鏈 chance 節點 cfvalues_ip 長度須與 has_cfvalues_ip() 一致(修正前 has==true 卻 len==0 → fail)"
+                );
+                if node.has_cfvalues_ip() {
+                    assert!(
+                        node.cfvalues_ip.as_slice().iter().all(|x| x.is_finite()),
+                        "all-in 鏈 chance 節點 cfvalues_ip 應全為有限值"
+                    );
+                    total_abs +=
+                        node.cfvalues_ip.as_slice().iter().map(|&x| x.abs() as f64).sum::<f64>();
+                }
+                count += 1;
+            }
+        }
+        assert!(count > 0, "應存在 all-in 鏈 chance 節點(is_chance && prev_action==Chance)");
+        // 現行 slab(has_cfvalues_ip 對 chance==true)下,save_cfvalues_ip 應已寫入真實 CFV(非全零)。
+        assert!(
+            total_abs > 0.0,
+            "all-in 鏈 chance 節點 cfvalues_ip 應已被 finalize 寫入真實 CFV(非全零;修正前長度守衛跳過寫入)"
+        );
+    }
+
+    // ── M4-4(d):all-in 鏈 chance 節點 IP cfvalues_ip_c(int16 變體)一致性回歸 ──────────────
+    // 同 (B) 的 allocate⟺save-guard 一致性,但壓縮模式 int16 變體 `cfvalues_ip_c`:
+    //   `len == if has_cfvalues_ip() { num_ip } else { 0 }`,且 has 時 encode 應已執行(scale>0 證非零 CFV 被 encode)。
+    //   修正前 has==true 卻 len==0 → encode 被長度守衛跳過 → 違反一致性 → fail。
+    #[test]
+    #[ignore = "heavy: all-in 鏈 flop spot(壓縮),1000 迭代;以 --release -- --ignored 跑"]
+    fn m4_4_allin_chain_cfvalues_ip_int16_smoke() {
+        let mut game =
+            SlabGame::new(make_flop_card_config(), make_flop_allin_action_tree()).unwrap();
+        game.set_compression(true);
+        game.solve(1000, 0.0);
+
+        let num_ip = game.num_private_hands(1);
+        let mut count = 0usize;
+        let mut scale_sum = 0.0f64;
+        for node in &game.node_arena {
+            if node.is_chance() && matches!(node.prev_action, Action::Chance(_)) {
+                let expect_len = if node.has_cfvalues_ip() { num_ip } else { 0 };
+                assert_eq!(
+                    node.cfvalues_ip_c.len(),
+                    expect_len,
+                    "壓縮:all-in 鏈 chance 節點 cfvalues_ip_c 長度須與 has_cfvalues_ip() 一致(修正前 has==true 卻 len==0)"
+                );
+                if node.has_cfvalues_ip() {
+                    let s = node.cfvalues_ip_c.scale();
+                    assert!(s.is_finite() && s >= 0.0, "cfvalues_ip_c scale 應為有限非負,got {s}");
+                    scale_sum += s as f64;
+                }
+                count += 1;
+            }
+        }
+        assert!(count > 0, "應存在 all-in 鏈 chance 節點");
+        assert!(
+            scale_sum > 0.0,
+            "至少部分 all-in 鏈 chance 節點 cfvalues_ip_c scale>0(證 encode 對真實 CFV 執行過)"
+        );
     }
 
     // ── M2-D:bunching river 對 oracle 交叉驗收(M2 的數值硬里程碑) ────────────
@@ -3586,6 +3763,31 @@ mod tests {
         ActionTree::new(config).unwrap()
     }
 
+    // M4-4(c):含 flop all-in 線的 flop-initial 樹。**極低 SPR(stack 45 / pot 60 → SPR 0.75)**:
+    // 75% pot 下注 = 45 = 全下 → all-in 為標準尺寸、會被頻繁採用(OOP 均衡 shove ~30%)→ all-in 線
+    // 有實質 reach、其 EV 數值穩定可對 oracle 交叉驗證。OOP AllIn → IP Call → 雙方全下 →
+    // chance→chance→terminal 的 all-in 自動發牌鏈(river-deal chance 節點 prev_action==Chance →
+    // has_cfvalues_ip)。與 oracle harness slab_m4_4_allin_chance_ip.rs 同 TreeConfig。
+    fn make_flop_allin_action_tree() -> ActionTree {
+        let bet_sizes = BetSizeOptions::try_from(("75%", "")).unwrap();
+        let config = TreeConfig {
+            initial_state: BoardState::Flop,
+            starting_pot: 60,
+            effective_stack: 45,
+            rake_rate: 0.0,
+            rake_cap: 0.0,
+            flop_bet_sizes: [bet_sizes.clone(), bet_sizes.clone()],
+            turn_bet_sizes: [bet_sizes.clone(), bet_sizes.clone()],
+            river_bet_sizes: [bet_sizes.clone(), bet_sizes.clone()],
+            turn_donk_sizes: None,
+            river_donk_sizes: None,
+            add_allin_threshold: 1.5,
+            force_allin_threshold: 0.15,
+            merging_threshold: 0.1,
+        };
+        ActionTree::new(config).unwrap()
+    }
+
     // ── M1-G:flop-initial 建樹(2 層 chance:turn-deal 49 子 → river-deal 48 子)──
     #[test]
     fn flop_initial_builds_and_solves() {
@@ -3758,7 +3960,7 @@ mod tests {
         assert!(sdev < sigma_bound, "max|Δσ_root|={sdev} 應 < {sigma_bound}");
 
         // ④ int16 仍收斂到有效解(exploitability 小;不要求嚴格 ≤ f32,因量化地板)
-        assert!(e_i16 >= 0.0 && e_i16 < 0.5, "int16 exploitability={e_i16} 應收斂");
+        assert!((0.0..0.5).contains(&e_i16), "int16 exploitability={e_i16} 應收斂");
         eprintln!(
             "int16 vs f32(T={T}):expl {e_f32:.5}→{e_i16:.5}  ΔEV={:.5}  σdev={sdev:.5}  mem {:.0}%",
             (ev_i16[0] - ev_f32[0]).abs(),
@@ -4046,7 +4248,7 @@ mod tests {
         let five_h = Card::new(Rank::Five, Suit::Hearts);
         let r: Range = "AA,KK,QQ,AKs".parse().unwrap();
         CardConfig {
-            range: [r.clone(), r],
+            range: [r, r],
             flop: [th, eight_h, five_h],
             turn: None,
             river: None,
@@ -4170,7 +4372,7 @@ mod tests {
         let two_h = Card::new(Rank::Two, Suit::Hearts);
         let r: Range = "AA,KK,QQ,AKs".parse().unwrap();
         CardConfig {
-            range: [r.clone(), r],
+            range: [r, r],
             flop: [th, eight_h, five_h],
             turn: Some(two_h),
             river: None,

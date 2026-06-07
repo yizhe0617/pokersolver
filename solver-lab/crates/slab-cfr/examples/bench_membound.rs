@@ -7,6 +7,9 @@
 //!   $env:RAYON_NUM_THREADS=2;  ...
 //!   Remove-Item Env:RAYON_NUM_THREADS; ...  (滿執行緒)
 
+// clippy:doc 清單後段落沿用現排版(純 doc 風格,零行為)。
+#![allow(clippy::doc_lazy_continuation)]
+
 use std::time::Instant;
 
 use slab_cfr::{CardConfig, SlabGame};

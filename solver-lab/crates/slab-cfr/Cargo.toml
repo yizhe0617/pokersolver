@@ -13,3 +13,9 @@ slab-equity.workspace = true
 slab-eval.workspace = true       # M1-C0(R4-H3):算 hand_strength(Hand::evaluate)
 slab-bunching.workspace = true   # M2-B:set_bunching_effect(&BunchingData)
 rayon.workspace = true           # M1-X3:chance fanout 平行(best_cfv 唯讀 + solve_recursive)
+# M3 Phase 1:river 全-CFR-on-GPU。feature-gated → 預設 workspace build 不拉 CUDA(無 GPU 機器仍綠)。
+slab-equity-cuda = { workspace = true, optional = true }
+
+[features]
+# 啟用 GPU 後端(M3 Phase 1+)。`cargo test -p slab-cfr --features gpu`。
+gpu = ["dep:slab-equity-cuda"]

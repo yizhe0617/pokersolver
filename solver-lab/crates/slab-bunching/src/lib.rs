@@ -11,6 +11,9 @@
 //!
 //! 📌 整體 near-verbatim port from postflop-solver `src/{atomic_float,bunching}.rs`(AGPL 衍生)。
 
+// clippy:組合數/inclusion-exclusion 熱迴圈刻意用 index loop(對齊 oracle、與 atomic 平行索引一致)→ 允許。
+#![allow(clippy::needless_range_loop)]
+
 mod atomic;
 mod comb;
 mod data;

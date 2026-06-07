@@ -1335,7 +1335,7 @@ mod tests {
             effective_stack: 500,
             ..Default::default()
         };
-        assert!(ActionTree::new(config).is_err() == false
+        assert!(ActionTree::new(config).is_ok()
             || ActionTree::new(TreeConfig {
                 starting_pot: 100,
                 effective_stack: 500,

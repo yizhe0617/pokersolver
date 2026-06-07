@@ -27,6 +27,9 @@
 `crates/slab-ui/design/`(風格規格,詳細前端由別人實作):
 - **mockup.html** — 高質感靜態 mockup,美學 **"felt & brass instrument"**(撲克氈黑 + 黃銅金 + 13×13 策略矩陣為主角;Bricolage Grotesque + IBM Plex Mono);Strategy/EV/Equity 三視圖切換、選格 → 右欄逐手 detail。預覽:`python -m http.server --directory crates/slab-ui/design` 後開 mockup.html。
 - **style-spec.md** — 設計 token / 字體 / 動作色盤 / 元件 ↔ **slab-cli JSON 資料綁定**對照表(接口↔風格的橋)。
+- **M4B-前端交接.md**(`crates/slab-ui/`)— 外部開發者入口:工作清單 T1–T11 + 後端鐵律 + 前後端介面(= 本 slab-cli JSON 契約)。
+
+> slab-ui crate 完整導覽見 [slab-ui.md](./slab-ui.md)。
 
 ## 待補(下里程碑)
 

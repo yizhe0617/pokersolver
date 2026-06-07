@@ -52,7 +52,7 @@ pub struct BunchingData {
 }
 
 impl BunchingData {
-    /// 建立(M2-A 支援 **1-3 家**蓋牌;範圍須**花色對稱**、非空)。📌 bunching.rs:190-229。
+    /// 建立(M2-A 支援 **1-4 家**蓋牌;範圍須**花色對稱**、非空)。📌 bunching.rs:190-229。
     pub fn new(fold_ranges: &[Range], mut flop: [Card; 3]) -> Result<Self, String> {
         let mut fr: Vec<Range> = Vec::new();
         for r in fold_ranges {
@@ -60,7 +60,7 @@ impl BunchingData {
                 if !r.is_suit_symmetric() {
                     return Err("蓋牌範圍須花色對稱(suit-symmetric)".to_string());
                 }
-                fr.push(r.clone());
+                fr.push(*r);
             }
         }
         if fr.is_empty() {
@@ -394,7 +394,7 @@ fn phase3<const N: usize>(count: usize, k: usize, sum: &[Vec<f64>; 7]) -> Vec<At
             let ps = sub.count_ones() as usize;
             if ps <= cap {
                 let term = sum[ps][mask_to_index(sub, ps)];
-                if ps % 2 == 0 {
+                if ps.is_multiple_of(2) {
                     r += term;
                 } else {
                     r -= term;
@@ -463,9 +463,9 @@ mod tests {
         // 3 家 → OK(平行路徑);5 家 → Err(>4)。
         // 4 家 OK 由 ignored 4-fold gate 驗(此快測不觸發 new() 的 3.6GB try_reserve 探測)。
         let u = uniform_range();
-        assert!(BunchingData::new(&[u.clone(), u.clone(), u.clone()], flop_q83()).is_ok());
+        assert!(BunchingData::new(&[u, u, u], flop_q83()).is_ok());
         assert!(BunchingData::new(
-            &[u.clone(), u.clone(), u.clone(), u.clone(), u.clone()],
+            &[u, u, u, u, u],
             flop_q83()
         )
         .is_err());
@@ -490,7 +490,7 @@ mod tests {
     #[ignore = "heavy: 2-fold joint C(49,4) + result6;以 --release -- --ignored 跑"]
     fn bunching_2fold_uniform_matches_combinatorics() {
         let u = uniform_range();
-        let mut data = BunchingData::new(&[u.clone(), u], flop_q83()).unwrap();
+        let mut data = BunchingData::new(&[u, u], flop_q83()).unwrap();
         data.process();
         let (m4, m5, m6) = dead_masks();
         assert!((data.result_4cards(m4) - 893_970.0).abs() < 2.0, "4={}", data.result_4cards(m4));
@@ -509,7 +509,7 @@ mod tests {
     #[ignore = "heavy: 3-fold joint C(49,6)=14M(平行 combine 2.5e8)+ result6;以 --release -- --ignored 跑"]
     fn bunching_3fold_uniform_matches_combinatorics() {
         let u = uniform_range();
-        let mut data = BunchingData::new(&[u.clone(), u.clone(), u], flop_q83()).unwrap();
+        let mut data = BunchingData::new(&[u, u, u], flop_q83()).unwrap();
         data.process();
         let (m4, m5, m6) = dead_masks();
         let close = |got: f32, exp: f64| (got as f64 - exp).abs() < exp * 1e-4;

@@ -26,7 +26,7 @@
 | 檔案 | 公開 API | 說明 |
 |------|---------|------|
 | **lib.rs** | `pub use evaluation::{terminal_fold, terminal_showdown_norake, inner_product, inner_product_cond, evaluate_fold_bunching, evaluate_showdown_bunching}` | crate 入口;聲明 data-only、不依賴 slab-equity-cuda。 |
-| **evaluation.rs** | M1:`terminal_fold(...)`、`terminal_showdown_norake(...)`。**M2-C bunching**:`inner_product(src1,src2)→f32`、`inner_product_cond(src1,src2,cond,threshold,less,greater,equal)→f32`、`evaluate_fold_bunching(result,payoff,cfreach,per_hand_offsets,bunching_arena,opponent_len)`、`evaluate_showdown_bunching(result,amount_win,amount_lose,amount_tie,cfreach,per_hand_offsets,bunching_arena,opponent_len,opponent_strength,player_strength)` | data-only 純函式(M1 near-verbatim evaluation.rs:41-151;M2 sliceop.rs:150-237 + evaluation.rs:271-322)。含 2 手算驗收。`result` 由呼叫端歸零(M1 showdown pass2 累加;M2 直接覆寫每手)。 |
+| **evaluation.rs** | M1:`terminal_fold(...)`、`terminal_showdown_norake(...)`。**M2-C bunching**:`inner_product(src1,src2)→f32`、`inner_product_cond(src1,src2,cond,threshold,less,greater,equal)→f32`、`evaluate_fold_bunching(result,payoff,cfreach,per_hand_offsets,bunching_arena,opponent_len)`、`evaluate_showdown_bunching(result,amount_win,amount_lose,amount_tie,cfreach,per_hand_offsets,bunching_arena,opponent_len,opponent_strength,player_strength)` | data-only 純函式(M1 near-verbatim 自 **oracle** evaluation.rs:41-151;M2 自 **oracle** sliceop.rs:150-237 + evaluation.rs:271-322;此處行號指 oracle postflop-solver 版,本 crate 為移植版)。含 2 手算驗收。`result` 由呼叫端歸零(M1 showdown pass2 累加;M2 直接覆寫每手)。 |
 
 **待補**:rake 3-pass(若 Phase 1 需 rake;目前 M1/M2 皆無 rake → `amount_tie=0`);GPU kernel 由 `slab-equity-cuda` 在 M3 對照本檔輸出(含 bunching inner_product)。
 
