@@ -92,6 +92,42 @@ pub fn hand_index_perm(
     Ok(maps)
 }
 
+/// **全樹 board-frame 翻譯(flop/turn-initial)**:把 actual-frame 導覽歷史導覽 `gc`(canonical 解 game)
+/// 到對應節點。`actual_history` 慣例(同 `SlabGame::play`):**player 節點 = action index**(花色無關 → 不變)、
+/// **chance 節點 = actual 發牌 card index**(σ 映到 canonical 幀後送 gc)。沿 gc 走訪辨識 chance/player
+/// (betting 樹花色無關 → gc 與 actual 樹 chance/player 序相同);chance 發牌 σ-map。完成後 gc 停在目標節點
+/// (可讀 `strategy`/`current_board`/`expected_values`)。回傳實際送 gc 的 canonical 歷史(發牌已 σ-map)。
+///
+/// **原理**:範圍花色對稱 ⇒ σ 為 actual↔canonical 兩 spot 的精確同構。發牌的 σ-map 讓 gc 走到 actual 線的
+/// 同構像;gc 內部 M1-X2/M4-3 機制自行處理 σ(發牌)落在同構消去牌的情形(記 turn_swap/river_swap)。
+/// 聚合 13×13 grid(依 label)花色置換**不變**(任何 suit swap 保 label)→ gc 在此節點的 by-label grid =
+/// actual 的 by-label grid;板面以 σ⁻¹ 重貼標即得 actual 幀(見 [`board_canonical_to_actual`])。
+pub fn navigate_actual_on_canonical(gc: &mut SlabGame, actual_history: &[usize], sigma: &[u8; 4]) -> Vec<usize> {
+    gc.back_to_root();
+    let mut canon_history = Vec::with_capacity(actual_history.len());
+    for &entry in actual_history {
+        if gc.is_chance_node() {
+            let c_actual = Card::from_index(entry as u8).expect("actual 發牌 card index < 52");
+            let c_canon = apply_suit_perm_card(c_actual, sigma).index() as usize;
+            gc.play(c_canon);
+            canon_history.push(c_canon);
+        } else {
+            gc.play(entry);
+            canon_history.push(entry);
+        }
+    }
+    canon_history
+}
+
+/// canonical 幀 board(`gc.current_board()` 的 card index)→ actual 幀(套 σ⁻¹)。顯示用。
+pub fn board_canonical_to_actual(canon_board: &[u8], sigma: &[u8; 4]) -> Vec<u8> {
+    let inv = invert_perm(sigma);
+    canon_board
+        .iter()
+        .map(|&i| apply_suit_perm_card(Card::from_index(i).expect("board idx < 52"), &inv).index())
+        .collect()
+}
+
 /// 任意 flop → 庫中 canonical entry + σ(actual→canonical 幀)+ canonical flop。
 /// 庫須含該 canonical flop 的 entry(完整 flop 庫即含全 1755);`initial_state` 需相符(大小寫不敏感)。
 /// 回 `(entry, σ, canonical_flop)`;找不到 → `Err`。
@@ -117,11 +153,19 @@ pub fn lookup_flop<'a>(
     Ok((entry, sigma, canon))
 }
 
-/// CLI 入口(`slab lookup-flop <out_dir> <flop> [initial_state]`):任意 flop → 庫中 canonical 代表 + σ。
+/// CLI 入口(`slab lookup-flop <out_dir> <flop> [initial_state] [line]`):任意 flop → 庫中 canonical 代表 + σ。
 /// 開庫 → [`lookup_flop`] → 載 canonical spot/解 → 重建 actual-flop game → [`hand_index_perm`] 算手映射 →
 /// 印 canonical entry / σ / actual↔canonical 板對照 / 手映射抽樣。
 /// 聚合 13×13 grid(依 label)花色置換不變 → canonical 解 grid 即任意 flop 的答案;σ/π 供板與具體 combo 重貼標。
-pub fn run_lookup_flop_cli(out_dir: &str, flop_str: &str, initial_state: Option<&str>) -> Result<(), String> {
+/// **`line`(選填,逗號分隔)**:actual-frame 導覽線 —— player 節點填 action index(整數)、chance 節點填
+/// **actual 發牌**(2 字元牌如 `Td`)→ [`navigate_actual_on_canonical`] σ-map 導覽到深街節點,印 actual 板 +
+/// 當前玩家 + 策略 grid 摘要(全樹 board-frame 翻譯:任意 flop 之 turn/river 策略亦可查表)。
+pub fn run_lookup_flop_cli(
+    out_dir: &str,
+    flop_str: &str,
+    initial_state: Option<&str>,
+    line: Option<&str>,
+) -> Result<(), String> {
     let cards = parse_flop3(flop_str)?;
     let state = initial_state.unwrap_or("flop");
     let out = Path::new(out_dir);
@@ -170,7 +214,59 @@ pub fn run_lookup_flop_cli(out_dir: &str, flop_str: &str, initial_state: Option<
         println!("    例:actual OOP[0]={c1}{c2} → canonical[{j}]={k1}{k2}");
     }
     println!("  注:聚合 13×13 grid(依 label)花色置換不變 → 上述 canonical 解 grid 即此 flop 的答案;σ/π 供板與具體 combo 重貼標。");
+
+    // 深街導覽(選填 line):actual-frame 線 → σ-map 導覽 gc → 印 actual 板 + 玩家 + 策略整體混合。
+    if let Some(line_str) = line {
+        let actual_history = parse_actual_line(line_str)?;
+        navigate_actual_on_canonical(&mut gc, &actual_history, &sigma);
+        let actual_board = board_canonical_to_actual(&gc.current_board(), &sigma);
+        let board_disp: Vec<String> = actual_board
+            .iter()
+            .map(|&i| Card::from_index(i).map(|c| c.to_string()).unwrap_or_else(|| "??".into()))
+            .collect();
+        println!("  深街導覽(全樹 board-frame):actual 板=[{}]", board_disp.join(" "));
+        if gc.is_terminal_node() {
+            println!("    → 終端節點(無策略)");
+        } else if gc.is_chance_node() {
+            println!("    → 機會(發牌)節點");
+        } else {
+            let player = gc.current_player();
+            let nacts = gc.available_actions().len();
+            let strat = gc.strategy();
+            let nh = gc.private_cards[player].len();
+            let mut freqs = vec![0.0f32; nacts];
+            for (a, f) in freqs.iter_mut().enumerate() {
+                for h in 0..nh {
+                    *f += strat[a * nh + h];
+                }
+                *f /= nh.max(1) as f32;
+            }
+            let rounded: Vec<f32> = freqs.iter().map(|f| (f * 1000.0).round() / 1000.0).collect();
+            println!(
+                "    → 玩家={player}(0=OOP/1=IP)動作數={nacts} | 整體混合(over combos)={rounded:?}"
+            );
+        }
+    }
     Ok(())
+}
+
+/// 解析 actual-frame 導覽線(逗號分隔):牌(如 `Td`)→ actual 發牌 card index;整數 → player action index。
+fn parse_actual_line(line: &str) -> Result<Vec<usize>, String> {
+    let mut out = Vec::new();
+    for tok in line.split(',') {
+        let t = tok.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if let Ok(c) = parse_card(t) {
+            out.push(c.index() as usize); // chance 發牌(actual card index)
+        } else if let Ok(n) = t.parse::<usize>() {
+            out.push(n); // player action index
+        } else {
+            return Err(format!("line token 非法(須牌如 Td 或整數 action index):'{t}'"));
+        }
+    }
+    Ok(out)
 }
 
 /// "AsKsQh"/"As Ks Qh" → 3 張牌(lookup-flop CLI 用)。
@@ -386,5 +482,211 @@ mod tests {
         }
         // 找不到 → Err。
         assert!(lookup_flop(&index, actual_flop, "river").is_err(), "initial_state 不符 → Err");
+    }
+
+    /// 當前(player)節點策略 → **by-label 聚合 grid**(key=(hi_rank, lo_rank, suited);花色置換不變)。
+    /// 每 label 取該標籤所有 combo 的動作頻率簡單平均。**跳過與當前 board 衝突的 combo**
+    /// (被發牌阻擋者 reach≈0、累積策略為任意噪聲 → 兩獨立解不會一致;σ 保證雙方跳過同 label 集)。
+    fn grid_by_label(game: &SlabGame) -> std::collections::BTreeMap<(u8, u8, bool), Vec<f32>> {
+        let player = game.current_player();
+        let strat = game.strategy();
+        let hands = &game.private_cards[player];
+        let nh = hands.len();
+        let na = strat.len().checked_div(nh).unwrap_or(0);
+        let board_mask: u64 = game.current_board().iter().fold(0u64, |m, &i| m | (1u64 << i));
+        let mut acc: std::collections::BTreeMap<(u8, u8, bool), (Vec<f32>, u32)> =
+            std::collections::BTreeMap::new();
+        for (h, &(c1, c2)) in hands.iter().enumerate() {
+            let (i1, i2) = (c1.index(), c2.index());
+            if (board_mask >> i1) & 1 == 1 || (board_mask >> i2) & 1 == 1 {
+                continue; // 與 board 衝突 → 跳過
+            }
+            let (r1, s1) = (i1 / 4, i1 % 4);
+            let (r2, s2) = (i2 / 4, i2 % 4);
+            let key = if r1 >= r2 { (r1, r2, s1 == s2) } else { (r2, r1, s1 == s2) };
+            let e = acc.entry(key).or_insert((vec![0.0; na], 0));
+            for a in 0..na {
+                e.0[a] += strat[a * nh + h];
+            }
+            e.1 += 1;
+        }
+        acc.into_iter()
+            .map(|(k, (v, c))| (k, v.iter().map(|x| x / c as f32).collect()))
+            .collect()
+    }
+
+    /// 沿 `game` 走訪建參考線:player 節點 play(0)、chance 節點發 `deal` 牌,直到 board 達 `target_board_len`
+    /// 張且停在 player 節點。回 actual_history(player→0、chance→deal.index())。
+    fn build_ref_line(game: &mut SlabGame, deal: &[Card], target_board_len: usize) -> Vec<usize> {
+        game.back_to_root();
+        let mut hist = Vec::new();
+        let mut di = 0usize;
+        for _ in 0..32 {
+            if game.current_board().len() >= target_board_len && !game.is_chance_node() && !game.is_terminal_node() {
+                break;
+            }
+            if game.is_terminal_node() {
+                break;
+            }
+            if game.is_chance_node() {
+                let c = deal[di];
+                di += 1;
+                hist.push(c.index() as usize);
+                game.play(c.index() as usize);
+            } else {
+                hist.push(0);
+                game.play(0);
+            }
+        }
+        hist
+    }
+
+    /// 比對兩 by-label grid:回最大逐動作差(key 集合須相同)。
+    fn grid_maxdiff(
+        a: &std::collections::BTreeMap<(u8, u8, bool), Vec<f32>>,
+        b: &std::collections::BTreeMap<(u8, u8, bool), Vec<f32>>,
+    ) -> f32 {
+        assert_eq!(a.len(), b.len(), "by-label grid key 數須相同(actual vs canonical)");
+        let mut md = 0.0f32;
+        for (k, va) in a {
+            let vb = b.get(k).unwrap_or_else(|| panic!("canonical grid 缺 label {k:?}"));
+            assert_eq!(va.len(), vb.len(), "label {k:?} 動作數須相同");
+            for (x, y) in va.iter().zip(vb) {
+                md = md.max((x - y).abs());
+            }
+        }
+        md
+    }
+
+    /// **全樹 board-frame 翻譯(turn-initial,river 發牌)**:actual board=flop+turn(非 canonical)→ σ(board)=
+    /// canonical;兩者各自解 → actual 線(turn check-check + river 發牌 + river 決策)經 `navigate_actual_on_canonical`
+    /// σ-map 導覽 canonical 解 → 驗 ① **板面 σ⁻¹ 往返 == actual 板(含發出的 river)**、② 同玩家/同動作數、
+    /// ③ **by-label 聚合 grid 與直接解 actual 一致**(花色置換不變的端到端驗證)。
+    #[test]
+    fn board_frame_turn_initial_river_deal_translation() {
+        // actual:As Ks Qh(非 canonical)+ turn Js;花色對稱小範圍。
+        let actual_flop = [parse_card("As").unwrap(), parse_card("Ks").unwrap(), parse_card("Qh").unwrap()];
+        let (sigma, canon_flop) = suit_perm_to_canonical(actual_flop);
+        assert_ne!(
+            [actual_flop[0].index(), actual_flop[1].index(), actual_flop[2].index()],
+            [canon_flop[0].index(), canon_flop[1].index(), canon_flop[2].index()],
+            "測試 flop 須非 canonical"
+        );
+        let actual_turn = parse_card("Js").unwrap();
+        let canon_turn = apply_suit_perm_card(actual_turn, &sigma);
+        let actual_river = parse_card("Td").unwrap(); // 不在 actual 板
+        let inv = invert_perm(&sigma);
+
+        let oop = "AKs,QQ,JTs";
+        let ip = "AQs,KK,T9s";
+        let mk = |flop: [Card; 3], turn: Card| -> SpotConfig {
+            serde_json::from_str(&format!(
+                r#"{{"oop_range":"{oop}","ip_range":"{ip}","flop":"{}{}{}","turn":"{}",
+                    "pot":40,"stack":80,"bet_sizes":"50%","raise_sizes":"",
+                    "initial_state":"turn","iterations":250,"target_exploitability":0.0}}"#,
+                flop[0], flop[1], flop[2], turn
+            ))
+            .unwrap()
+        };
+        let actual_spot = mk(actual_flop, actual_turn);
+        let canon_spot = mk(canon_flop, canon_turn);
+
+        let mut ga = build_game(&actual_spot).unwrap();
+        let _ = ga.solve(actual_spot.iterations, 0.0);
+        let mut gc = build_game(&canon_spot).unwrap();
+        let _ = gc.solve(canon_spot.iterations, 0.0);
+
+        // 參考線:在 ga 走到 river 決策(board 5 張)。
+        let actual_history = build_ref_line(&mut ga, &[actual_river], 5);
+        assert!(!ga.is_chance_node() && !ga.is_terminal_node(), "ga 應停在 river 決策節點");
+        let ga_board = ga.current_board();
+        assert_eq!(ga_board.len(), 5, "ga 應已發到 river(5 張)");
+
+        // σ-map 導覽 canonical 解。
+        navigate_actual_on_canonical(&mut gc, &actual_history, &sigma);
+
+        // ① 板面 σ⁻¹ 往返 == actual 板(flop 為集合〔canonical flop 已排序、actual 為輸入序〕;turn/river 位置性)。
+        let sorted3 = |b: &[u8]| -> Vec<u8> {
+            let mut v = b[0..3].to_vec();
+            v.sort_unstable();
+            v
+        };
+        let gc_board_as_actual = board_canonical_to_actual(&gc.current_board(), &sigma);
+        assert_eq!(sorted3(&gc_board_as_actual), sorted3(&ga_board), "σ⁻¹(canonical flop) 集合須 == actual flop");
+        assert_eq!(&gc_board_as_actual[3..], &ga_board[3..], "σ⁻¹(canonical turn/river) 位置須 == actual(含發出的 river)");
+        // 同時驗 canonical 板 = σ(actual 板):flop 集合 + turn/river 位置。
+        let sig_board: Vec<u8> =
+            ga_board.iter().map(|&i| apply_suit_perm_card(Card::from_index(i).unwrap(), &sigma).index()).collect();
+        assert_eq!(sorted3(&gc.current_board()), sorted3(&sig_board), "canonical flop 須 = σ(actual flop) 集合");
+        assert_eq!(&gc.current_board()[3..], &sig_board[3..], "canonical turn/river 須 = σ(actual turn/river)");
+
+        // ② 同玩家、同動作數。
+        assert_eq!(gc.current_player(), ga.current_player(), "深街節點玩家須一致");
+        assert_eq!(gc.available_actions().len(), ga.available_actions().len(), "動作數須一致");
+
+        // ③ by-label 聚合 grid 一致(花色置換不變)。
+        let grid_a = grid_by_label(&ga);
+        let grid_c = grid_by_label(&gc);
+        let md = grid_maxdiff(&grid_a, &grid_c);
+        assert!(md < 2e-2, "by-label grid(actual vs σ-導覽 canonical)須在容差內,maxdiff={md}");
+
+        println!(
+            "board-frame turn-initial:actual 板={:?} σ={sigma:?} σ⁻¹={inv:?} | 深街玩家={} | by-label grid maxdiff={md:.2e}",
+            ga_board, ga.current_player()
+        );
+    }
+
+    /// **全樹 board-frame 翻譯(flop-initial,turn+river 兩層發牌)**:同上但 flop-initial → 走 turn 發牌 +
+    /// river 發牌兩層 chance,驗深街(river 決策)板面往返 + by-label grid。重(2 層 chance × 兩次 flop-initial 解)
+    /// → `#[ignore]`,以 `--release -- --ignored` 跑。
+    #[test]
+    #[ignore = "heavy: flop-initial 2 層 chance × 2 次解;--release -- --ignored"]
+    fn board_frame_flop_initial_two_layer_translation() {
+        let actual_flop = [parse_card("As").unwrap(), parse_card("Ks").unwrap(), parse_card("Qh").unwrap()];
+        let (sigma, canon_flop) = suit_perm_to_canonical(actual_flop);
+        let actual_turn = parse_card("Js").unwrap();
+        let actual_river = parse_card("Td").unwrap();
+
+        let oop = "AKs,QQ";
+        let ip = "AQs,KK";
+        let mk = |flop: [Card; 3]| -> SpotConfig {
+            serde_json::from_str(&format!(
+                r#"{{"oop_range":"{oop}","ip_range":"{ip}","flop":"{}{}{}",
+                    "pot":40,"stack":80,"bet_sizes":"50%","raise_sizes":"",
+                    "initial_state":"flop","iterations":120,"target_exploitability":0.0}}"#,
+                flop[0], flop[1], flop[2]
+            ))
+            .unwrap()
+        };
+        let actual_spot = mk(actual_flop);
+        let canon_spot = mk(canon_flop);
+
+        let mut ga = build_game(&actual_spot).unwrap();
+        let _ = ga.solve(actual_spot.iterations, 0.0);
+        let mut gc = build_game(&canon_spot).unwrap();
+        let _ = gc.solve(canon_spot.iterations, 0.0);
+
+        // 參考線:flop check-check → turn 發 Js → turn check-check → river 發 Td → river 決策(board 5 張)。
+        let actual_history = build_ref_line(&mut ga, &[actual_turn, actual_river], 5);
+        let ga_board = ga.current_board();
+        assert_eq!(ga_board.len(), 5, "ga 應已發到 river");
+        assert!(!ga.is_chance_node() && !ga.is_terminal_node());
+
+        navigate_actual_on_canonical(&mut gc, &actual_history, &sigma);
+
+        let sorted3 = |b: &[u8]| -> Vec<u8> {
+            let mut v = b[0..3].to_vec();
+            v.sort_unstable();
+            v
+        };
+        let gc_board_as_actual = board_canonical_to_actual(&gc.current_board(), &sigma);
+        assert_eq!(sorted3(&gc_board_as_actual), sorted3(&ga_board), "σ⁻¹(canonical flop) 集合 == actual flop(2 層發牌)");
+        assert_eq!(&gc_board_as_actual[3..], &ga_board[3..], "σ⁻¹(canonical turn/river) 位置 == actual(turn+river 兩層發牌)");
+        assert_eq!(gc.current_player(), ga.current_player(), "玩家一致");
+        assert_eq!(gc.available_actions().len(), ga.available_actions().len(), "動作數一致");
+
+        let md = grid_maxdiff(&grid_by_label(&ga), &grid_by_label(&gc));
+        assert!(md < 3e-2, "flop-initial by-label grid maxdiff={md}");
+        println!("board-frame flop-initial(2 層):actual 板={ga_board:?} σ={sigma:?} | by-label grid maxdiff={md:.2e}");
     }
 }

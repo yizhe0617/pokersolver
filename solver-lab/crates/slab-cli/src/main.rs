@@ -73,11 +73,17 @@ fn main() {
             return;
         }
         Some("lookup-flop") => {
-            // 任意 flop → 庫中 canonical 代表 + σ(花色置換)。第 4 引數可選 initial_state(預設 flop)。
-            let (out, flop, state) = (pos.get(2), pos.get(3), pos.get(4));
+            // 任意 flop → 庫中 canonical 代表 + σ(花色置換)。pos4 可選 initial_state(預設 flop);
+            // pos5 可選 line(actual-frame 導覽線:牌 Td=發牌 / 整數=action index,逗號分隔)→ 全樹 board-frame 翻譯。
+            let (out, flop, state, line) = (pos.get(2), pos.get(3), pos.get(4), pos.get(5));
             let r = match (out, flop) {
-                (Some(o), Some(f)) => lib_suitmap::run_lookup_flop_cli(o, f, state.map(|s| s.as_str())),
-                _ => Err("用法:slab lookup-flop <out_dir> <flop> [initial_state]".into()),
+                (Some(o), Some(f)) => lib_suitmap::run_lookup_flop_cli(
+                    o,
+                    f,
+                    state.map(|s| s.as_str()),
+                    line.map(|s| s.as_str()),
+                ),
+                _ => Err("用法:slab lookup-flop <out_dir> <flop> [initial_state] [line]".into()),
             };
             if let Err(e) = r {
                 eprintln!("lookup-flop 失敗:{e}");
