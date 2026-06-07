@@ -1244,6 +1244,44 @@ impl crate::game::SlabGame {
     }
 
     // ─────────────────────────────────────────────────────────────────────
+    // 解庫(lib-build):全節點正規化平均策略 flat blob ⇄ 注回(序列化 / 查表用)
+    // ─────────────────────────────────────────────────────────────────────
+
+    /// **解庫**:全決策節點的**累積策略(raw)**串成 flat blob(非終端非機會節點,`node_arena` 序;
+    /// 每節點 `num_actions × num_hands` row-major,與 `strat_offset` 佈局同序)。長度 = `strat_total_len`。
+    /// 存 **raw 累積**(非正規化)→ 查表端 [`load_strategy_blob`] 注回後讀取端**正規化一次** = 與重解
+    /// **逐位元相同**(存正規化會在讀取端二次正規化 → f32 重正規化漂移、非位元等同)。**僅非壓縮**(查表 game 非壓縮重建)。
+    pub fn strategy_blob(&self) -> Vec<f32> {
+        assert!(!self.compression_enabled, "strategy_blob:lib 以非壓縮解/存(v1;int16 lib 壓縮延後)");
+        let mut out = Vec::new();
+        for n in &self.node_arena {
+            if n.is_terminal() || n.is_chance() {
+                continue;
+            }
+            out.extend_from_slice(n.strategy());
+        }
+        out
+    }
+
+    /// **解庫**:把 [`strategy_blob`] 佈局的 `blob`(raw 累積策略)注回各節點 `strategy`(**非壓縮**;查表用
+    /// —— 注後 `back_to_root`/`navigate`/`strategy`/`expected_values` 與原解**逐位元相同**)。`blob` 須來自
+    /// **結構相同**的 spot(同樹 → 同 `strat_offset` 佈局);長度不符或壓縮模式 → panic。
+    pub fn load_strategy_blob(&mut self, blob: &[f32]) {
+        assert!(!self.compression_enabled, "load_strategy_blob:查表 game 須非壓縮重建");
+        let mut off = 0usize;
+        for n in &self.node_arena {
+            if n.is_terminal() || n.is_chance() {
+                continue;
+            }
+            let len = n.strategy().len();
+            let dst = n.strategy.as_mut_slice();
+            dst.copy_from_slice(&blob[off..off + len]);
+            off += len;
+        }
+        assert_eq!(off, blob.len(), "load_strategy_blob:blob 長度 {} 須 = strat_total_len {off}(spot 結構須相同)", blob.len());
+    }
+
+    // ─────────────────────────────────────────────────────────────────────
     // M4 interpreter — 導覽 + 節點查詢(M4-1;無同構,彩虹 spot)
     // 📌 對齊 oracle game/interpreter.rs。M4-1 省略同構 swap(turn_swap/river_swap 恆 None),M4-3 補。
     // ─────────────────────────────────────────────────────────────────────

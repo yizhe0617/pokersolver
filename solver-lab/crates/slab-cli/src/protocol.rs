@@ -118,10 +118,14 @@ pub enum Request {
     Node,
     Strategy,
     Values { player: usize },
+    // 解庫(lib-build):build = 解 spot + 寫方案檔;lookup = 載方案檔成常駐 state(後續 navigate/strategy/values 重用)。
+    Build { spot: SpotConfig, path: String },
+    Lookup { path: String },
 }
 
 /// study UI 友善的 spot 輸入(bet sizes 字串套用全街/雙方)。
-#[derive(Debug, Deserialize)]
+/// `Serialize`+`Clone`:解庫(lib-build)把 spot 當 header 寫進方案檔(`solution_store`)。
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct SpotConfig {
     pub oop_range: String,
     pub ip_range: String,
@@ -288,7 +292,7 @@ fn node_info(game: &SlabGame) -> NodeInfo {
 // spot → 引擎
 // ─────────────────────────────────────────────────────────────────────────────
 
-fn build_game(spot: &SpotConfig) -> Result<SlabGame, String> {
+pub(crate) fn build_game(spot: &SpotConfig) -> Result<SlabGame, String> {
     let oop: Range = spot.oop_range.parse().map_err(|e| format!("OOP range: {e}"))?;
     let ip: Range = spot.ip_range.parse().map_err(|e| format!("IP range: {e}"))?;
     let flop = parse_flop(&spot.flop)?;
@@ -427,6 +431,39 @@ pub fn handle(state: &mut Option<SlabGame>, req: Request) -> Result<serde_json::
                 ev: game.expected_values(player),
                 equity: game.equity(player),
             };
+            serde_json::to_value(result).map_err(|e| e.to_string())
+        }
+        // 解庫:解 spot + 序列化方案寫檔(校準迭代由 spot.iterations/target_exploitability 決定)。
+        Request::Build { spot, path } => {
+            let (exploitability, blob) = crate::solution_store::solve_spot(&spot)?;
+            let bytes = crate::solution_store::serialize_solution(&spot, &blob)?;
+            std::fs::write(&path, &bytes).map_err(|e| format!("寫方案檔 {path}: {e}"))?;
+            Ok(serde_json::json!({
+                "exploitability": exploitability,
+                "path": path,
+                "blob_len": blob.len(),
+                "file_bytes": bytes.len(),
+            }))
+        }
+        // 解庫:載方案檔重建查表 game 成常駐 state(後續 navigate/strategy/values 重用,無需重解)。
+        Request::Lookup { path } => {
+            let bytes = std::fs::read(&path).map_err(|e| format!("讀方案檔 {path}: {e}"))?;
+            let (spot, blob) = crate::solution_store::deserialize_solution(&bytes)?;
+            let mut game = crate::solution_store::load_solution_game(&spot, &blob)?;
+            game.back_to_root();
+            game.cache_normalized_weights();
+            let ev = game.current_ev();
+            let root_actions = game.available_actions().into_iter().map(action_json).collect();
+            let result = SolveResult {
+                exploitability: f32::NAN, // 查表:方案檔不存 expl(重解才有);NaN 表「載自庫」
+                num_oop_hands: game.num_private_hands(0),
+                num_ip_hands: game.num_private_hands(1),
+                game_value_oop: ev[0],
+                game_value_ip: ev[1],
+                root_actions,
+                memory_bytes: game.memory_usage(),
+            };
+            *state = Some(game);
             serde_json::to_value(result).map_err(|e| e.to_string())
         }
     }

@@ -17,6 +17,8 @@
 #![allow(clippy::doc_lazy_continuation)]
 
 mod protocol;
+mod solution_store; // 解庫(lib-build):方案序列化 + build/lookup 命令
+mod lib_build; // 解庫(lib-build):批次驅動(spot 清單 → 解 → 寫庫 + 索引)+ build-lib/lookup-lib 子命令
 
 use protocol::{handle, Request};
 use slab_cfr::game::SlabGame;
@@ -24,6 +26,48 @@ use std::io::{BufRead, Write};
 use std::panic::AssertUnwindSafe;
 
 fn main() {
+    // 解庫(lib-build)子命令(批次,非 stdio 引擎):`slab build-lib <spec.json> <out_dir>` / `slab lookup-lib <out_dir> <key>`。
+    let args: Vec<String> = std::env::args().collect();
+    match args.get(1).map(String::as_str) {
+        Some("build-lib") => {
+            let (spec, out) = (args.get(2), args.get(3));
+            let r = match (spec, out) {
+                (Some(s), Some(o)) => lib_build::run_cli(s, o),
+                _ => Err("用法:slab build-lib <spec.json> <out_dir>".into()),
+            };
+            if let Err(e) = r {
+                eprintln!("build-lib 失敗:{e}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        Some("lookup-lib") => {
+            let (out, key) = (args.get(2), args.get(3));
+            let r = match (out, key) {
+                (Some(o), Some(k)) => lib_build::run_lookup_cli(o, k),
+                _ => Err("用法:slab lookup-lib <out_dir> <key>".into()),
+            };
+            if let Err(e) = r {
+                eprintln!("lookup-lib 失敗:{e}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        Some("build-flop-lib") => {
+            let (template, out) = (args.get(2), args.get(3));
+            let r = match (template, out) {
+                (Some(t), Some(o)) => lib_build::run_build_flop_lib_cli(t, o),
+                _ => Err("用法:slab build-flop-lib <template.json> <out_dir>(1755 canonical flops)".into()),
+            };
+            if let Err(e) = r {
+                eprintln!("build-flop-lib 失敗:{e}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        _ => {} // 無子命令 → 落入 stdio JSON 引擎(原行為)
+    }
+
     // 常駐引擎狀態(solve 後存於此,跨指令重用)。
     let mut state: Option<SlabGame> = None;
 

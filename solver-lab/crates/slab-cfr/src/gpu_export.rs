@@ -326,6 +326,26 @@ impl SlabGame {
             bunch_arena_flop_scale,
         }
     }
+
+    /// **解庫 GPU 求解**:GPU wave 跑 `iters` 校準迭代(DCFR 折扣排程)→ 回**累積策略 blob**
+    /// (= [`crate::SlabGame::strategy_blob`] 佈局 / `download_strategy_regrets` 同序 → 可直接 `load_strategy_blob`)。
+    /// `fp16`=寬範圍暫態 buffer(SB vs BB 完整樹 fit 16GB)。**不算 exploitability**(校準固定迭代 → 已知品質,
+    /// 省 per-spot CPU best-response;收斂曲線:200 迭代達 0.10% pot)。lib-build 批次驅動的 GPU 後端。
+    /// 回 `Err(rc)`:`rc<0`=此 build 無 CUDA、`rc>0`=cudaError_t / 990(fp16 非 wave 入口,不應發生)。
+    pub fn solve_gpu_blob(&self, iters: u32, fp16: bool) -> Result<Vec<f32>, i32> {
+        use crate::solver::DiscountParams;
+        let u = self.extract_gpu_upload_data();
+        let solver = slab_equity_cuda::GpuRiverSolver::new_batched_opts(&u, 1, fp16)?;
+        let disc: Vec<f32> = (0..iters)
+            .flat_map(|t| {
+                let p = DiscountParams::new(t);
+                [p.alpha_t, p.beta_t, p.gamma_t]
+            })
+            .collect();
+        solver.run_persistent_wave(&disc)?;
+        let (g_strat, _) = solver.download_strategy_regrets()?;
+        Ok(g_strat) // 累積策略,strat_offset 序 = strategy_blob 佈局
+    }
 }
 
 #[cfg(test)]

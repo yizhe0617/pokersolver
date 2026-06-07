@@ -10,6 +10,11 @@ description = "live 介面(stdio/JSON);鏡像 TexasSolver console 驅動模式,�
 name = "slab"
 path = "src/main.rs"
 
+[features]
+# 解庫(lib-build)GPU 後端:批次驅動以 GPU 求解(`SlabGame::solve_gpu_blob`,40-50× + 寬範圍 fp16)。
+#   預設關 → 純 CPU(stdio 引擎 + CPU 建庫);開則 `slab build-lib` 走 GPU。
+gpu = ["slab-cfr/gpu"]
+
 [dependencies]
 slab-core.workspace = true
 slab-cfr.workspace = true
