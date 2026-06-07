@@ -237,6 +237,18 @@ mod tests {
         SlabGame::new(cfg, tree).unwrap()
     }
 
+    /// **2 家蓋牌** flop-initial bunching game(寬範圍 Part 2 int16 **scale≠1** 路徑驗證)。
+    /// 2 家 → arena 組合計數 max≈5.9e4 > 32767 → per-arena scale≈1.7~1.8(非 1)→ 走量化(非位元等同)路徑。
+    fn flop_bunching_game_2fold() -> SlabGame {
+        let (cfg, tree, flop) = flop_cfg_tree();
+        let mut game = SlabGame::new(cfg, tree).unwrap();
+        let fr: Range = FOLD_RANGE.parse().unwrap();
+        let mut data = BunchingData::new(&[fr, fr], flop).unwrap();
+        data.process();
+        game.set_bunching_effect(&data).unwrap();
+        game
+    }
+
     /// 逐元素相對容差比對(`rel = |g-w|/(1+|w|)`;近零含絕對下限,避免抵消放大假陰)。
     /// 索引/轉置錯位會放大成數量級偏差被攔下;f64 累加序差異 ~1e-7、f32-acc ~1e-3 落在容差內。
     /// 回傳實測 max_rel(供精度成本回報)。
@@ -512,10 +524,20 @@ mod tests {
 
     /// GPU wave 解 `game`(`iters` 迭代)→ 寫回策略 → 回 (exploitability, current_ev, root 動作頻率)。
     /// `n_act` = root 動作數(頻率向量長度)。供 Step 3 turn/flop bunching 收斂 gate 與非退化參考共用。
-    fn gpu_wave_solve_stats(mut game: SlabGame, iters: u32, n_act: usize) -> (f32, [f32; 2], Vec<f32>) {
+    fn gpu_wave_solve_stats(game: SlabGame, iters: u32, n_act: usize) -> (f32, [f32; 2], Vec<f32>) {
+        gpu_wave_solve_stats_opt(game, iters, n_act, false)
+    }
+
+    /// 同 [`gpu_wave_solve_stats`],但 `fp16`=true 時用 fp16 暫態 buffer(寬範圍 Part 3)。回傳同 (expl, ev, freq)。
+    fn gpu_wave_solve_stats_opt(mut game: SlabGame, iters: u32, n_act: usize, fp16: bool) -> (f32, [f32; 2], Vec<f32>) {
         use crate::solver::DiscountParams;
         let u = game.extract_gpu_upload_data();
-        let solver = slab_equity_cuda::GpuRiverSolver::new(&u).expect("GpuRiverSolver::new(本機 CUDA)");
+        let solver = if fp16 {
+            slab_equity_cuda::GpuRiverSolver::new_batched_opts(&u, 1, true)
+        } else {
+            slab_equity_cuda::GpuRiverSolver::new(&u)
+        }
+        .expect("GpuRiverSolver::new(本機 CUDA)");
         let disc: Vec<f32> = (0..iters)
             .flat_map(|t| {
                 let p = DiscountParams::new(t);
@@ -696,5 +718,77 @@ mod tests {
             "bunching root freq0={} 應明顯 ≠ M1 非bunching={}(否則靜默 fallback)",
             freqs[0], m1_freq[0]
         );
+    }
+
+    /// **寬範圍 Part 2 int16 scale≠1 主 gate(#[ignore] release)**:2 家蓋牌 flop-initial bunching(arena
+    /// 組合計數 max≈5.9e4 > 32767 → per-arena scale≈1.7~1.8 → 走**量化**路徑,非位元等同)。GPU int16 解 →
+    /// 寫回 CPU → **CPU(f32 全精度)best-response exploitability**。立論:量化相對誤差 ≤5.7e-5 « 0.5% pot →
+    /// int16 解仍是 f32 真實賽局的近-Nash → CPU f32 BR 測得 expl 仍小。**這是 scale≠1 路徑的唯一數值驗證**
+    /// (1 家 scale=1 路徑已由 m2/p3d/p3e/d-kblock 位元等同證 kernel 機制正確;此 gate 證量化精度足夠)。
+    /// 無 2 家 oracle 常數 → 斷言:收斂(expl 小)+ 零和 + scale>1(確證走量化路徑)+ 非退化(≠非bunching)。
+    #[test]
+    #[ignore = "heavy(相對): GPU 2 家 flop bunching wave 1000 迭代 + 2 家 bunching process;--release -- --ignored"]
+    fn p3f_flop_2fold_bunching_int16_scale_converges() {
+        const ITERS: u32 = 1000;
+        let pot = 60.0f32;
+
+        // 上傳前置斷言:確證走 scale≠1 量化路徑(2 家 arena max>32767)。
+        let gpu = flop_bunching_game_2fold();
+        let u = gpu.extract_gpu_upload_data();
+        assert!(u.bunching_enabled && u.num_chance > 0, "2 家 flop-initial bunching");
+        assert!(
+            u.bunch_arena_scale[0] > 1.0 && u.bunch_arena_flop_scale[0] > 1.0,
+            "2 家蓋牌 river/flop scale 須>1.0(走量化路徑),got river={} flop={}",
+            u.bunch_arena_scale[0], u.bunch_arena_flop_scale[0]
+        );
+        println!(
+            "P3f 2家 scale: river={:.4} turn={:.4} flop={:.4}; num_comb={:.0}",
+            u.bunch_arena_scale[0], u.bunch_arena_turn_scale[0], u.bunch_arena_flop_scale[0], u.bunching_num_combinations
+        );
+        drop(u);
+        drop(gpu);
+
+        // 非退化參考(非-bunching)+ 2 家 bunching int16 解。
+        let (_, m1_ev, m1_freq) = gpu_wave_solve_stats(flop_game_nobunch(), ITERS, 2);
+        let (expl, ev, freqs) = gpu_wave_solve_stats(flop_bunching_game_2fold(), ITERS, 2);
+        println!(
+            "P3f GPU 2家 flop-bunching(int16,{ITERS}): expl={expl}, EV=[{},{}], freq={freqs:?}; M1 EV_OOP={} freq0={}",
+            ev[0], ev[1], m1_ev[0], m1_freq[0]
+        );
+
+        // CPU f32 best-response exploitability 小 → int16(scale≈1.72)解是 f32 真實賽局近-Nash(量化精度足)。
+        assert!(expl < 0.3, "GPU 2家 int16 bunching exploitability={expl} 應收斂(<0.5% pot=0.3)→ 量化精度足");
+        assert!((ev[0] + ev[1]).abs() < 0.05, "EV 零和,got {}+{}", ev[0], ev[1]);
+        // 非退化:2 家 bunching 效應應使策略明顯 ≠ 非-bunching(抓靜默 fallback / scale 套錯歸零)。
+        assert!(
+            (freqs[0] - m1_freq[0]).abs() > 0.005,
+            "2家 bunching root freq0={} 應明顯 ≠ M1 非bunching={}",
+            freqs[0], m1_freq[0]
+        );
+        let _ = pot;
+    }
+
+    /// **寬範圍 Part 3 × Part 2 交互 gate(int16 arena × fp16 scratch,#[ignore] release)**:2 家蓋牌 flop bunching
+    /// (int16 arena scale≈1.42-1.49)**同時**開 fp16 暫態 buffer → 兩個獨立有損格式在同一 f32 累加裡相乘。
+    /// 驗其誤差不破壞性疊加:fp16 解 CPU f32 BR expl 仍小、貼近 f32-scratch 模式、零和、非退化。
+    /// (深層 fp16 下溢已由 `lib_flop_fp16_scratch_converges` 在 961K 深樹覆蓋;此 gate 專攻 int16×fp16 疊加。)
+    #[test]
+    #[ignore = "heavy: GPU 2 家 flop bunching f32+fp16 各 1000 迭代;--release -- --ignored"]
+    fn p3g_flop_2fold_int16_arena_fp16_scratch_converges() {
+        const ITERS: u32 = 1000;
+        // f32-scratch(int16 arena)vs fp16-scratch(int16 arena)——同 spot 兩模式。
+        let (e32, ev32, f32f) = gpu_wave_solve_stats_opt(flop_bunching_game_2fold(), ITERS, 2, false);
+        let (e16, ev16, f16f) = gpu_wave_solve_stats_opt(flop_bunching_game_2fold(), ITERS, 2, true);
+        let (_, m1_ev, m1_freq) = gpu_wave_solve_stats(flop_game_nobunch(), ITERS, 2);
+        println!(
+            "P3g 2家 int16×fp16({ITERS}): f32 expl={e32:.6} EV=[{:.4},{:.4}] | fp16 expl={e16:.6} EV=[{:.4},{:.4}] freq0 {:.4}vs{:.4}; M1 EV0={:.4}",
+            ev32[0], ev32[1], ev16[0], ev16[1], f32f[0], f16f[0], m1_ev[0]
+        );
+        assert!(e16 < 0.3, "int16×fp16 exploitability={e16} 應收斂(<0.5% pot=0.3)→ 兩有損格式不破壞性疊加");
+        assert!((e16 - e32).abs() < 0.5 * e32 + 0.02, "fp16 expl={e16} 應貼近 f32-scratch expl={e32}");
+        assert!((ev16[0] - ev32[0]).abs() < 0.02, "int16×fp16 EV 應貼近 f32-scratch EV");
+        assert!((ev16[0] + ev16[1]).abs() < 0.01, "EV 零和(緊),got {}+{}", ev16[0], ev16[1]);
+        // 非退化:bunching 效應仍在(≠非-bunching)→ 抓兩有損格式之一靜默歸零。
+        assert!((f16f[0] - m1_freq[0]).abs() > 0.005, "int16×fp16 root freq0={} 應明顯 ≠ M1 非bunching={}", f16f[0], m1_freq[0]);
     }
 }

@@ -50,7 +50,8 @@ struct SlabRiverInit {
     batch: u32,
     // M2:bunching dense 終端(transposed arena + by-hand strength,CSR by (turn,river) pair;off 長 1327)。
     //   **欄位順序須與 .cu SlabRiverInit 末端一致**。bunching off → enabled=0、指標空、len 0。
-    bunch_arena: [*const f32; 2],
+    // 寬範圍 Part 2:arena 改 int16(scale 見末端 bunch_arena_*_scale)。
+    bunch_arena: [*const i16; 2],
     bunch_arena_len: [u32; 2],
     bunch_arena_off: [*const u32; 2],
     bunch_strength: [*const u16; 2],
@@ -59,11 +60,17 @@ struct SlabRiverInit {
     bunching_num_combinations: f64,
     bunching_enabled: i32,
     // M2 Step 3:turn-fold(CSR by turn card,off 53)/ flop-fold(單表)bunching arena。**順序須與 .cu 末端一致**。
-    bunch_arena_turn: [*const f32; 2],
+    bunch_arena_turn: [*const i16; 2],
     bunch_arena_turn_len: [u32; 2],
     bunch_arena_turn_off: [*const u32; 2],
-    bunch_arena_flop: [*const f32; 2],
+    bunch_arena_flop: [*const i16; 2],
     bunch_arena_flop_len: [u32; 2],
+    // 寬範圍 Part 2:int16 反量化 scale(per-player;river/turn/flop)。**順序須與 .cu 末端一致**。
+    bunch_arena_scale: [f32; 2],
+    bunch_arena_turn_scale: [f32; 2],
+    bunch_arena_flop_scale: [f32; 2],
+    // 寬範圍 Part 3:fp16 暫態 buffer 旗標(1=on)。**末端 append-only;順序須與 .cu 末端一致**。
+    fp16_scratch: u32,
 }
 
 #[cfg(not(no_cuda))]
@@ -84,6 +91,8 @@ extern "C" {
     fn slab_river_run_iteration(state: *mut c_void, alpha: f32, beta: f32, gamma: f32) -> i32;
     // S4:下載累積策略 + 累積遺憾(flat,len = strat_total_len)。解庫 P0:slot 選批次第幾個 spot。
     fn slab_river_download(state: *mut c_void, strat_out: *mut f32, reg_out: *mut f32, len: u32, slot: u32) -> i32;
+    // 寬範圍 Part 3 前置量測(唯讀 debug):下載 d_cfreach/d_cfv(slot 0,len=num_nodes*max_h)。
+    fn slab_river_download_scratch(state: *mut c_void, cfreach_out: *mut f32, cfv_out: *mut f32, len: u32) -> i32;
     // S5:持久 kernel — n_iters 迭代於單次 launch;discount = [n_iters*3](α,β,γ/迭代)。
     fn slab_river_run_persistent(state: *mut c_void, discount: *const f32, n_iters: u32) -> i32;
     // P1:BFS-wave 多 block grid.sync 持久 kernel(可擴展大樹)。
@@ -107,6 +116,9 @@ pub struct GpuRiverSolver {
     // 持有上傳資料的擁有權,確保（即便未來改非阻塞上傳）緩衝壽命覆蓋使用期;
     // 同時保存手數等中繼資料供後續 kernel 驅動。
     upload: GpuUploadData,
+    // 寬範圍 Part 3:cfreach/cfv 暫態 buffer 用 fp16(預設 false=f32,位元等同)。僅 run_persistent_wave 路徑支援;
+    //   其餘入口(run_iteration/run_persistent/download_scratch)於 fp16 模式回 Err(990)。
+    fp16_scratch: bool,
 }
 
 impl GpuRiverSolver {
@@ -121,12 +133,19 @@ impl GpuRiverSolver {
     /// 基建;不同 board 的 per-spot 表延後)。`batch=1` 等同 [`Self::new`](位元同單-spot 路徑)。
     /// 回傳 `Err(rc)` 同 [`Self::new`]。
     pub fn new_batched(upload: &GpuUploadData, batch: u32) -> Result<Self, i32> {
+        Self::new_batched_opts(upload, batch, false)
+    }
+
+    /// **寬範圍 Part 3**:同 [`Self::new_batched`],但可開 `fp16_scratch`(cfreach/cfv 暫態 buffer 用 fp16 →
+    /// VRAM 砍半,讓寬範圍〔SB vs BB〕完整樹 fit 16GB)。`fp16_scratch=false` 與 [`Self::new_batched`] 位元同。
+    /// **fp16 模式僅支援 `run_persistent_wave`**;其餘入口(run_iteration/run_persistent/download_scratch)回 `Err(990)`。
+    pub fn new_batched_opts(upload: &GpuUploadData, batch: u32, fp16_scratch: bool) -> Result<Self, i32> {
         let batch = batch.max(1);
         // 解庫 P0:initial_weights 改 per-slot(B×H 串接)。此處複製 batch 份 → 各 slot 同權重,
         //   與舊版同解(B=1 位元同);要解**不同** spot(per-slot 權重)用 [`Self::new_batched_spots`]。
         let iw0: Vec<f32> = (0..batch).flat_map(|_| upload.initial_weights[0].iter().copied()).collect();
         let iw1: Vec<f32> = (0..batch).flat_map(|_| upload.initial_weights[1].iter().copied()).collect();
-        Self::init_with_weights(upload, &iw0, &iw1, batch, upload.clone())
+        Self::init_with_weights(upload, &iw0, &iw1, batch, upload.clone(), fp16_scratch)
     }
 
     /// **解庫 P0**:批次解**多個 spot**(`&[GpuUploadData]`,slot b = `spots[b]`)。**目前(P0)各 slot
@@ -148,7 +167,7 @@ impl GpuRiverSolver {
         let batch = spots.len() as u32;
         let iw0: Vec<f32> = spots.iter().flat_map(|s| s.initial_weights[0].iter().copied()).collect();
         let iw1: Vec<f32> = spots.iter().flat_map(|s| s.initial_weights[1].iter().copied()).collect();
-        Self::init_with_weights(s0, &iw0, &iw1, batch, s0.clone())
+        Self::init_with_weights(s0, &iw0, &iw1, batch, s0.clone(), false)
     }
 
     /// 內部:以 `structure`(共用樹/終端表/iso/手集)+ per-slot 串接權重 `iw0`/`iw1`(各 `batch×H`)
@@ -160,6 +179,7 @@ impl GpuRiverSolver {
         iw1: &[f32],
         batch: u32,
         own: GpuUploadData,
+        fp16_scratch: bool,
     ) -> Result<Self, i32> {
         let upload = structure;
         let init = SlabRiverInit {
@@ -245,6 +265,12 @@ impl GpuRiverSolver {
             bunch_arena_turn_off: [upload.bunch_arena_turn_off[0].as_ptr(), upload.bunch_arena_turn_off[1].as_ptr()],
             bunch_arena_flop: [upload.bunch_arena_flop[0].as_ptr(), upload.bunch_arena_flop[1].as_ptr()],
             bunch_arena_flop_len: [upload.bunch_arena_flop[0].len() as u32, upload.bunch_arena_flop[1].len() as u32],
+            // 寬範圍 Part 2:int16 反量化 scale(per-player;river/turn/flop)。
+            bunch_arena_scale: upload.bunch_arena_scale,
+            bunch_arena_turn_scale: upload.bunch_arena_turn_scale,
+            bunch_arena_flop_scale: upload.bunch_arena_flop_scale,
+            // 寬範圍 Part 3:fp16 暫態 buffer 旗標(末端 append-only)。
+            fp16_scratch: u32::from(fp16_scratch),
         };
         let mut handle: *mut c_void = core::ptr::null_mut();
         // SAFETY:init 內所有指標借自 `structure`/`iw0`/`iw1`(本呼叫期間有效);
@@ -256,7 +282,7 @@ impl GpuRiverSolver {
         if handle.is_null() {
             return Err(998);
         }
-        Ok(Self { handle, upload: own })
+        Ok(Self { handle, upload: own, fp16_scratch })
     }
 
     /// no_cuda stub:不連結 CUDA。
@@ -267,9 +293,15 @@ impl GpuRiverSolver {
         _iw1: &[f32],
         _batch: u32,
         own: GpuUploadData,
+        _fp16_scratch: bool,
     ) -> Result<Self, i32> {
         let _ = own;
         Err(-1)
+    }
+
+    /// 寬範圍 Part 3:此 solver 是否用 fp16 暫態 buffer(供 gate 非退化斷言「確走 fp16 路徑」)。
+    pub fn is_fp16_scratch(&self) -> bool {
+        self.fp16_scratch
     }
 
     /// 私手數 `[OOP, IP]`(供後續 kernel 驅動/驗證)。
@@ -493,6 +525,30 @@ impl GpuRiverSolver {
                 return Err(rc);
             }
             Ok((strat, regr))
+        }
+    }
+
+    /// **寬範圍 Part 3 前置量測(唯讀 debug)**:下載最後一次迭代的 cfreach/cfv 暫態 buffer(slot 0,
+    /// 長 `num_nodes * max_h`)→ 量值分布定 int16 量化 scale 方案。**不影響求解**。
+    pub fn download_scratch(&self) -> Result<(Vec<f32>, Vec<f32>), i32> {
+        let max_h = self.upload.hand_counts[0].max(self.upload.hand_counts[1]) as usize;
+        let len = self.upload.nodes.len() * max_h;
+        #[cfg(no_cuda)]
+        {
+            return Err(-1);
+        }
+        #[cfg(not(no_cuda))]
+        {
+            let mut cfreach = vec![0.0f32; len];
+            let mut cfv = vec![0.0f32; len];
+            // SAFETY:兩緩衝長度皆 = num_nodes*max_h(C 端檢查 len 相符後 D2H 拷貝 slot 0)。
+            let rc = unsafe {
+                slab_river_download_scratch(self.handle, cfreach.as_mut_ptr(), cfv.as_mut_ptr(), len as u32)
+            };
+            if rc != 0 {
+                return Err(rc);
+            }
+            Ok((cfreach, cfv))
         }
     }
 }

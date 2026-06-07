@@ -175,30 +175,53 @@ impl SlabGame {
         //   (full-H by-hand 強度);佈局已由 gpu_dense_terminal M1a/M1b 對 CPU evaluate_*_bunching 逐手對拍驗證。
         //   off CSR 長 1327(同 term_valid_river_off);showdown 終端正確性靠 GPU bunching 收斂 gate 把關。
         let bunching_enabled = self.bunching_num_dead_cards > 0;
-        let mut bunch_arena: [Vec<f32>; 2] = Default::default();
+        // 寬範圍 Part 2:先建 f32 compact arena(_f32 暫存),再量化成 int16 + per-arena scale(下方)。
+        let mut bunch_arena_f32: [Vec<f32>; 2] = Default::default();
         let mut bunch_arena_off: [Vec<u32>; 2] = Default::default();
         let mut bunch_strength: [Vec<u16>; 2] = Default::default();
         let mut bunch_strength_off: [Vec<u32>; 2] = Default::default();
-        let mut bunch_arena_turn: [Vec<f32>; 2] = Default::default();
+        let mut bunch_arena_turn_f32: [Vec<f32>; 2] = Default::default();
         let mut bunch_arena_turn_off: [Vec<u32>; 2] = Default::default();
-        let mut bunch_arena_flop: [Vec<f32>; 2] = Default::default();
-        // 共用:把 offset 表 `off`(長 h_hero,0=阻擋)展開成 transposed arena_t[v*H_hero+h]。
-        //   三元 `if o!=0 {arena[o+v]} else {0.0}` 一字不差(T8:漏掉 → dummy 段當真實權重)。
-        // off 長 = h_hero(隱含);內層 `for &o in off` 即枚舉 h∈[0,h_hero) → arena_t[v*h_hero+h]。
-        let build_block = |off: &[usize], arena: &[f32], h_opp: usize, out: &mut Vec<f32>| {
-            for v in 0..h_opp {
-                for &o in off.iter() {
-                    out.push(if o != 0 { arena[o + v] } else { 0.0 });
-                }
-            }
+        let mut bunch_arena_flop_f32: [Vec<f32>; 2] = Default::default();
+        // int16 輸出 + per-(player,arena-type)反量化 scale(預設 1.0 = 位元等同;bunching off → 全空、scale=1)。
+        let mut bunch_arena: [Vec<i16>; 2] = Default::default();
+        let mut bunch_arena_turn: [Vec<i16>; 2] = Default::default();
+        let mut bunch_arena_flop: [Vec<i16>; 2] = Default::default();
+        let mut bunch_arena_scale = [1.0f32; 2];
+        let mut bunch_arena_turn_scale = [1.0f32; 2];
+        let mut bunch_arena_flop_scale = [1.0f32; 2];
+        // **int16 量化**(組合計數恆整數):`scale = if max≤32767 { 1.0 } else { max/32767 }`。scale=1 → round(w/1)=w
+        //   精確存 int16(小整數於 int16/f32 皆精確)→ **位元等同 f32**;>32767 → 相對誤差 ≤ scale/(2·min)(實測 ≤1.06e-4)。
+        //   clamp [-32767,32767](避 i16 -32768 不對稱)。kernel 反量化 (float)i16,scale 折進 per-terminal payoff/win-lose。
+        let quantize = |f32a: &[f32]| -> (Vec<i16>, f32) {
+            let max = f32a.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
+            let scale = if max <= 32767.0 { 1.0 } else { max / 32767.0 };
+            let inv = 1.0 / scale;
+            let q: Vec<i16> = f32a.iter().map(|&w| (w * inv).round().clamp(-32767.0, 32767.0) as i16).collect();
+            (q, scale)
         };
+        // **compact valid-set 展開**(寬範圍 Part 1):只枚舉有效手(off!=0,= valid_indices_* = term_valid_* 同源同序),
+        //   段 = valid_opp × valid_hero(取代 full-H h_opp×h_hero,含 0-row),transposed `arena_t[v_cmp*valid_H_hero + h_cmp]`。
+        //   kernel 端以 tt.vr/vt/vf(= term_valid_*,同源)bridge:compact 位置 → range 位置讀 cfr_row / 寫 cfv → 對齊。
+        //   **bit-identical 於 full-H**:丟掉的是 off==0(公牌阻擋)hero 列(其 cfv 本就 0/未用)與 reach=0 的對手項
+        //   (+0.0,IEEE x+0.0==x;valid_* 升序 → 非零項順序不變)→ Σ 位元不變。記憶體 ~×(valid/full)²。
+        let build_block_compact =
+            |off: &[usize], arena: &[f32], valid_hero: &[u16], valid_opp: &[u16], out: &mut Vec<f32>| {
+                for &vo in valid_opp.iter() {
+                    let v = vo as usize;
+                    for &vh in valid_hero.iter() {
+                        let o = off[vh as usize];
+                        debug_assert!(o != 0, "compact:valid_hero 位置的 off 應非 0(valid_indices ⟺ off!=0 不變式)");
+                        out.push(if o != 0 { arena[o + v] } else { 0.0 });
+                    }
+                }
+            };
         if bunching_enabled {
             for p in 0..2 {
                 let h_hero = h[p];
-                let h_opp = h[p ^ 1];
-                // ── river-fold / showdown:CSR by (turn,river) pair index(off 長 1327)+ by-hand 強度 ──
+                // ── river-fold / showdown:CSR by (turn,river) pair(compact valid_opp×valid_hero)+ by-hand 強度(compact 同序)──
                 for pi in 0..pair_table_len {
-                    bunch_arena_off[p].push(bunch_arena[p].len() as u32);
+                    bunch_arena_off[p].push(bunch_arena_f32[p].len() as u32);
                     bunch_strength_off[p].push(bunch_strength[p].len() as u32);
                     let has = pi < self.bunching_num_river[p].len()
                         && self.bunching_num_river[p][pi].len() == h_hero
@@ -206,45 +229,60 @@ impl SlabGame {
                         && self.bunching_strength[pi][p].len() == h_hero
                         && self.bunching_num_river[p][pi].iter().any(|&o| o != 0);
                     if has {
-                        build_block(&self.bunching_num_river[p][pi], &self.bunching_arena, h_opp, &mut bunch_arena[p]);
-                        bunch_strength[p].extend_from_slice(&self.bunching_strength[pi][p]);
+                        let valid_hero = &self.valid_indices_river[pi][p];
+                        let valid_opp = &self.valid_indices_river[pi][p ^ 1];
+                        build_block_compact(&self.bunching_num_river[p][pi], &self.bunching_arena, valid_hero, valid_opp, &mut bunch_arena_f32[p]);
+                        // 強度 compact:只取 valid_hero 位置,順序同 arena 的 hero 維 → kernel hstr_cmp[th] 對齊。
+                        for &vh in valid_hero.iter() {
+                            bunch_strength[p].push(self.bunching_strength[pi][p][vh as usize]);
+                        }
                     }
                 }
-                bunch_arena_off[p].push(bunch_arena[p].len() as u32);
+                bunch_arena_off[p].push(bunch_arena_f32[p].len() as u32);
                 bunch_strength_off[p].push(bunch_strength[p].len() as u32);
-                // ── turn-fold:CSR **by turn card**(off 長 53,對齊 term_valid_turn_off:`0..52` + 收尾 push)──
-                //   無強度(fold)。bunching_num_turn[p][turn_card] 以原始 card 0..51 定址(非代表壓縮)。
+                // ── turn-fold:CSR by turn card(off 53)。compact valid_opp×valid_hero。無強度(fold)──
                 for tc in 0..52usize {
-                    bunch_arena_turn_off[p].push(bunch_arena_turn[p].len() as u32);
+                    bunch_arena_turn_off[p].push(bunch_arena_turn_f32[p].len() as u32);
                     let has = tc < self.bunching_num_turn[p].len()
                         && self.bunching_num_turn[p][tc].len() == h_hero
                         && self.bunching_num_turn[p][tc].iter().any(|&o| o != 0);
                     if has {
-                        build_block(&self.bunching_num_turn[p][tc], &self.bunching_arena, h_opp, &mut bunch_arena_turn[p]);
+                        let valid_hero = &self.valid_indices_turn[tc][p];
+                        let valid_opp = &self.valid_indices_turn[tc][p ^ 1];
+                        build_block_compact(&self.bunching_num_turn[p][tc], &self.bunching_arena, valid_hero, valid_opp, &mut bunch_arena_turn_f32[p]);
                     }
                 }
-                bunch_arena_turn_off[p].push(bunch_arena_turn[p].len() as u32); // 共 53 offset
-                // ── flop-fold:單表(flop 固定,無 off);flop-initial 才非空 ──
+                bunch_arena_turn_off[p].push(bunch_arena_turn_f32[p].len() as u32); // 共 53 offset
+                // ── flop-fold:單表(flop 固定)。compact valid_opp×valid_hero ──
                 let flop_has = self.bunching_num_flop[p].len() == h_hero
                     && self.bunching_num_flop[p].iter().any(|&o| o != 0);
                 if flop_has {
-                    build_block(&self.bunching_num_flop[p], &self.bunching_arena, h_opp, &mut bunch_arena_flop[p]);
+                    let valid_hero = &self.valid_indices_flop[p];
+                    let valid_opp = &self.valid_indices_flop[p ^ 1];
+                    build_block_compact(&self.bunching_num_flop[p], &self.bunching_arena, valid_hero, valid_opp, &mut bunch_arena_flop_f32[p]);
                 }
-                // **防靜默(對抗驗證 MEDIUM-2/3)**:full-H² dense arena 對寬範圍(>~900 手)會 host-OOM,
-                //   且 off 表為 u32 → >u32::MAX 元素靜默截斷。給可定位 panic 而非靜默 OOM/截斷;
-                //   寬範圍正解需 compact valid-set 空間(未實作)。medium range(235 手)~1.3e8 元素 ≪ 上限。
+                // **防靜默**:arena 現為 compact valid-set(~valid²,寬範圍已大幅縮),但 off 表仍 u32 →
+                //   >u32::MAX 元素靜默截斷,且總量過大仍 OOM。保留可定位 panic 而非靜默截斷/OOM。
+                //   compact 後 100% 範圍 river arena ≈ 1081²×1176 ≈ 1.37e9 < u32::MAX/cap(full-H 為 2.07e9 會撞)。
                 assert!(
-                    bunch_arena[p].len() <= u32::MAX as usize,
-                    "bunch_arena[{p}] = {} 元素超 u32::MAX(off 表會截斷)→ 範圍太寬,需 compact valid-set 空間",
-                    bunch_arena[p].len()
+                    bunch_arena_f32[p].len() <= u32::MAX as usize,
+                    "bunch_arena[{p}] = {} 元素超 u32::MAX(off 表會截斷)→ 範圍超極寬,需 u64 off",
+                    bunch_arena_f32[p].len()
                 );
-                const ARENA_CAP_ELEMS: usize = 2_000_000_000; // ~8GB f32 / player
-                let arena_elems = bunch_arena[p].len() + bunch_arena_turn[p].len() + bunch_arena_flop[p].len();
+                const ARENA_CAP_ELEMS: usize = 2_000_000_000; // ~4GB int16 / player(compact 後寬範圍應遠低於此)
+                let arena_elems = bunch_arena_f32[p].len() + bunch_arena_turn_f32[p].len() + bunch_arena_flop_f32[p].len();
                 assert!(
                     arena_elems <= ARENA_CAP_ELEMS,
-                    "bunching arena[{p}] = {arena_elems} 元素(~{} GB)超上限 → full-H 對此範圍不可行,需 compact valid-set 空間(未實作)",
-                    arena_elems * 4 / (1 << 30)
+                    "bunching arena[{p}] = {arena_elems} 元素(~{} GB int16,compact)超上限 → 需更窄範圍",
+                    arena_elems * 2 / (1 << 30)
                 );
+                // **int16 量化**(per-player,per-arena-type):scale=1 時位元等同。量化後釋放 f32 暫存(降峰值 host RAM)。
+                let (q, s) = quantize(&bunch_arena_f32[p]); bunch_arena[p] = q; bunch_arena_scale[p] = s;
+                let (qt, st) = quantize(&bunch_arena_turn_f32[p]); bunch_arena_turn[p] = qt; bunch_arena_turn_scale[p] = st;
+                let (qf, sf) = quantize(&bunch_arena_flop_f32[p]); bunch_arena_flop[p] = qf; bunch_arena_flop_scale[p] = sf;
+                bunch_arena_f32[p] = Vec::new();
+                bunch_arena_turn_f32[p] = Vec::new();
+                bunch_arena_flop_f32[p] = Vec::new();
             }
         }
 
@@ -283,6 +321,9 @@ impl SlabGame {
             bunch_arena_turn,
             bunch_arena_turn_off,
             bunch_arena_flop,
+            bunch_arena_scale,
+            bunch_arena_turn_scale,
+            bunch_arena_flop_scale,
         }
     }
 }
@@ -822,6 +863,231 @@ mod tests {
         assert!((ev[0] + ev[1]).abs() < 0.1, "EV 零和,got {}+{}", ev[0], ev[1]);
     }
 
+    // 收斂/迭代槓桿(先量再優化):**bunching** flop-lib 的 exploitability-vs-iteration 曲線。per-iter GPU 已封頂(D)→
+    //   建庫總時間另一乘數 = 每 spot 迭代數。增量續解(同 solver,state 常駐;各 checkpoint download 唯讀 + CPU
+    //   best-response expl)→ 找達「可用品質」的最小迭代數。若遠早於 500-1000 → 降預設迭代 = 免費 build 加速。
+    #[test]
+    #[ignore = "heavy: bunching flop-lib 收斂曲線(增量續解 7 checkpoint + 各點 CPU best-response);--release -- --ignored"]
+    fn lib_flop_bunching_convergence_curve() {
+        use crate::solver::DiscountParams;
+        const FOLD_RANGE: &str = "22+,A2s+,A8o+,K9s+,KTo+,Q9s+,QJo,J9s+,T9s,98s,87s,76s,65s,54s";
+        let rng = "55+,A8s+,K9s+,Q9s+,J9s+,T9s,98s,A9o+,KTo+,QTo+,JTo";
+        let flop = [
+            Card::new(Rank::Queen, Suit::Hearts),
+            Card::new(Rank::Eight, Suit::Diamonds),
+            Card::new(Rank::Three, Suit::Clubs),
+        ];
+        let pot = 60.0f32;
+        let mut game = flop_lib_game(rng, rng, flop, 60, 100);
+        let fr: slab_core::Range = FOLD_RANGE.parse().unwrap();
+        let mut d = slab_bunching::BunchingData::new(&[fr], flop).unwrap();
+        d.process();
+        game.set_bunching_effect(&d).unwrap();
+        let u = game.extract_gpu_upload_data();
+        assert!(u.bunching_enabled, "bunching 應啟用");
+        let solver = slab_equity_cuda::GpuRiverSolver::new(&u).expect("gpu new");
+        let checkpoints = [50u32, 100, 200, 350, 500, 750, 1000];
+        let mut done = 0u32;
+        println!("convergence-curve: nodes={} pot={pot}", u.nodes.len());
+        for &ck in &checkpoints {
+            // 增量續解 done..ck(DCFR 折扣以全域 t 索引;solver 內部 regret/strategy 跨 launch 常駐)。
+            let disc: Vec<f32> = (done..ck)
+                .flat_map(|t| {
+                    let p = DiscountParams::new(t);
+                    [p.alpha_t, p.beta_t, p.gamma_t]
+                })
+                .collect();
+            solver.run_persistent_wave(&disc).expect("wave");
+            done = ck;
+            let (g_strat, _) = solver.download_strategy_regrets().expect("dl"); // 唯讀,不擾 GPU state
+            let mut off = 0usize;
+            for n in &game.node_arena {
+                if !n.is_terminal() && !n.is_chance() {
+                    let s = n.strategy.as_mut_slice();
+                    let len = s.len();
+                    s.copy_from_slice(&g_strat[off..off + len]);
+                    off += len;
+                }
+            }
+            assert_eq!(off, g_strat.len(), "寫回長度須 = strat_total_len");
+            let expl = game.compute_exploitability();
+            let ev = game.current_ev();
+            println!(
+                "conv: iters={ck:4} expl={expl:.6} ({:.4}% pot) EV=∓{:.4}",
+                100.0 * expl / pot,
+                ev[0].abs()
+            );
+        }
+    }
+
+    /// 寬範圍 Part 3 前置量測(GPU 解後唯讀下載):量 d_cfreach / d_cfv 暫態 buffer 的**實際值分布**
+    /// → 決定 16-bit 暫態 buffer 格式。估計是陷阱 → 先量。
+    /// 報告每 buffer:全域 abs∈[min_nz,max]、per-node 列-max 分布、列內 max/min_nz 比。
+    ///
+    /// **量測結論(2026-06,定 Part 3 格式)**:cfreach/cfv 跨節點動態範圍 **~20 個數量級**(reach 沿樹乘性衰減 →
+    ///   深層節點 ~1e-20、root ~1)→ **線性 int16 全域 scale 不可行**(利用率損失 1e11~1e20×);**連 per-node 列
+    ///   block-FP 也不夠**——cfreach 列內 max/min 比中位 1.9e3 → 列內最小手 int16 相對誤差 ~6%,且每寫需列-max
+    ///   reduction(鎖定 wave 大改)。→ 改用**浮點 16-bit(bf16/fp16)**:指數天然涵蓋全範圍 → **均勻相對精度、
+    ///   無 scale、無 reduction**(f32↔16bit load/store 直轉)。bf16 ~4e-3(7-bit 尾數,從不下溢);fp16 ~5e-4
+    ///   (10-bit 尾數,但 <6e-8 下溢 → 僅影響可忽略的深層微-reach)。收斂風險靠 convergence-curve 驗(非位元等同)。
+    #[test]
+    #[ignore = "host+GPU:解 flop-lib 後下載 cfreach/cfv 量分布(定 Part 3 scale);--release --features gpu -- --ignored"]
+    fn lib_flop_scratch_value_distribution() {
+        use crate::solver::DiscountParams;
+        const FOLD_RANGE: &str = "22+,A2s+,A8o+,K9s+,KTo+,Q9s+,QJo,J9s+,T9s,98s,87s,76s,65s,54s";
+        let rng = "55+,A8s+,K9s+,Q9s+,J9s+,T9s,98s,A9o+,KTo+,QTo+,JTo";
+        let flop = [
+            Card::new(Rank::Queen, Suit::Hearts),
+            Card::new(Rank::Eight, Suit::Diamonds),
+            Card::new(Rank::Three, Suit::Clubs),
+        ];
+        let mut game = flop_lib_game(rng, rng, flop, 60, 100);
+        let fr: slab_core::Range = FOLD_RANGE.parse().unwrap();
+        let mut d = slab_bunching::BunchingData::new(&[fr], flop).unwrap();
+        d.process();
+        game.set_bunching_effect(&d).unwrap();
+        let u = game.extract_gpu_upload_data();
+        let max_h = u.hand_counts[0].max(u.hand_counts[1]) as usize;
+        let nodes = u.nodes.len();
+        let solver = slab_equity_cuda::GpuRiverSolver::new(&u).expect("gpu new");
+        // 解 200 迭代(達高品質收斂 0.10% pot → buffer 處於穩態典型量級)。
+        let disc: Vec<f32> = (0..200u32)
+            .flat_map(|t| { let p = DiscountParams::new(t); [p.alpha_t, p.beta_t, p.gamma_t] })
+            .collect();
+        solver.run_persistent_wave(&disc).expect("wave");
+        let (cfreach, cfv) = solver.download_scratch().expect("download_scratch");
+
+        // 分析一個 buffer(num_nodes × max_h,列 = 一節點):全域統計 + per-node 列-max 分布。
+        let analyze = |label: &str, buf: &[f32]| {
+            let (mut amax, mut amin_nz) = (0.0f32, f32::INFINITY);
+            let mut nz = 0usize;
+            let mut row_max: Vec<f32> = Vec::with_capacity(nodes);
+            let mut intra_ratio: Vec<f32> = Vec::with_capacity(nodes); // 列內 max/min_nz(判 int16 per-row 是否壓垮列內小手)
+            for r in 0..nodes {
+                let row = &buf[r * max_h..(r + 1) * max_h];
+                let (mut rm, mut rmin) = (0.0f32, f32::INFINITY);
+                for &x in row {
+                    let a = x.abs();
+                    if a > 0.0 {
+                        nz += 1;
+                        if a > amax { amax = a; }
+                        if a < amin_nz { amin_nz = a; }
+                        if a > rm { rm = a; }
+                        if a < rmin { rmin = a; }
+                    }
+                }
+                if rm > 0.0 { row_max.push(rm); if rmin > 0.0 { intra_ratio.push(rm / rmin); } }
+            }
+            intra_ratio.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let intra_med = intra_ratio.get(intra_ratio.len() / 2).copied().unwrap_or(0.0);
+            let intra_p99 = intra_ratio.get((intra_ratio.len() * 99 / 100).min(intra_ratio.len().saturating_sub(1))).copied().unwrap_or(0.0);
+            let intra_max = intra_ratio.last().copied().unwrap_or(0.0);
+            row_max.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let pct = |p: f64| row_max.get(((row_max.len() as f64 * p) as usize).min(row_max.len().saturating_sub(1))).copied().unwrap_or(0.0);
+            let row_min = row_max.first().copied().unwrap_or(0.0);
+            // 全域單一 scale=amax/32767:最小非零值相對誤差上界 + 最小非零列的 int16 利用率損失(amax/row_min)。
+            let gscale = amax / 32767.0;
+            let small_relerr = if amin_nz.is_finite() && amin_nz > 0.0 { gscale / (2.0 * amin_nz) } else { 0.0 };
+            let row_util_loss = if row_min > 0.0 { amax / row_min } else { 0.0 };
+            println!(
+                "[{label}] nz={nz} abs∈[{amin_nz:.3e},{amax:.3e}] | per-node 列-max p0/p50/p99/p100={:.3e}/{:.3e}/{:.3e}/{:.3e}(非空列={})",
+                row_min, pct(0.5), pct(0.99), amax, row_max.len()
+            );
+            println!(
+                "    全域單一 scale={gscale:.3e} → 最小非零值相對誤差≤{small_relerr:.2e};最小列 int16 利用率損失={row_util_loss:.1e}× → {}",
+                if row_util_loss > 1e3 { "深層列被壓垮,全域 int16 不可行" } else { "全域 scale 可接受" }
+            );
+            // 列內動態範圍(判 int16 per-row scale 是否壓垮列內小手;bf16/fp16 為均勻相對精度不受此影響)。
+            println!(
+                "    列內 max/min_nz 比 p50/p99/p100={intra_med:.1e}/{intra_p99:.1e}/{intra_max:.1e} → int16 per-row 列內最小手相對誤差中位 ~{:.1e}(bf16 均勻 ~4e-3、fp16 ~5e-4)",
+                if intra_med > 0.0 { intra_med / 32767.0 } else { 0.0 }
+            );
+        };
+        println!("scratch 量測(flop-lib med,nodes={nodes} max_h={max_h},200 迭代):");
+        analyze("cfreach", &cfreach);
+        analyze("cfv    ", &cfv);
+    }
+
+    /// **寬範圍 Part 3 主 gate(fp16 暫態 buffer 收斂,#[ignore] release)**:在**深樹 flop-lib**(961K 節點,
+    /// reach 沿樹衰減至 ~1e-23 → **真正觸發 fp16 <6e-8 下溢**,非淺樹假過)上,GPU 各跑 f32 與 fp16 模式 →
+    /// 寫回 CPU → **CPU f32 全精度 best-response exploitability**。立論:fp16 為**儲存式**(運算全 f32,僅儲存
+    /// 往返 ~0.05% 相對誤差),CFR 對暫態擾動穩健(reg/strat 仍 f32 累加)→ fp16 解仍 f32 真實賽局近-Nash。
+    /// 斷言緊到能抓真退化:fp16 達同收斂平台 + 跨模式 EV/expl/freq 緊容差 + 零和緊 + **非退化**(確走 fp16 路徑)。
+    #[test]
+    #[ignore = "heavy: flop-lib f32+fp16 各 200 迭代 + 2× CPU best-response;--release --features gpu -- --ignored"]
+    fn lib_flop_fp16_scratch_converges() {
+        use crate::solver::DiscountParams;
+        const FOLD_RANGE: &str = "22+,A2s+,A8o+,K9s+,KTo+,Q9s+,QJo,J9s+,T9s,98s,87s,76s,65s,54s";
+        let rng = "55+,A8s+,K9s+,Q9s+,J9s+,T9s,98s,A9o+,KTo+,QTo+,JTo";
+        let flop = [
+            Card::new(Rank::Queen, Suit::Hearts),
+            Card::new(Rank::Eight, Suit::Diamonds),
+            Card::new(Rank::Three, Suit::Clubs),
+        ];
+        const ITERS: u32 = 200; // 收斂曲線:200 迭代達 0.10% pot(高品質)
+        let pot = 60.0f32;
+        // 解一個模式 → 寫回 CPU → (expl, ev, root_freq[2], is_fp16)。
+        let solve = |fp16: bool| -> (f32, [f32; 2], [f32; 2], bool) {
+            let mut game = flop_lib_game(rng, rng, flop, 60, 100);
+            let fr: slab_core::Range = FOLD_RANGE.parse().unwrap();
+            let mut d = slab_bunching::BunchingData::new(&[fr], flop).unwrap();
+            d.process();
+            game.set_bunching_effect(&d).unwrap();
+            let u = game.extract_gpu_upload_data();
+            let solver = if fp16 {
+                slab_equity_cuda::GpuRiverSolver::new_batched_opts(&u, 1, true)
+            } else {
+                slab_equity_cuda::GpuRiverSolver::new(&u)
+            }
+            .expect("gpu new");
+            let is_fp16 = solver.is_fp16_scratch();
+            let disc: Vec<f32> = (0..ITERS)
+                .flat_map(|t| { let p = DiscountParams::new(t); [p.alpha_t, p.beta_t, p.gamma_t] })
+                .collect();
+            solver.run_persistent_wave(&disc).expect("wave");
+            let (g_strat, _) = solver.download_strategy_regrets().expect("dl");
+            drop(solver);
+            let mut off = 0usize;
+            for n in &game.node_arena {
+                if !n.is_terminal() && !n.is_chance() {
+                    let s = n.strategy.as_mut_slice();
+                    let len = s.len();
+                    s.copy_from_slice(&g_strat[off..off + len]);
+                    off += len;
+                }
+            }
+            assert_eq!(off, g_strat.len(), "寫回長度須 = strat_total_len");
+            let expl = game.compute_exploitability();
+            let ev = game.current_ev();
+            let num_hands = game.private_cards[0].len();
+            let strat = game.root_average_strategy();
+            let iw0 = &game.initial_weights[0];
+            let wsum: f64 = iw0.iter().map(|&w| w as f64).sum();
+            let n_act = (strat.len() / num_hands).min(2);
+            let mut freqs = [0.0f32; 2];
+            for (a, f) in freqs.iter_mut().enumerate().take(n_act) {
+                let mut acc = 0.0f64;
+                for h in 0..num_hands { acc += strat[a * num_hands + h] as f64 * iw0[h] as f64; }
+                *f = (acc / wsum) as f32;
+            }
+            (expl, ev, freqs, is_fp16)
+        };
+        let (e32, ev32, f32f, _) = solve(false);
+        let (e16, ev16, f16f, is16) = solve(true);
+        println!("Part3 fp16:nodes(deep)flop-lib {ITERS} 迭代(pot={pot}):");
+        println!("  f32 : expl={e32:.6}({:.4}% pot) EV=[{:.4},{:.4}] freq={f32f:?}", 100.0 * e32 / pot, ev32[0], ev32[1]);
+        println!("  fp16: expl={e16:.6}({:.4}% pot) EV=[{:.4},{:.4}] freq={f16f:?} is_fp16={is16}", 100.0 * e16 / pot, ev16[0], ev16[1]);
+        println!("  Δ: expl={:.6} ev0={:.6} freq0={:.6}", (e16 - e32).abs(), (ev16[0] - ev32[0]).abs(), (f16f[0] - f32f[0]).abs());
+        // 非退化:確走 fp16 路徑(抓靜默 fallback 成 f32)。
+        assert!(is16, "fp16 模式 solver.is_fp16_scratch() 須為 true(否則靜默走 f32)");
+        // fp16 達同收斂平台(絕對 sanity + 跨模式緊容差;fp16 儲存 ~0.05% 相對 → 應遠緊於 0.5% pot)。
+        assert!(e16 < 0.3, "fp16 exploitability={e16} 應收斂(<0.5% pot=0.3)");
+        assert!((e16 - e32).abs() < 0.5 * e32 + 0.02, "fp16 expl={e16} 應貼近 f32 expl={e32}(跨模式緊容差)");
+        assert!((ev16[0] - ev32[0]).abs() < 0.02 && (ev16[1] - ev32[1]).abs() < 0.02, "fp16 EV 應貼近 f32 EV");
+        assert!((ev16[0] + ev16[1]).abs() < 0.01, "fp16 EV 零和(緊),got {}+{}", ev16[0], ev16[1]);
+        assert!((f16f[0] - f32f[0]).abs() < 0.01, "fp16 root freq0 應貼近 f32");
+    }
+
     // 解庫 M1(warp-per-terminal go/no-go):per-terminal 手數分佈。warp-per-terminal 只對「小終端」
     //   (max(M,Hh)≤64,一 warp 32 lane × 2/lane)有利;真實庫範圍每板數百手 → 終端多 >64 → 該優化失效、
     //   瓶頸轉 compute。此 host-only 統計(不解、不碰 GPU)量不同範圍大小的 river 終端手數分佈 → 決定方向。
@@ -929,6 +1195,148 @@ mod tests {
             bpsm * sm
         );
         assert!(bpsm >= 1, "占用率查詢應 ≥1 block/SM");
+    }
+
+    /// 寬範圍記憶體拆解(host-only,無 GPU 解):量 flop-lib 4 大 sweep 緩衝 + arena 的**精確** byte 數
+    /// (num_nodes/max_h/strat_total_len/arena_elems),終結 workflow 估計亂猜(reg+strat 估值曾 1.54 vs 5.8GB 差 3.7×)。
+    /// 投影寬範圍:buffers ∝ H(線性,node 數固定);arena ∝ H²(已 compact+int16 = Part 1+2 實現值)。判各組合能否 fit 16GB。
+    #[test]
+    #[ignore = "host-only 記憶體拆解 + 寬範圍投影;--release -- --ignored"]
+    fn lib_flop_buffer_breakdown() {
+        const FOLD_RANGE: &str = "22+,A2s+,A8o+,K9s+,KTo+,Q9s+,QJo,J9s+,T9s,98s,87s,76s,65s,54s";
+        let rng = "55+,A8s+,K9s+,Q9s+,J9s+,T9s,98s,A9o+,KTo+,QTo+,JTo";
+        let flop = [
+            Card::new(Rank::Queen, Suit::Hearts),
+            Card::new(Rank::Eight, Suit::Diamonds),
+            Card::new(Rank::Three, Suit::Clubs),
+        ];
+        let mut game = flop_lib_game(rng, rng, flop, 60, 100);
+        let fr: slab_core::Range = FOLD_RANGE.parse().unwrap();
+        let mut d = slab_bunching::BunchingData::new(&[fr], flop).unwrap();
+        d.process();
+        game.set_bunching_effect(&d).unwrap();
+        let u = game.extract_gpu_upload_data();
+        let n = u.nodes.len();
+        let h = u.hand_counts[0].max(u.hand_counts[1]) as usize;
+        let stl = u.strat_total_len as usize;
+        let arena_elems: usize = u.bunch_arena[0].len()
+            + u.bunch_arena[1].len()
+            + u.bunch_arena_turn[0].len()
+            + u.bunch_arena_turn[1].len()
+            + u.bunch_arena_flop[0].len()
+            + u.bunch_arena_flop[1].len();
+        let g = (1usize << 30) as f64;
+        let gb = |b: f64| b / g;
+        let scratch = (2 * n * h * 4) as f64; // cfreach + cfv
+        let regstrat = (2 * stl * 4) as f64; // regrets + strategy
+        let arena_now = (arena_elems * 2) as f64; // Part 1+2 已實現:compact valid-set + int16(2 bytes)
+        println!(
+            "[MED 實測] nodes={n} max_h={h} strat_total_len={stl} hand_counts={:?}",
+            u.hand_counts
+        );
+        println!(
+            "[MED 實測] cfreach+cfv={:.0}MB | regrets+strategy={:.0}MB | arena(compact+int16,Part1+2)={:.0}MB",
+            scratch / (1usize << 20) as f64,
+            regstrat / (1usize << 20) as f64,
+            arena_now / (1usize << 20) as f64
+        );
+        let tree = 0.7 * g; // tree/tables/private cards 粗估
+        println!("--- 投影(node 固定;buffers ∝H;arena ∝H²(已 compact+int16);tree≈0.7GB)---");
+        for &(label, hw) in &[("50%", 660usize), ("80%", 1061), ("100%", 1326)] {
+            let r = hw as f64 / h as f64;
+            let sc = scratch * r;
+            let rs = regstrat * r;
+            let ar = arena_now * r * r; // arena 已 compact+int16,僅依 H² 放大
+            // 最佳安全組合:Part 3 int16 cfreach/cfv(暫態,低風險,sc×0.5)+ f32 reg/strat(累加,證安全)+ compact+int16 arena
+            let best = sc * 0.5 + rs + ar + tree;
+            println!(
+                "[{label} {hw}h] scratch f32={:.1}/i16={:.1} | reg+strat f32={:.1} | arena(cmp+i16)={:.1} || 最佳組合(Part3)={:.1}GB {}",
+                gb(sc),
+                gb(sc * 0.5),
+                gb(rs),
+                gb(ar),
+                gb(best),
+                if best <= 16.0 * g { "✓ FIT" } else { "✗ OVER" }
+            );
+        }
+    }
+
+    /// 寬範圍 Part 2 前置量測(host-only,無 GPU):量 bunching arena 三表(river/turn/flop)的**實際值分布**
+    /// → 決定 int16 量化 scale 方案(全域單一 vs per-arena vs per-segment)。估計是陷阱 → 先量。
+    /// 報告每表:非零數、abs-max、abs-min-nonzero、是否全整數(river 期望為組合計數=整數)、per-segment max 分布
+    /// (p0/p50/p100)+ 全域/最小段-max 比(= 全域單一 scale 對最小段的 int16 利用率損失)。
+    ///
+    /// **量測結論(2026-06,定 Part 2 int16 方案)**:arena 值恆為整數(組合計數),max 隨蓋牌家數陡升:
+    ///   1 家=259、2 家=58694、3 家=1.16e7。→ 方案:**per-arena-type 全域 scale**(river/turn/flop 各一,/player)。
+    ///   `scale = if max≤32767 { 1.0 } else { max/32767 }`:1 家(現有全 gate)→ scale=1 → **bit-identical**
+    ///   (小整數於 int16/f32 皆精確,不鬆任何 gate);2+ 家 → 量化相對誤差 ≤1.06e-4(« 0.5% pot 收斂目標)。
+    ///   per-segment 不需要(利用率損失僅 1.0–2.1×)。scale 折進 per-terminal payoff/win-lose、內層讀 (float)i16。
+    /// 端到端驗證 int16 量化(host-only,無 GPU):跑 extract_gpu_upload_data → 檢查每表的 i16 + scale 不變式。
+    /// 1 家蓋牌(現有全 gate 範圍)→ scale 恆 1.0、|i16|≤32767 → **位元等同 f32**(對齊 p3d/p3e/m2 0-diff)。
+    /// 2/3 家 → max>32767 → scale>1、i16 接近滿用(≥32000)。量化相對誤差(scale/(2·dequant_min))列印供查。
+    #[test]
+    #[ignore = "host-only int16 量化端到端驗證(1 家 bit-identical / 2-3 家 scale>1);--release -- --ignored"]
+    fn lib_flop_arena_int16_quantize_check() {
+        const FOLD_RANGE: &str = "22+,A2s+,A8o+,K9s+,KTo+,Q9s+,QJo,J9s+,T9s,98s,87s,76s,65s,54s";
+        let rng = "55+,A8s+,K9s+,Q9s+,J9s+,T9s,98s,A9o+,KTo+,QTo+,JTo";
+        let flop = [
+            Card::new(Rank::Queen, Suit::Hearts),
+            Card::new(Rank::Eight, Suit::Diamonds),
+            Card::new(Rank::Three, Suit::Clubs),
+        ];
+        // 檢查單表 i16 + scale 不變式;回傳 (max|i16|, scale)。
+        let analyze = |label: &str, arena: &[i16], scale: f32| -> (i32, f32) {
+            if arena.is_empty() {
+                println!("[{label}] 空表 scale={scale}");
+                return (0, scale);
+            }
+            let (mut imax, mut imin_nz, mut nz) = (0i32, i32::MAX, 0usize);
+            for &w in arena.iter() {
+                let a = (w as i32).abs();
+                if a > 0 {
+                    nz += 1;
+                    imax = imax.max(a);
+                    imin_nz = imin_nz.min(a);
+                }
+            }
+            let dq_max = imax as f32 * scale;
+            let dq_min = imin_nz as f32 * scale;
+            let relerr = if dq_min > 0.0 { scale / (2.0 * dq_min) } else { 0.0 };
+            println!(
+                "[{label}] elems={} nz={} |i16|∈[{},{}] scale={:.6} dequant∈[{:.1},{:.1}] 量化相對誤差≤{:.2e} bit_ident={}",
+                arena.len(), nz, imin_nz, imax, scale, dq_min, dq_max, relerr, scale == 1.0
+            );
+            assert!(imax <= 32767, "[{label}] i16 abs-max 須 ≤32767,got {imax}");
+            if scale > 1.0 {
+                assert!(imax >= 32000, "[{label}] scale>1 時 i16 應接近滿用(≥32000),got {imax}");
+            }
+            (imax, scale)
+        };
+
+        let fr: slab_core::Range = FOLD_RANGE.parse().unwrap();
+        for nfold in 1..=3usize {
+            println!("\n######## {nfold} 家蓋牌 ########");
+            let folds: Vec<slab_core::Range> = (0..nfold).map(|_| fr).collect();
+            let mut game = flop_lib_game(rng, rng, flop, 60, 100);
+            let mut d = slab_bunching::BunchingData::new(&folds, flop).unwrap();
+            d.process();
+            game.set_bunching_effect(&d).unwrap();
+            let u = game.extract_gpu_upload_data();
+            println!("bunching_num_combinations={:.0}", u.bunching_num_combinations);
+            for p in 0..2 {
+                println!("===== player {p} =====");
+                let (_, sr) = analyze(&format!("river  p{p}"), &u.bunch_arena[p], u.bunch_arena_scale[p]);
+                let (_, st) = analyze(&format!("turn   p{p}"), &u.bunch_arena_turn[p], u.bunch_arena_turn_scale[p]);
+                let (_, sf) = analyze(&format!("flop   p{p}"), &u.bunch_arena_flop[p], u.bunch_arena_flop_scale[p]);
+                if nfold == 1 {
+                    // 1 家:max(259) ≤ 32767 → 三表 scale 必為 1.0 → 位元等同 f32(對齊現有 0-diff gate)。
+                    assert_eq!((sr, st, sf), (1.0, 1.0, 1.0), "1 家蓋牌三表 scale 須皆=1.0(bit-identical)");
+                } else {
+                    // 2/3 家:max>32767 → 至少 river/flop scale>1(turn 視範圍亦>1)。
+                    assert!(sr > 1.0 && sf > 1.0, "{nfold} 家蓋牌 river/flop scale 須>1.0,got {sr}/{sf}");
+                }
+            }
+        }
     }
 
     // 解庫(找 GPU 瓶頸):flop-lib 樹 phase breakdown(#[ignore] release)。用 run_persistent_wave_phases

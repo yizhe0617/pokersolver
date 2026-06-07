@@ -106,19 +106,23 @@ pub struct GpuUploadData {
     /// bunching 正規化分母(終端金額除數;取代 `num_combinations`)。off → 0.0。
     pub bunching_num_combinations: f64,
     /// per-board **transposed** arena,CSR by (turn,river) pair index(`bunch_arena_off` len 1327),每方一份。
-    /// 段 = `H_opp * H_hero`,`arena_t[v*H_hero + h]`(= `bunching_arena[off[h]+v]`,off=`bunching_num_river[player][pair]`,0→0)。
-    pub bunch_arena: [Vec<f32>; 2],
+    /// 段 = `valid_opp * valid_hero`(compact,Part 1),`arena_t[v*valid_hero + h]`。
+    /// **寬範圍 Part 2:int16**(組合計數恆整數;反量化 scale=`bunch_arena_scale`。1 家蓋牌 max≤32767→scale=1 位元等同 f32)。
+    pub bunch_arena: [Vec<i16>; 2],
     pub bunch_arena_off: [Vec<u32>; 2],
     /// per-board full-H by-hand 強度(= `bunching_strength[pair][player]`),CSR by pair(`bunch_strength_off` len 1327),每方一份。
     /// 段長 = `H_player`;0 = 阻擋/未評估哨兵(showdown sign 用)。**僅 showdown(river)用**;turn/flop-fold 無強度。
     pub bunch_strength: [Vec<u16>; 2],
     pub bunch_strength_off: [Vec<u32>; 2],
     // ── M2 Step 3:turn-fold / flop-fold bunching transposed arena(fold-only,無強度)──
-    /// turn-fold transposed arena,CSR **by turn card**(`bunch_arena_turn_off` len 53,對齊 term_valid_turn_off),每方一份。
-    /// 段 = `H_opp * H_hero`,arena_t[v*H_hero+h] = `bunching_arena[bunching_num_turn[player][turn_card][h]+v]`(0→0)。
-    pub bunch_arena_turn: [Vec<f32>; 2],
+    /// turn-fold transposed arena(int16,Part 2),CSR **by turn card**(`bunch_arena_turn_off` len 53),每方一份。
+    pub bunch_arena_turn: [Vec<i16>; 2],
     pub bunch_arena_turn_off: [Vec<u32>; 2],
-    /// flop-fold transposed arena,**單表**(flop 固定,無 off),每方一份。
-    /// 段 = `H_opp * H_hero`,arena_t[v*H_hero+h] = `bunching_arena[bunching_num_flop[player][h]+v]`(0→0)。
-    pub bunch_arena_flop: [Vec<f32>; 2],
+    /// flop-fold transposed arena(int16,Part 2),**單表**(flop 固定,無 off),每方一份。
+    pub bunch_arena_flop: [Vec<i16>; 2],
+    /// **寬範圍 Part 2:int16 反量化 scale**(per-player;river/turn/flop 各一)。`W_f32 ≈ i16 · scale`;
+    /// `scale = if max≤32767 { 1.0 } else { max/32767 }`(scale=1 → 位元等同)。kernel 折進 per-terminal payoff/win-lose。
+    pub bunch_arena_scale: [f32; 2],
+    pub bunch_arena_turn_scale: [f32; 2],
+    pub bunch_arena_flop_scale: [f32; 2],
 }

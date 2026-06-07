@@ -5,8 +5,22 @@
 // 解迴圈期間零 PCIe。樹拓樸用 global d_nodes(L2 cached;__constant__ 優化延後)。
 #include <cuda_runtime.h>
 #include <cooperative_groups.h>   // Phase 2 P1:多 block grid.sync 持久 kernel
+#include <cuda_fp16.h>            // 寬範圍 Part 3:fp16 暫態 buffer(cfreach/cfv,opt-in)
 #include <cstdint>
 #include <cstdlib>
+
+// 寬範圍 Part 3:cfreach/cfv 暫態 buffer 的**儲存格式抽象**。CF ∈ {float, __half}(opt-in toggle)。
+//   load/store helper 一律以 **float** 進出 → **儲存式**:load half→f32、運算全 f32、store f32→half(運算精度不變)。
+//   量測:cfreach/cfv 跨節點動態範圍 ~20 數量級 → fp16 指數天然涵蓋(均勻 ~0.05% 相對精度、無 scale/reduction);
+//   <6e-8 下溢僅影響可忽略深層微-reach。**CF=float 特化編譯為原生 p[i] / p[i]=v → 位元等同**(保 m2/p3d/p3e/d-kblock
+//   0-diff);__half 特化用 __half2float / __float2half_rn(__float2half_rn(0.0f) = 正零 0x0000 → memset/blocked-hand 不變式維持)。
+//   顯式特化(非 overload)→ 漏改的 raw deref 在 __half 特化編譯期暴露。WAVE 路徑專用(per-launch/single-block fp16 拒絕)。
+template <typename CF> __device__ __forceinline__ float cf_ld(const CF* p, size_t i);
+template <typename CF> __device__ __forceinline__ void  cf_st(CF* p, size_t i, float v);
+template <> __device__ __forceinline__ float cf_ld<float>(const float* p, size_t i) { return p[i]; }
+template <> __device__ __forceinline__ void  cf_st<float>(float* p, size_t i, float v) { p[i] = v; }
+template <> __device__ __forceinline__ float cf_ld<__half>(const __half* p, size_t i) { return __half2float(p[i]); }
+template <> __device__ __forceinline__ void  cf_st<__half>(__half* p, size_t i, float v) { p[i] = __float2half_rn(v); }
 
 // 與 Rust gpu_types::GpuNode / GpuStrengthItem **相同 #[repr(C)] 佈局**(欄位順序/型別必須一致)。
 struct GpuNode {
@@ -58,16 +72,23 @@ struct SlabRiverInit {
     uint32_t batch;
     // M2:bunching dense 終端(transposed arena + by-hand strength,CSR by (turn,river) pair;off 長 1327)。
     //   bunching off → enabled=0、指標 nullptr、len 0。**欄位順序須與 .rs SlabRiverInit 末端一致**。
-    const float*    bunch_arena[2];    uint32_t bunch_arena_len[2];
+    // 寬範圍 Part 2:arena 改 int16(scale 見末端 bunch_arena_*_scale)。
+    const int16_t*  bunch_arena[2];    uint32_t bunch_arena_len[2];
     const uint32_t* bunch_arena_off[2];
     const uint16_t* bunch_strength[2]; uint32_t bunch_strength_len[2];
     const uint32_t* bunch_strength_off[2];
     double          bunching_num_combinations;
     int             bunching_enabled;
     // M2 Step 3:turn-fold(CSR by turn card,off 53)/ flop-fold(單表)bunching arena。**順序須與 .rs 末端一致**。
-    const float*    bunch_arena_turn[2]; uint32_t bunch_arena_turn_len[2];
+    const int16_t*  bunch_arena_turn[2]; uint32_t bunch_arena_turn_len[2];
     const uint32_t* bunch_arena_turn_off[2];
-    const float*    bunch_arena_flop[2]; uint32_t bunch_arena_flop_len[2];
+    const int16_t*  bunch_arena_flop[2]; uint32_t bunch_arena_flop_len[2];
+    // 寬範圍 Part 2:int16 反量化 scale(per-player;river/turn/flop 各一)。**順序須與 .rs 末端一致**。
+    float           bunch_arena_scale[2];
+    float           bunch_arena_turn_scale[2];
+    float           bunch_arena_flop_scale[2];
+    // 寬範圍 Part 3:cfreach/cfv 暫態 buffer 用 fp16(1=on)。**新增於末端 → 既有欄位 offset 不變(append-only)**。
+    uint32_t        fp16_scratch;
 };
 
 // P2b/P3:終端 board 表打包(by-value 傳給 kernel,免逐指標穿線)。
@@ -83,13 +104,19 @@ struct GpuTermTables {
 //   arena[p] = hero=p 的 per-board transposed arena(CSR by (turn,river) pair,off len 1327;
 //   段 = H_opp*H_hero、arena_t[v*H_hero+h]);str[p] = hero=p 的 per-board full-H by-hand 強度
 //   (CSR by pair;段長 = H_p、0=阻擋/未評估哨兵)。對齊 CPU evaluate_*_bunching(M1 已對拍)。
+//   **寬範圍 Part 2:arena 改 int16**(組合計數恆為整數;1 家蓋牌 max 259→scale=1 **位元等同**,2+ 家
+//   max>32767→per-arena 全域 scale=max/32767、量化相對誤差 ≤1.06e-4 « 0.5% pot)。kernel 內層讀 (float)i16、
+//   scale 折進 per-terminal payoff/win-lose(fold:payoff*=scale;showdown:win/lose*=scale)→ bytes 砍半、scale=1 時位元等同。
 struct GpuBunchTables {
     int             enabled;
     double          num_comb;            // bunching_num_combinations(終端金額除數)
-    const float*    arena[2];   const uint32_t* arena_off[2];        // river-fold/showdown,CSR by (turn,river) pair(off 1327)
+    const int16_t*  arena[2];   const uint32_t* arena_off[2];        // river-fold/showdown,CSR by (turn,river) pair(off 1327)
     const uint16_t* str[2];     const uint32_t* str_off[2];          // showdown by-hand 強度(僅 river)
-    const float*    arena_turn[2]; const uint32_t* arena_turn_off[2]; // turn-fold,CSR by turn card(off 53)
-    const float*    arena_flop[2]; uint32_t arena_flop_len[2];        // flop-fold,單表(無 off,aoff=0;len 供空段守衛)
+    const int16_t*  arena_turn[2]; const uint32_t* arena_turn_off[2]; // turn-fold,CSR by turn card(off 53)
+    const int16_t*  arena_flop[2]; uint32_t arena_flop_len[2];        // flop-fold,單表(無 off,aoff=0;len 供空段守衛)
+    float           arena_scale[2];      // int16 反量化 scale(per-player;river)。scale=1 → 位元等同 f32。
+    float           arena_turn_scale[2]; // turn-fold scale
+    float           arena_flop_scale[2]; // flop-fold scale
 };
 
 // P3:(turn,river) → pair index(對齊 game.rs::card_pair_to_index;P2b 已驗證一致)。
@@ -128,8 +155,9 @@ struct SlabRiverState {
     uint32_t* d_tile_count;            // 各 tile 終端數(1..K),len = num_tiles
     uint32_t  num_tiles;
     uint32_t  max_h;                   // = max(h[0], h[1]),scratch 緩衝 stride
-    float*    d_cfreach;               // [node][opp_hand],down-sweep 輸出(stride = max_h)
-    float*    d_cfv;                   // [node][hero_hand],terminal-reduce + up-sweep(stride = max_h)
+    int       fp16_scratch;            // 寬範圍 Part 3:cfreach/cfv 用 fp16(opt-in;0=f32 預設 位元等同)
+    void*     d_cfreach;               // [node][opp_hand],down-sweep 輸出(stride = max_h)。型別 fp16_scratch?__half:float
+    void*     d_cfv;                   // [node][hero_hand],terminal-reduce + up-sweep(stride = max_h)。同上
     // P1:BFS-wave 分層(grid.sync 逐層同步用)。d_topo 本身即 BFS=層序 → 直接當 level_nodes。
     uint32_t* d_level_start;           // 各層在 d_topo 的 offset,len = num_levels+1
     uint32_t  num_levels;              // 樹深(層數)
@@ -147,17 +175,21 @@ struct SlabRiverState {
     // B2-大sol:wave 平行 showdown global scratch 的容量 = max_M = max over board 之 (sol-2)
     //   (= 對手單板最大有效手數;init 由 term_strength_river_off 掃出)。M>RCFR_MAX_SD 的板才會用到。
     uint32_t  sd_cap;
-    // M2:bunching dense 終端(device 指標;bunching off → 全 nullptr/0/enabled=0)。
-    float*    d_bunch_arena[2];    uint32_t bunch_arena_len[2];
+    // M2:bunching dense 終端(device 指標;bunching off → 全 nullptr/0/enabled=0)。寬範圍 Part 2:arena 改 int16 + scale。
+    int16_t*  d_bunch_arena[2];    uint32_t bunch_arena_len[2];
     uint32_t* d_bunch_arena_off[2];
     uint16_t* d_bunch_strength[2]; uint32_t bunch_strength_len[2];
     uint32_t* d_bunch_strength_off[2];
     double    bunching_num_combinations;
     int       bunching_enabled;
     // M2 Step 3:turn-fold / flop-fold bunching arena(fold-only,無強度)。
-    float*    d_bunch_arena_turn[2]; uint32_t bunch_arena_turn_len[2];
+    int16_t*  d_bunch_arena_turn[2]; uint32_t bunch_arena_turn_len[2];
     uint32_t* d_bunch_arena_turn_off[2];
-    float*    d_bunch_arena_flop[2]; uint32_t bunch_arena_flop_len[2];
+    int16_t*  d_bunch_arena_flop[2]; uint32_t bunch_arena_flop_len[2];
+    // 寬範圍 Part 2:int16 反量化 scale(per-player;river/turn/flop)。
+    float     bunch_arena_scale[2];
+    float     bunch_arena_turn_scale[2];
+    float     bunch_arena_flop_scale[2];
 };
 
 // 由 state 組 GpuTermTables(launcher 用)。
@@ -208,6 +240,9 @@ static GpuBunchTables make_bunch_tables(const SlabRiverState* s) {
         t.str[p]   = s->d_bunch_strength[p]; t.str_off[p]   = s->d_bunch_strength_off[p];
         t.arena_turn[p] = s->d_bunch_arena_turn[p]; t.arena_turn_off[p] = s->d_bunch_arena_turn_off[p];
         t.arena_flop[p] = s->d_bunch_arena_flop[p]; t.arena_flop_len[p] = s->bunch_arena_flop_len[p];
+        t.arena_scale[p] = s->bunch_arena_scale[p];           // 寬範圍 Part 2:int16 反量化 scale
+        t.arena_turn_scale[p] = s->bunch_arena_turn_scale[p];
+        t.arena_flop_scale[p] = s->bunch_arena_flop_scale[p];
     }
     return t;
 }
@@ -218,6 +253,7 @@ static __device__ __host__ inline GpuBunchTables bunch_disabled() {
     for (int p = 0; p < 2; p++) {
         t.arena[p] = nullptr; t.arena_off[p] = nullptr; t.str[p] = nullptr; t.str_off[p] = nullptr;
         t.arena_turn[p] = nullptr; t.arena_turn_off[p] = nullptr; t.arena_flop[p] = nullptr; t.arena_flop_len[p] = 0;
+        t.arena_scale[p] = 1.0f; t.arena_turn_scale[p] = 1.0f; t.arena_flop_scale[p] = 1.0f;
     }
     return t;
 }
@@ -321,18 +357,22 @@ extern "C" int slab_river_init(const SlabRiverInit* in, SlabRiverState** out) {
         //   **僅 bunching 啟用時上傳**:停用時 Rust 端傳空 Vec(指標懸空、不可解參考)→ 整塊 gate,
         //   d_bunch_* 留 nullptr(calloc;kernel enabled=0 永不讀)。off 為固定 1327 長 → 不可用 len gate。
         if (in->bunching_enabled) {
+            // 寬範圍 Part 2:arena 為 int16(sizeof(int16_t))+ per-arena 反量化 scale(複製進 state)。
             s->bunch_arena_len[p] = in->bunch_arena_len[p];
-            e = upload_bytes((void**)&s->d_bunch_arena[p], in->bunch_arena[p], sizeof(float) * (size_t)in->bunch_arena_len[p]);        if (e) goto fail;
+            e = upload_bytes((void**)&s->d_bunch_arena[p], in->bunch_arena[p], sizeof(int16_t) * (size_t)in->bunch_arena_len[p]);      if (e) goto fail;
             e = upload_bytes((void**)&s->d_bunch_arena_off[p], in->bunch_arena_off[p], sizeof(uint32_t) * 1327);                       if (e) goto fail;
             s->bunch_strength_len[p] = in->bunch_strength_len[p];
             e = upload_bytes((void**)&s->d_bunch_strength[p], in->bunch_strength[p], sizeof(uint16_t) * (size_t)in->bunch_strength_len[p]); if (e) goto fail;
             e = upload_bytes((void**)&s->d_bunch_strength_off[p], in->bunch_strength_off[p], sizeof(uint32_t) * 1327);                 if (e) goto fail;
             // Step 3:turn-fold arena(data 用 len gate;off 固定 53 須 enabled 才上傳)+ flop-fold 單表(len gate)。
             s->bunch_arena_turn_len[p] = in->bunch_arena_turn_len[p];
-            e = upload_bytes((void**)&s->d_bunch_arena_turn[p], in->bunch_arena_turn[p], sizeof(float) * (size_t)in->bunch_arena_turn_len[p]); if (e) goto fail;
+            e = upload_bytes((void**)&s->d_bunch_arena_turn[p], in->bunch_arena_turn[p], sizeof(int16_t) * (size_t)in->bunch_arena_turn_len[p]); if (e) goto fail;
             e = upload_bytes((void**)&s->d_bunch_arena_turn_off[p], in->bunch_arena_turn_off[p], sizeof(uint32_t) * 53);               if (e) goto fail;
             s->bunch_arena_flop_len[p] = in->bunch_arena_flop_len[p];
-            e = upload_bytes((void**)&s->d_bunch_arena_flop[p], in->bunch_arena_flop[p], sizeof(float) * (size_t)in->bunch_arena_flop_len[p]); if (e) goto fail;
+            e = upload_bytes((void**)&s->d_bunch_arena_flop[p], in->bunch_arena_flop[p], sizeof(int16_t) * (size_t)in->bunch_arena_flop_len[p]); if (e) goto fail;
+            s->bunch_arena_scale[p] = in->bunch_arena_scale[p];
+            s->bunch_arena_turn_scale[p] = in->bunch_arena_turn_scale[p];
+            s->bunch_arena_flop_scale[p] = in->bunch_arena_flop_scale[p];
         }
     }
 
@@ -457,8 +497,14 @@ extern "C" int slab_river_init(const SlabRiverInit* in, SlabRiverState** out) {
         if (!topo_ok) { e = (cudaError_t)995; goto fail; }  // 拓樸覆蓋不全 → 拓樸假設破壞
     }
     // 迭代 scratch:cfreach[node][opp_h] / cfv[node][hero_h],stride = max_h(兩玩家共用)。P4-B1:× batch。
-    e = cudaMalloc(&s->d_cfreach, sizeof(float) * (size_t)in->num_nodes * s->max_h * s->batch); if (e) goto fail;
-    e = cudaMalloc(&s->d_cfv,     sizeof(float) * (size_t)in->num_nodes * s->max_h * s->batch); if (e) goto fail;
+    //   寬範圍 Part 3:fp16_scratch → 元素 2 bytes(__half)halves VRAM;否則 f32(預設,位元等同)。
+    s->fp16_scratch = (int)in->fp16_scratch;
+    {
+        size_t esz = s->fp16_scratch ? sizeof(__half) : sizeof(float);
+        size_t scl = esz * (size_t)in->num_nodes * s->max_h * s->batch;
+        e = cudaMalloc(&s->d_cfreach, scl); if (e) goto fail;
+        e = cudaMalloc(&s->d_cfv,     scl); if (e) goto fail;
+    }
 
     *out = s;
     return 0;
@@ -628,31 +674,32 @@ done:
 // down-sweep **單一節點 × 單一 opp 手**:讀 cfreach[nid][h] → 寫子節點 cfreach。
 // `stride` = cfreach 緩衝行距(= max_h);`reg_stride` = regrets 行距(= 對手即 owner 手數 H_opp)。
 // P1 BFS-wave(逐層、每 thread 一個 (node,hand))與 Phase 1 per-hand 全走樹 **共用此 body** → 位元同。
+template <typename CF>   // 寬範圍 Part 3:CF ∈ {float,__half}(cfreach 儲存式;cf_ld/cf_st 進出 f32;CF=float 位元等同)
 __device__ inline void rcfr_down_node(
-    uint32_t nid, uint32_t h, const GpuNode* nodes, float* cfreach, uint32_t stride,
+    uint32_t nid, uint32_t h, const GpuNode* nodes, CF* cfreach, uint32_t stride,
     const float* regrets, uint32_t reg_stride, int pass_player)
 {
     GpuNode nd = nodes[nid];
     if (nd.is_terminal) return;
     uint32_t cs = nd.children_start, na = nd.num_actions;
-    float my = cfreach[(size_t)nid * stride + h];
+    float my = cf_ld<CF>(cfreach, (size_t)nid * stride + h);
     // P2c:chance 節點(須在 na==1 passthrough 與 (player&3) 判斷前 —— chance 的 player&3=prev_player
     //   會誤入 decision 路徑讀 strat_offset=u32::MAX → OOB)。對齊 CPU:reach/cf 同值傳每個代表子
     //   (被消去同構牌不下傳,於 up-sweep gather 還原)。na 可達 48,但此處不用暫存陣列。
     if (nd.is_chance) {
         float scaled = my / (float)nd.cf;
-        for (uint32_t a = 0; a < na; a++) cfreach[(size_t)(cs + a) * stride + h] = scaled;
+        for (uint32_t a = 0; a < na; a++) cf_st<CF>(cfreach, (size_t)(cs + a) * stride + h, scaled);
         return;
     }
-    if (na == 1) { cfreach[(size_t)cs * stride + h] = my; return; }  // passthrough
+    if (na == 1) { cf_st<CF>(cfreach, (size_t)cs * stride + h, my); return; }  // passthrough
     if ((nd.player & 3) != pass_player) {
         float sig[RCFR_MAXA]; float denom = 0.0f; uint32_t off = nd.strat_offset;
         for (uint32_t a = 0; a < na; a++) { float r = regrets[off + a * reg_stride + h]; r = r > 0.0f ? r : 0.0f; sig[a] = r; denom += r; }
         if (denom > 0.0f) { for (uint32_t a = 0; a < na; a++) sig[a] /= denom; }
         else { float u = 1.0f / (float)na; for (uint32_t a = 0; a < na; a++) sig[a] = u; }
-        for (uint32_t a = 0; a < na; a++) cfreach[(size_t)(cs + a) * stride + h] = my * sig[a];
+        for (uint32_t a = 0; a < na; a++) cf_st<CF>(cfreach, (size_t)(cs + a) * stride + h, my * sig[a]);
     } else {
-        for (uint32_t a = 0; a < na; a++) cfreach[(size_t)(cs + a) * stride + h] = my;  // hero:原樣
+        for (uint32_t a = 0; a < na; a++) cf_st<CF>(cfreach, (size_t)(cs + a) * stride + h, my);  // hero:原樣
     }
 }
 
@@ -772,17 +819,18 @@ struct GpuShowdownScratch {
 //   數學等價 CPU terminal_showdown_norake(win=Σ較弱未擋、lose=Σ較強未擋、平手 0)。**非位元同**(atomic 散射)。
 //   M=sol-2 ≤ RCFR_MAX_SD → 全程 smem(此函式);M > RCFR_MAX_SD → 轉 rcfr_showdown_parallel_global
 //   (全域 scratch、chunked scan;仍 O(N) 全平行)。f64 全程、末轉 f32。
-__device__ inline void rcfr_showdown_seq(
-    GpuNode nd, const float* cfr_row, float* cfv_row,
+template <typename CF> __device__ inline void rcfr_showdown_seq(
+    GpuNode nd, const CF* cfr_row, CF* cfv_row,
     GpuTermTables tt, int pass_player, int32_t starting_pot, float num_combinations,
     double* s_minus);
-__device__ inline void rcfr_showdown_parallel_global(
-    GpuNode nd, const float* cfr_row, float* cfv_row,
+template <typename CF> __device__ inline void rcfr_showdown_parallel_global(
+    GpuNode nd, const CF* cfr_row, CF* cfv_row,
     GpuTermTables tt, int pass_player, int32_t starting_pot, float num_combinations,
     ShowdownSmem* sd, GpuShowdownScratch g);
 
+template <typename CF>   // 寬範圍 Part 3:cfr_row/cfv_row 儲存式(cf_ld/cf_st)
 __device__ inline void rcfr_showdown_parallel(
-    GpuNode nd, const float* cfr_row, float* cfv_row,
+    GpuNode nd, const CF* cfr_row, CF* cfv_row,
     GpuTermTables tt, int pass_player, int32_t starting_pot, float num_combinations,
     ShowdownSmem* sd, GpuShowdownScratch g)
 {
@@ -794,7 +842,7 @@ __device__ inline void rcfr_showdown_parallel(
     const GpuStrengthItem* so = tt.sr[opp]  + tt.sro[opp][pi];  uint32_t sol = tt.sro[opp][pi + 1]  - tt.sro[opp][pi];
     uint32_t M = (sol >= 2) ? (sol - 2) : 0;   // 有效對手數(去首尾哨兵)
     if (M > RCFR_MAX_SD) {                       // 超 smem 容量 → 全域 scratch 平行版(大sol,仍全平行)
-        rcfr_showdown_parallel_global(nd, cfr_row, cfv_row, tt, pass_player, starting_pot, num_combinations, sd, g);
+        rcfr_showdown_parallel_global<CF>(nd, cfr_row, cfv_row, tt, pass_player, starting_pot, num_combinations, sd, g);
         return;
     }
     double half_pot    = 0.5 * ((double)starting_pot + 2.0 * (double)nd.amount);
@@ -804,7 +852,7 @@ __device__ inline void rcfr_showdown_parallel(
 
     // 載入 so(去哨兵 → 密集 [0,M))+ 清 cardCnt。
     for (uint32_t c = tid; c < 52; c += bd) sd->cardCnt[c] = 0;
-    if (tid < M) { sd->pref[tid] = (double)cfr_row[so[tid + 1].index]; sd->str[tid] = so[tid + 1].strength; }
+    if (tid < M) { sd->pref[tid] = (double)cf_ld<CF>(cfr_row, so[tid + 1].index); sd->str[tid] = so[tid + 1].strength; }
     __syncthreads();
     // inclusive scan(Hillis-Steele;M ≤ blockDim → 一 thread 一元素)。
     for (uint32_t d = 1; d < M; d <<= 1) {
@@ -825,7 +873,7 @@ __device__ inline void rcfr_showdown_parallel(
     __syncthreads();
     // 散射(atomic 取桶位;桶內順序非決定)。
     if (tid < M) {
-        int o = so[tid + 1].index; double cr = (double)cfr_row[o]; uint16_t st = so[tid + 1].strength;
+        int o = so[tid + 1].index; double cr = (double)cf_ld<CF>(cfr_row, o); uint16_t st = so[tid + 1].strength;
         uint8_t oc1 = cards_opp[2 * o], oc2 = cards_opp[2 * o + 1];
         int p1 = atomicAdd(&sd->cardPos[oc1], 1); sd->cardCfr[p1] = cr; sd->cardStr[p1] = st;
         int p2 = atomicAdd(&sd->cardPos[oc2], 1); sd->cardCfr[p2] = cr; sd->cardStr[p2] = st;
@@ -849,7 +897,7 @@ __device__ inline void rcfr_showdown_parallel(
         e0 = sd->cardOff[hc2]; e1 = sd->cardOff[hc2] + sd->cardCnt[hc2];
         for (int kk = e0; kk < e1; kk++) { uint16_t st = sd->cardStr[kk]; if (st < s_h) bw += sd->cardCfr[kk]; else if (st > s_h) bs += sd->cardCfr[kk]; }
         double win = winSumAll - bw, lose = loseSumAll - bs;
-        cfv_row[hh] = (float)(amount_win * win + amount_lose * lose);
+        cf_st<CF>(cfv_row, hh, (float)(amount_win * win + amount_lose * lose));
     }
     __syncthreads();
 }
@@ -860,8 +908,9 @@ __device__ inline void rcfr_showdown_parallel(
 //   (每 thread 連續區段序列 scan → chunk-total exclusive scan → 回補)支援 M > blockDim。小固定陣列
 //   (cardOff/cardCnt/cardPos[53] + chunk-total scratch 借 sd->pref)續用 smem(故仰賴 blockDim ≤ RCFR_MAX_SD)。
 //   **非位元同**(atomic 散射;同 smem 版)。取代舊「>256 → thread-0 序列」的占用率飢餓慢路。
+template <typename CF>   // 寬範圍 Part 3:cfr_row/cfv_row 儲存式(cf_ld/cf_st)
 __device__ inline void rcfr_showdown_parallel_global(
-    GpuNode nd, const float* cfr_row, float* cfv_row,
+    GpuNode nd, const CF* cfr_row, CF* cfv_row,
     GpuTermTables tt, int pass_player, int32_t starting_pot, float num_combinations,
     ShowdownSmem* sd, GpuShowdownScratch g)
 {
@@ -879,7 +928,7 @@ __device__ inline void rcfr_showdown_parallel_global(
 
     // 載入 so(去哨兵 → 密集 [0,M))到 global pref/str + 清 cardCnt(smem)。
     for (uint32_t c = tid; c < 52; c += bd) sd->cardCnt[c] = 0;
-    for (uint32_t i = tid; i < M; i += bd) { g.pref[i] = (double)cfr_row[so[i + 1].index]; g.str[i] = so[i + 1].strength; }
+    for (uint32_t i = tid; i < M; i += bd) { g.pref[i] = (double)cf_ld<CF>(cfr_row, so[i + 1].index); g.str[i] = so[i + 1].strength; }
     __syncthreads();
 
     // chunked block-wide inclusive scan(strength 序;支援 M > blockDim)。
@@ -913,7 +962,7 @@ __device__ inline void rcfr_showdown_parallel_global(
     __syncthreads();
     // 散射(atomic 取桶位 → global cardCfr/cardStr;桶內順序非決定)。
     for (uint32_t i = tid; i < M; i += bd) {
-        int o = so[i + 1].index; double cr = (double)cfr_row[o]; uint16_t st = so[i + 1].strength;
+        int o = so[i + 1].index; double cr = (double)cf_ld<CF>(cfr_row, o); uint16_t st = so[i + 1].strength;
         uint8_t oc1 = cards_opp[2 * o], oc2 = cards_opp[2 * o + 1];
         int p1 = atomicAdd(&sd->cardPos[oc1], 1); g.cardCfr[p1] = cr; g.cardStr[p1] = st;
         int p2 = atomicAdd(&sd->cardPos[oc2], 1); g.cardCfr[p2] = cr; g.cardStr[p2] = st;
@@ -938,7 +987,7 @@ __device__ inline void rcfr_showdown_parallel_global(
         e0 = sd->cardOff[hc2]; e1 = sd->cardOff[hc2] + sd->cardCnt[hc2];
         for (int kk = e0; kk < e1; kk++) { uint16_t st = g.cardStr[kk]; if (st < s_h) bw += g.cardCfr[kk]; else if (st > s_h) bs += g.cardCfr[kk]; }
         double win = winSumAll - bw, lose = loseSumAll - bs;
-        cfv_row[hh] = (float)(amount_win * win + amount_lose * lose);
+        cf_st<CF>(cfv_row, hh, (float)(amount_win * win + amount_lose * lose));
     }
     __syncthreads();
 }
@@ -946,8 +995,9 @@ __device__ inline void rcfr_showdown_parallel_global(
 // FOLD:block-cooperative O(N) 包含-排除(對齊 slab_equity::terminal_fold)。
 //   parallel=false → Stage A thread-0 序列建 minus(決定性、對 CPU 位元精確;per-launch/single-block 參照)。
 //   parallel=true  → Stage A 全 thread atomic 散射建 minus(全佔用、快;順序非決定 → 容差內正確;wave 用)。
+template <typename CF>   // 寬範圍 Part 3:cfr_row/cfv_row 儲存式(cf_ld/cf_st)
 __device__ inline void rcfr_fold_block(
-    GpuNode nd, const float* cfr_row, float* cfv_row,
+    GpuNode nd, const CF* cfr_row, CF* cfv_row,
     GpuTermTables tt, const uint16_t* same_hand_hero, int pass_player,
     int32_t starting_pot, float num_combinations,
     double* s_sum, double* s_minus /* [52] */, bool parallel)
@@ -983,7 +1033,7 @@ __device__ inline void rcfr_fold_block(
             for (int c = 0; c < 52; c++) s_minus[c] = 0.0;
             for (uint32_t k = 0; k < vol; k++) {
                 int o = vo[k];
-                float cr = cfr_row[o];
+                float cr = cf_ld<CF>(cfr_row, o);
                 if (cr != 0.0f) {                               // 對齊 CPU `if cfreach_i != 0.0`
                     double v = (double)cr;
                     uint8_t oc1 = cards_opp[2 * o], oc2 = cards_opp[2 * o + 1];
@@ -1000,7 +1050,7 @@ __device__ inline void rcfr_fold_block(
         __syncthreads();
         for (uint32_t k = tid; k < vol; k += bd) {
             int o = vo[k];
-            float cr = cfr_row[o];
+            float cr = cf_ld<CF>(cfr_row, o);
             if (cr != 0.0f) {
                 double v = (double)cr;
                 uint8_t oc1 = cards_opp[2 * o], oc2 = cards_opp[2 * o + 1];
@@ -1015,17 +1065,19 @@ __device__ inline void rcfr_fold_block(
         int hh = vh[t];
         uint8_t hc1 = cards_hero[2 * hh], hc2 = cards_hero[2 * hh + 1];
         uint16_t same_i = same_hand_hero[hh];
-        double same = (same_i == 0xFFFF) ? 0.0 : (double)cfr_row[same_i];
+        double same = (same_i == 0xFFFF) ? 0.0 : (double)cf_ld<CF>(cfr_row, same_i);
         double reach = sum + same - s_minus[hc1] - s_minus[hc2];
-        cfv_row[hh] = (float)(payoff * reach);
+        cf_st<CF>(cfv_row, hh, (float)(payoff * reach));
     }
     __syncthreads();   // 確保下個終端的 Stage A 歸零不與本終端 Stage B 讀取競爭
 }
 
 // SHOWDOWN:thread 0 序列 2-pass O(N)(逐字對齊 slab_equity::terminal_showdown_norake → 位元精確、決定性)。
 //   只有 thread 0 跑(用 s_minus 為 scratch);呼叫端負責 __syncthreads。win/lose 用 partial(邊界當下)minus,平手不計。
+template <typename CF>   // 寬範圍 Part 3:cfr_row/cfv_row 儲存式(僅 sd==null 的 per-launch/single-block 路徑用 → fp16 拒絕;
+                         //   但 rcfr_terminal_block<__half> 仍編此呼叫 → 須對 __half 編得過。CF=float 時 += 仍位元等同)
 __device__ inline void rcfr_showdown_seq(
-    GpuNode nd, const float* cfr_row, float* cfv_row,
+    GpuNode nd, const CF* cfr_row, CF* cfv_row,
     GpuTermTables tt, int pass_player, int32_t starting_pot, float num_combinations,
     double* s_minus /* [52] thread-0 scratch */)
 {
@@ -1046,14 +1098,14 @@ __device__ inline void rcfr_showdown_seq(
     for (uint32_t p = 1; p + 1 < shl; p++) {           // 有效 hero [1, shl-2](去哨兵)
         uint16_t s_h = sh[p].strength;
         while (i + 1 < sol && so[i].strength < s_h) {  // 對手 [1, sol-2] 嚴格較弱
-            int o = so[i].index; float cr = cfr_row[o];
+            int o = so[i].index; float cr = cf_ld<CF>(cfr_row, o);
             if (cr != 0.0f) { double v = (double)cr; uint8_t oc1 = cards_opp[2 * o], oc2 = cards_opp[2 * o + 1];
                 sum += v; s_minus[oc1] += v; s_minus[oc2] += v; }
             i++;
         }
         int hh = sh[p].index; uint8_t hc1 = cards_hero[2 * hh], hc2 = cards_hero[2 * hh + 1];
         double reach = sum - s_minus[hc1] - s_minus[hc2];
-        cfv_row[hh] = (float)(amount_win * reach);
+        cf_st<CF>(cfv_row, hh, (float)(amount_win * reach));
     }
     // Pass2(reverse):對手嚴格較強 → 輸(累加)。對齊 evaluation.rs:118-141。
     sum = 0.0;
@@ -1062,14 +1114,14 @@ __device__ inline void rcfr_showdown_seq(
     for (int p = (int)shl - 2; p >= 1; p--) {
         uint16_t s_h = sh[p].strength;
         while (j >= 1 && so[j].strength > s_h) {       // 哨兵 so[0].strength=0 → 不下溢
-            int o = so[j].index; float cr = cfr_row[o];
+            int o = so[j].index; float cr = cf_ld<CF>(cfr_row, o);
             if (cr != 0.0f) { double v = (double)cr; uint8_t oc1 = cards_opp[2 * o], oc2 = cards_opp[2 * o + 1];
                 sum += v; s_minus[oc1] += v; s_minus[oc2] += v; }
             j--;
         }
         int hh = sh[p].index; uint8_t hc1 = cards_hero[2 * hh], hc2 = cards_hero[2 * hh + 1];
         double reach = sum - s_minus[hc1] - s_minus[hc2];
-        cfv_row[hh] += (float)(amount_lose * reach);
+        cf_st<CF>(cfv_row, hh, cf_ld<CF>(cfv_row, hh) + (float)(amount_lose * reach));  // += round-trip(CF=float 位元等同)
     }
 }
 
@@ -1081,68 +1133,75 @@ __device__ inline void rcfr_showdown_seq(
 //   被公牌阻擋的英雄手(bunching offset==0)其 arena 整列為 0 → cfv=0(自動,無需 valid mask)。
 //   reach/opp_str 由 L1 廣播(M0 證 reach 已 L1-cached,smem 不再加速)→ 直讀 global、免 smem 配置。
 //   f32 累加(consumer Blackwell f64≈1/64 → 勿用;M1b 量 f32 對 CPU 僅 3e-5)。
+template <typename CF>   // 寬範圍 Part 3:cfr_row/cfv_row 儲存式(cf_ld/cf_st);abase 仍 int16(Part 2)
 __device__ inline void rcfr_dense_bunching_block(
-    GpuNode nd, const float* cfr_row, float* cfv_row, int pass_player,
-    int32_t starting_pot, GpuBunchTables bt, uint32_t H_hero, uint32_t H_opp)
+    GpuNode nd, const CF* cfr_row, CF* cfv_row, int pass_player,
+    int32_t starting_pot, GpuBunchTables bt, GpuTermTables tt)
 {
     double half_pot = 0.5 * ((double)starting_pot + 2.0 * (double)nd.amount);
     double amount_win = half_pot / bt.num_comb;   // = CPU amount_win;amount_lose = -amount_win;tie=0
+    // **compact valid-set bridge**(寬範圍 Part 1):arena/strength 現為 compact(僅有效手,vH_opp×vH_hero)。
+    //   vh/vo = 有效手 range 位置(tt.vr/vt/vf = term_valid_*,與 arena 建置同源同序)→ thread 對有效 hero 位置 th,
+    //   hh=vh[th] 為 range 位置(讀 cfr_row[vo[tv]] / 寫 cfv_row[hh]);arena compact 索引 abase[tv*vH_hero+th]。
+    //   **位元等同 full-H**:丟掉的是 off==0 hero 列(cfv 本就 0)與 reach=0 對手項(+0.0)。pair/vr 解析在 river
+    //   分支內(turn/flop-fold river_card==0xFF 不可進 gpu_card_pair_index → OOB);被阻擋 hero 之 cfv 由相前 zero 保持 0。
+    // 寬範圍 Part 2:abase 為 int16(內層 (float)i16),ascale = per-arena 反量化 scale 折進 per-terminal scalar
+    //   (fold:payoff*=ascale;showdown:win/lose*=ascale)→ scale=1(1 家蓋牌,max≤32767)時與 f32 路徑位元等同。
+    const uint16_t *vh, *vo; uint32_t vH_hero, vH_opp; const int16_t* abase; uint32_t seg; float ascale;
+    const uint16_t *hstr = nullptr, *ostr = nullptr;
+    if (nd.river_card != 0xFF) {                       // river-fold/showdown:CSR by (turn,river) pair
+        uint32_t pair = gpu_card_pair_index(nd.turn_card, nd.river_card);
+        vh = tt.vr[pass_player]     + tt.vro[pass_player][pair];
+        vH_hero = tt.vro[pass_player][pair + 1] - tt.vro[pass_player][pair];
+        vo = tt.vr[pass_player ^ 1] + tt.vro[pass_player ^ 1][pair];
+        vH_opp = tt.vro[pass_player ^ 1][pair + 1] - tt.vro[pass_player ^ 1][pair];
+        uint32_t o = bt.arena_off[pass_player][pair];
+        seg = bt.arena_off[pass_player][pair + 1] - o;
+        abase = bt.arena[pass_player] + o; ascale = bt.arena_scale[pass_player];
+        hstr = bt.str[pass_player]     + bt.str_off[pass_player][pair];     // compact(同 vr 序),len vH_hero
+        ostr = bt.str[pass_player ^ 1] + bt.str_off[pass_player ^ 1][pair];
+    } else if (nd.turn_card != 0xFF) {                 // turn-fold:CSR by turn card(原始 0..51)
+        uint32_t tc = nd.turn_card;
+        vh = tt.vt[pass_player]     + tt.vto[pass_player][tc];
+        vH_hero = tt.vto[pass_player][tc + 1] - tt.vto[pass_player][tc];
+        vo = tt.vt[pass_player ^ 1] + tt.vto[pass_player ^ 1][tc];
+        vH_opp = tt.vto[pass_player ^ 1][tc + 1] - tt.vto[pass_player ^ 1][tc];
+        uint32_t o = bt.arena_turn_off[pass_player][tc];
+        seg = bt.arena_turn_off[pass_player][tc + 1] - o;
+        abase = bt.arena_turn[pass_player] + o; ascale = bt.arena_turn_scale[pass_player];
+    } else {                                           // flop-fold:單表(無 off)
+        vh = tt.vf[pass_player];     vH_hero = tt.vf_len[pass_player];
+        vo = tt.vf[pass_player ^ 1]; vH_opp  = tt.vf_len[pass_player ^ 1];
+        seg = bt.arena_flop_len[pass_player];
+        abase = bt.arena_flop[pass_player]; ascale = bt.arena_flop_scale[pass_player];
+    }
     if (nd.is_fold) {
-        // **三板態 arena 選擇**(對齊 CPU evaluate_terminal_bunching:river→num_river / turn→num_turn / flop→num_flop;
-        //   rcfr_terminal_one:三叉範式)。pair/arena 解析**在分支內**(turn/flop-fold river_card==0xFF,
-        //   不可先算 gpu_card_pair_index → 否則 OOB)。fold 無強度比較 → 不取 str。
-        //   **空段守衛**:該板英雄方整段被公牌阻擋(has==false → CSR 段長 0)時 abase 會指向相鄰板資料 →
-        //   越讀污染(對齊非-bunching rcfr_terminal 的 t>=cnt return);seg==0 → CFV 全 0(= CPU offset 0→0.0)。
-        const float* abase; uint32_t seg;
-        if (nd.river_card != 0xFF) {                       // river-fold:CSR by (turn,river) pair
-            uint32_t pair = gpu_card_pair_index(nd.turn_card, nd.river_card);
-            uint32_t o = bt.arena_off[pass_player][pair];
-            seg = bt.arena_off[pass_player][pair + 1] - o;
-            abase = bt.arena[pass_player] + o;
-        } else if (nd.turn_card != 0xFF) {                 // turn-fold:CSR by turn card(原始 0..51)
-            uint32_t o = bt.arena_turn_off[pass_player][nd.turn_card];
-            seg = bt.arena_turn_off[pass_player][nd.turn_card + 1] - o;
-            abase = bt.arena_turn[pass_player] + o;
-        } else {                                           // flop-fold:單表(無 off,整表即一段)
-            seg = bt.arena_flop_len[pass_player];
-            abase = bt.arena_flop[pass_player];
-        }
         int folded = nd.player & 3;
-        float payoff = (float)((folded != pass_player) ? amount_win : -amount_win);
-        for (uint32_t h = threadIdx.x; h < H_hero; h += blockDim.x) {
+        float payoff = (float)((folded != pass_player) ? amount_win : -amount_win) * ascale;  // scale 折進 payoff
+        for (uint32_t th = threadIdx.x; th < vH_hero; th += blockDim.x) {
+            uint32_t hh = vh[th];
             float acc = 0.0f;
-            if (seg != 0) {  // 空段 → cfv=0(整 hero range 撞此板;同 block 所有 thread 同 seg → 無分歧)
-                for (uint32_t v = 0; v < H_opp; v++) acc += cfr_row[v] * abase[(size_t)v * H_hero + h];
+            if (seg != 0) {  // 空段 → cfv=0(整 hero range 撞此板;同 block 所有 thread 同 → 無分歧)
+                for (uint32_t tv = 0; tv < vH_opp; tv++)
+                    acc += cf_ld<CF>(cfr_row, vo[tv]) * (float)abase[(size_t)tv * vH_hero + th];
             }
-            cfv_row[h] = payoff * acc;
+            cf_st<CF>(cfv_row, hh, payoff * acc);
         }
     } else {
-        // showdown 恆在 river(全板)→ pair arena + by-hand 強度。river_card 必已發(對齊 CPU node.river.expect);
-        // 異常未發(0xFF,結構上不可達)→ 防禦性視為空段 cfv=0,避免 gpu_card_pair_index(.,0xFF) OOB。
-        uint32_t seg = 0;
-        const float* abase = nullptr;
-        const uint16_t* hstr = nullptr;
-        const uint16_t* ostr = nullptr;
-        if (nd.river_card != 0xFF && nd.turn_card != 0xFF) {
-            uint32_t pair = gpu_card_pair_index(nd.turn_card, nd.river_card);
-            uint32_t o = bt.arena_off[pass_player][pair];
-            seg  = bt.arena_off[pass_player][pair + 1] - o;
-            abase = bt.arena[pass_player] + o;
-            hstr = bt.str[pass_player]     + bt.str_off[pass_player][pair];     // hero(len H_hero)
-            ostr = bt.str[pass_player ^ 1] + bt.str_off[pass_player ^ 1][pair]; // opp(len H_opp)
-        }
-        float win = (float)amount_win, lose = -(float)amount_win;
-        for (uint32_t h = threadIdx.x; h < H_hero; h += blockDim.x) {
+        // showdown 恆在 river(全板)→ hstr/ostr 已設;turn/flop(結構不可達)→ hstr null → 防禦性 cfv=0。
+        float win = (float)amount_win * ascale, lose = -(float)amount_win * ascale;  // scale 折進 win/lose
+        for (uint32_t th = threadIdx.x; th < vH_hero; th += blockDim.x) {
+            uint32_t hh = vh[th];
             float acc = 0.0f;
-            if (seg != 0) {  // 空段守衛(整 hero range 撞此板 / 異常未發)→ cfv=0
-                uint16_t hs = hstr[h];
-                for (uint32_t v = 0; v < H_opp; v++) {
-                    uint16_t os = ostr[v];
+            if (seg != 0 && hstr) {
+                uint16_t hs = hstr[th];
+                for (uint32_t tv = 0; tv < vH_opp; tv++) {
+                    uint16_t os = ostr[tv];
                     float z = (os < hs) ? win : ((os > hs) ? lose : 0.0f);
-                    acc += cfr_row[v] * abase[(size_t)v * H_hero + h] * z;
+                    acc += cf_ld<CF>(cfr_row, vo[tv]) * (float)abase[(size_t)tv * vH_hero + th] * z;
                 }
             }
-            cfv_row[h] = acc;
+            cf_st<CF>(cfv_row, hh, acc);
         }
     }
     __syncthreads();
@@ -1155,98 +1214,106 @@ __device__ inline void rcfr_dense_bunching_block(
 //   (fold→sum 後乘 payoff;showdown→win/lose 入迴圈內 z)→「共用已載入的同值」與「重載同值」位元一致。
 //   reach 每終端各自一列(cfreach_b + nid_k*stride),逐 v 由 global 廣播讀(同 per-terminal,不進 smem → 不動 occupancy)。
 //   cnt 對 block 內所有 thread 一致(per-tile)→ `if(k<cnt)` 為齊一分支、無 warp 分歧。各終端寫自身 cfv 列(不重疊)。
+template <typename CF>   // 寬範圍 Part 3:cfreach_b/cfv_b 儲存式(cf_ld/cf_st);abase 仍 int16(Part 2)
 __device__ inline void rcfr_dense_bunching_block_kblock(
     const uint32_t* tile_nids, uint32_t tile_count, int pass_player,
-    const GpuNode* nodes, const float* cfreach_b, float* cfv_b, uint32_t stride,
-    int32_t starting_pot, GpuBunchTables bt, uint32_t H_hero, uint32_t H_opp)
+    const GpuNode* nodes, const CF* cfreach_b, CF* cfv_b, uint32_t stride,
+    int32_t starting_pot, GpuBunchTables bt, GpuTermTables tt)
 {
     GpuNode nd0 = nodes[tile_nids[0]];   // 代表節點:同 tile 必同〔turn,river,is_fold〕(host gpu_term_key 切段保證)
     uint32_t cnt = tile_count; if (cnt > DENSE_KBLOCK_K) cnt = DENSE_KBLOCK_K;  // 守衛(host 已保證 ≤K)
-    const float* reach_k[DENSE_KBLOCK_K];
-    float*       cfvrow_k[DENSE_KBLOCK_K];
+    const CF* reach_k[DENSE_KBLOCK_K];
+    CF*       cfvrow_k[DENSE_KBLOCK_K];
     for (uint32_t k = 0; k < cnt; k++) {
         reach_k[k]  = cfreach_b + (size_t)tile_nids[k] * stride;
         cfvrow_k[k] = cfv_b     + (size_t)tile_nids[k] * stride;
     }
+    // compact valid-set bridge + arena 段(同 rcfr_dense_bunching_block;tile 同板同型 → 一次解析共用)。
+    // 寬範圍 Part 2:abase int16、ascale 折進 payoff[k]/win_k/lose_k(與 per-terminal 同位置 → tile 內仍位元等同)。
+    const uint16_t *vh, *vo; uint32_t vH_hero, vH_opp; const int16_t* abase; uint32_t seg; float ascale;
+    const uint16_t *hstr = nullptr, *ostr = nullptr;
+    if (nd0.river_card != 0xFF) {                       // river-fold/showdown:CSR by (turn,river) pair
+        uint32_t pair = gpu_card_pair_index(nd0.turn_card, nd0.river_card);
+        vh = tt.vr[pass_player]     + tt.vro[pass_player][pair];
+        vH_hero = tt.vro[pass_player][pair + 1] - tt.vro[pass_player][pair];
+        vo = tt.vr[pass_player ^ 1] + tt.vro[pass_player ^ 1][pair];
+        vH_opp = tt.vro[pass_player ^ 1][pair + 1] - tt.vro[pass_player ^ 1][pair];
+        uint32_t o = bt.arena_off[pass_player][pair];
+        seg = bt.arena_off[pass_player][pair + 1] - o;
+        abase = bt.arena[pass_player] + o; ascale = bt.arena_scale[pass_player];
+        hstr = bt.str[pass_player]     + bt.str_off[pass_player][pair];
+        ostr = bt.str[pass_player ^ 1] + bt.str_off[pass_player ^ 1][pair];
+    } else if (nd0.turn_card != 0xFF) {                 // turn-fold:CSR by turn card
+        uint32_t tc = nd0.turn_card;
+        vh = tt.vt[pass_player]     + tt.vto[pass_player][tc];
+        vH_hero = tt.vto[pass_player][tc + 1] - tt.vto[pass_player][tc];
+        vo = tt.vt[pass_player ^ 1] + tt.vto[pass_player ^ 1][tc];
+        vH_opp = tt.vto[pass_player ^ 1][tc + 1] - tt.vto[pass_player ^ 1][tc];
+        uint32_t o = bt.arena_turn_off[pass_player][tc];
+        seg = bt.arena_turn_off[pass_player][tc + 1] - o;
+        abase = bt.arena_turn[pass_player] + o; ascale = bt.arena_turn_scale[pass_player];
+    } else {                                            // flop-fold:單表
+        vh = tt.vf[pass_player];     vH_hero = tt.vf_len[pass_player];
+        vo = tt.vf[pass_player ^ 1]; vH_opp  = tt.vf_len[pass_player ^ 1];
+        seg = bt.arena_flop_len[pass_player];
+        abase = bt.arena_flop[pass_player]; ascale = bt.arena_flop_scale[pass_player];
+    }
     if (nd0.is_fold) {
-        // 共用 arena 段(三板態,一次解析;pair 解析在分支內避 0xFF OOB)。fold 無強度。
-        const float* abase; uint32_t seg;
-        if (nd0.river_card != 0xFF) {                       // river-fold:CSR by (turn,river) pair
-            uint32_t pair = gpu_card_pair_index(nd0.turn_card, nd0.river_card);
-            uint32_t o = bt.arena_off[pass_player][pair];
-            seg = bt.arena_off[pass_player][pair + 1] - o;
-            abase = bt.arena[pass_player] + o;
-        } else if (nd0.turn_card != 0xFF) {                 // turn-fold:CSR by turn card
-            uint32_t o = bt.arena_turn_off[pass_player][nd0.turn_card];
-            seg = bt.arena_turn_off[pass_player][nd0.turn_card + 1] - o;
-            abase = bt.arena_turn[pass_player] + o;
-        } else {                                            // flop-fold:單表
-            seg = bt.arena_flop_len[pass_player];
-            abase = bt.arena_flop[pass_player];
-        }
         float payoff[DENSE_KBLOCK_K];                       // 各終端 payoff(folded vs pass_player;amount 可不同 → 逐 k)
         for (uint32_t k = 0; k < cnt; k++) {
             GpuNode ndk = nodes[tile_nids[k]];
             double amount_win = (0.5 * ((double)starting_pot + 2.0 * (double)ndk.amount)) / bt.num_comb;
             int folded = ndk.player & 3;
-            payoff[k] = (float)((folded != pass_player) ? amount_win : -amount_win);
+            payoff[k] = (float)((folded != pass_player) ? amount_win : -amount_win) * ascale;  // scale 折進 payoff
         }
-        for (uint32_t h = threadIdx.x; h < H_hero; h += blockDim.x) {
-            float acc[DENSE_KBLOCK_K];
-            #pragma unroll
-            for (uint32_t k = 0; k < DENSE_KBLOCK_K; k++) acc[k] = 0.0f;
-            if (seg != 0) {  // 空段守衛(整 hero range 撞此板)→ 全 K cfv=0;齊一分支
-                for (uint32_t v = 0; v < H_opp; v++) {
-                    float w = abase[(size_t)v * H_hero + h];     // **一次 load,跨 K 重用**
-                    #pragma unroll
-                    for (uint32_t k = 0; k < DENSE_KBLOCK_K; k++)
-                        if (k < cnt) acc[k] += reach_k[k][v] * w;
-                }
-            }
-            #pragma unroll
-            for (uint32_t k = 0; k < DENSE_KBLOCK_K; k++)
-                if (k < cnt) cfvrow_k[k][h] = payoff[k] * acc[k];
-        }
-    } else {
-        // showdown 恆在 river(全板):pair arena + by-hand 強度。river_card==0xFF(結構不可達)→ 防禦性 seg=0 → cfv=0。
-        uint32_t seg = 0;
-        const float* abase = nullptr;
-        const uint16_t* hstr = nullptr;
-        const uint16_t* ostr = nullptr;
-        if (nd0.river_card != 0xFF && nd0.turn_card != 0xFF) {
-            uint32_t pair = gpu_card_pair_index(nd0.turn_card, nd0.river_card);
-            uint32_t o = bt.arena_off[pass_player][pair];
-            seg  = bt.arena_off[pass_player][pair + 1] - o;
-            abase = bt.arena[pass_player] + o;
-            hstr = bt.str[pass_player]     + bt.str_off[pass_player][pair];
-            ostr = bt.str[pass_player ^ 1] + bt.str_off[pass_player ^ 1][pair];
-        }
-        float win_k[DENSE_KBLOCK_K], lose_k[DENSE_KBLOCK_K];  // win/lose 入迴圈 z(對齊 per-terminal → 位元一致)
-        for (uint32_t k = 0; k < cnt; k++) {
-            GpuNode ndk = nodes[tile_nids[k]];
-            double amount_win = (0.5 * ((double)starting_pot + 2.0 * (double)ndk.amount)) / bt.num_comb;
-            win_k[k] = (float)amount_win; lose_k[k] = -(float)amount_win;
-        }
-        for (uint32_t h = threadIdx.x; h < H_hero; h += blockDim.x) {
+        for (uint32_t th = threadIdx.x; th < vH_hero; th += blockDim.x) {
+            uint32_t hh = vh[th];
             float acc[DENSE_KBLOCK_K];
             #pragma unroll
             for (uint32_t k = 0; k < DENSE_KBLOCK_K; k++) acc[k] = 0.0f;
             if (seg != 0) {
-                uint16_t hs = hstr[h];
-                for (uint32_t v = 0; v < H_opp; v++) {
-                    float w = abase[(size_t)v * H_hero + h];
-                    uint16_t os = ostr[v];
+                for (uint32_t tv = 0; tv < vH_opp; tv++) {
+                    uint32_t vv = vo[tv];
+                    float w = (float)abase[(size_t)tv * vH_hero + th];   // **一次 load,跨 K 重用**(int16→f32)
+                    #pragma unroll
+                    for (uint32_t k = 0; k < DENSE_KBLOCK_K; k++)
+                        if (k < cnt) acc[k] += cf_ld<CF>(reach_k[k], vv) * w;
+                }
+            }
+            #pragma unroll
+            for (uint32_t k = 0; k < DENSE_KBLOCK_K; k++)
+                if (k < cnt) cf_st<CF>(cfvrow_k[k], hh, payoff[k] * acc[k]);
+        }
+    } else {
+        // showdown 恆在 river → hstr/ostr 已設;turn/flop(不可達)→ hstr null → 防禦性 cfv=0。
+        float win_k[DENSE_KBLOCK_K], lose_k[DENSE_KBLOCK_K];  // win/lose 入迴圈 z(對齊 per-terminal → 位元一致)
+        for (uint32_t k = 0; k < cnt; k++) {
+            GpuNode ndk = nodes[tile_nids[k]];
+            double amount_win = (0.5 * ((double)starting_pot + 2.0 * (double)ndk.amount)) / bt.num_comb;
+            win_k[k] = (float)amount_win * ascale; lose_k[k] = -(float)amount_win * ascale;  // scale 折進 win/lose
+        }
+        for (uint32_t th = threadIdx.x; th < vH_hero; th += blockDim.x) {
+            uint32_t hh = vh[th];
+            float acc[DENSE_KBLOCK_K];
+            #pragma unroll
+            for (uint32_t k = 0; k < DENSE_KBLOCK_K; k++) acc[k] = 0.0f;
+            if (seg != 0 && hstr) {
+                uint16_t hs = hstr[th];
+                for (uint32_t tv = 0; tv < vH_opp; tv++) {
+                    uint32_t vv = vo[tv];
+                    float w = (float)abase[(size_t)tv * vH_hero + th];
+                    uint16_t os = ostr[tv];
                     #pragma unroll
                     for (uint32_t k = 0; k < DENSE_KBLOCK_K; k++)
                         if (k < cnt) {
                             float z = (os < hs) ? win_k[k] : ((os > hs) ? lose_k[k] : 0.0f);
-                            acc[k] += reach_k[k][v] * w * z;
+                            acc[k] += cf_ld<CF>(reach_k[k], vv) * w * z;
                         }
                 }
             }
             #pragma unroll
             for (uint32_t k = 0; k < DENSE_KBLOCK_K; k++)
-                if (k < cnt) cfvrow_k[k][h] = acc[k];
+                if (k < cnt) cf_st<CF>(cfvrow_k[k], hh, acc[k]);
         }
     }
     __syncthreads();
@@ -1255,35 +1322,38 @@ __device__ inline void rcfr_dense_bunching_block_kblock(
 // 統一終端入口(block 處理單一終端 nid):**bunching → dense matvec**(rcfr_dense_bunching_block);否則
 //   FOLD → O(N) rcfr_fold_block;SHOWDOWN → sd!=null 平行 O(N)(rcfr_showdown_parallel),否則 thread-0 序列。
 // `cfreach_b`/`cfv_b` = 已加 batch 偏移的 spot 基底(內部再加 nid*stride)。`bt.enabled=0` → 走 incl-excl(位元同舊路徑)。
+template <typename CF>   // 寬範圍 Part 3:cfreach_b/cfv_b 儲存式;CF 穿透到各終端 device fn
 __device__ inline void rcfr_terminal_block(
     uint32_t nid, int pass_player,
-    const GpuNode* nodes, const float* cfreach_b, float* cfv_b, uint32_t stride,
+    const GpuNode* nodes, const CF* cfreach_b, CF* cfv_b, uint32_t stride,
     GpuTermTables tt, const uint16_t* same_hand_hero,
     int32_t starting_pot, float num_combinations,
     double* s_sum, double* s_minus, ShowdownSmem* sd, GpuShowdownScratch g,
     GpuBunchTables bt, uint32_t H_hero, uint32_t H_opp)
 {
     GpuNode nd = nodes[nid];
-    const float* cfr_row = cfreach_b + (size_t)nid * stride;
-    float* cfv_row = cfv_b + (size_t)nid * stride;
+    const CF* cfr_row = cfreach_b + (size_t)nid * stride;
+    CF* cfv_row = cfv_b + (size_t)nid * stride;
     if (bt.enabled) {
-        rcfr_dense_bunching_block(nd, cfr_row, cfv_row, pass_player, starting_pot, bt, H_hero, H_opp);
+        rcfr_dense_bunching_block<CF>(nd, cfr_row, cfv_row, pass_player, starting_pot, bt, tt);  // Part1:compact(用 tt.vr/vt/vf bridge)
+        (void)H_hero; (void)H_opp;  // dense 改 compact → 由 tt 解 valid 計數;H_hero/H_opp 此路徑不再用
     } else if (nd.is_fold) {
-        rcfr_fold_block(nd, cfr_row, cfv_row, tt, same_hand_hero, pass_player,
+        rcfr_fold_block<CF>(nd, cfr_row, cfv_row, tt, same_hand_hero, pass_player,
                         starting_pot, num_combinations, s_sum, s_minus, /*parallel=*/ sd != nullptr);
     } else if (sd != nullptr) {
-        rcfr_showdown_parallel(nd, cfr_row, cfv_row, tt, pass_player, starting_pot, num_combinations, sd, g);
+        rcfr_showdown_parallel<CF>(nd, cfr_row, cfv_row, tt, pass_player, starting_pot, num_combinations, sd, g);
     } else {
         if (threadIdx.x == 0)
-            rcfr_showdown_seq(nd, cfr_row, cfv_row, tt, pass_player, starting_pot, num_combinations, s_minus);
+            rcfr_showdown_seq<CF>(nd, cfr_row, cfv_row, tt, pass_player, starting_pot, num_combinations, s_minus);
         __syncthreads();
     }
 }
 
 // up-sweep **單一節點 × 單一 hero 手**:讀子 cfv → 算 node CFV + DCFR+ 更新(終端 → no-op,cfv 已由 terminal 填)。
 // `stride` = cfv 緩衝行距(= max_h);`reg_stride` = regrets/strategy 行距(= hero 即 owner 手數 H_hero)。
+template <typename CF>   // 寬範圍 Part 3:cfv 儲存式(cf_ld/cf_st);regrets/strategy 仍 f32(DCFR+ 累加器不動)
 __device__ inline void rcfr_up_node(
-    uint32_t nid, uint32_t h, const GpuNode* nodes, float* cfv, uint32_t stride,
+    uint32_t nid, uint32_t h, const GpuNode* nodes, CF* cfv, uint32_t stride,
     float* regrets, float* strategy, uint32_t reg_stride, float alpha, float beta, float gamma,
     int pass_player, GpuIsoTables iso)
 {
@@ -1296,31 +1366,31 @@ __device__ inline void rcfr_up_node(
     //   無同構(iso_len=0)→ 純代表加總,與無 iso 路徑逐位元一致。na 可達 48,僅 f64 累加器、不碰暫存陣列。
     if (nd.is_chance) {
         double acc = 0.0;
-        for (uint32_t a = 0; a < na; a++) acc += (double)cfv[(size_t)(cs + a) * stride + h];
+        for (uint32_t a = 0; a < na; a++) acc += (double)cf_ld<CF>(cfv, (size_t)(cs + a) * stride + h);
         uint32_t e1 = nd.iso_offset + nd.iso_len;
         for (uint32_t e = nd.iso_offset; e < e1; e++) {
             uint32_t rep = iso.iso_rep[e];
             uint32_t src = iso.iso_perm[((size_t)(e * 2 + pass_player)) * iso.iso_perm_stride + h];
-            acc += (double)cfv[(size_t)(cs + rep) * stride + src];
+            acc += (double)cf_ld<CF>(cfv, (size_t)(cs + rep) * stride + src);
         }
-        cfv[(size_t)nid * stride + h] = (float)acc;
+        cf_st<CF>(cfv, (size_t)nid * stride + h, (float)acc);
         return;
     }
-    if (na == 1) { cfv[(size_t)nid * stride + h] = cfv[(size_t)cs * stride + h]; return; }  // passthrough
+    if (na == 1) { cf_st<CF>(cfv, (size_t)nid * stride + h, cf_ld<CF>(cfv, (size_t)cs * stride + h)); return; }  // passthrough
     if ((nd.player & 3) == pass_player) {
         uint32_t off = nd.strat_offset;
         float cv[RCFR_MAXA];
-        for (uint32_t a = 0; a < na; a++) cv[a] = cfv[(size_t)(cs + a) * stride + h];
+        for (uint32_t a = 0; a < na; a++) cv[a] = cf_ld<CF>(cfv, (size_t)(cs + a) * stride + h);
         float sig[RCFR_MAXA]; float denom = 0.0f;
         for (uint32_t a = 0; a < na; a++) { float r = regrets[off + a * reg_stride + h]; float rp = r > 0.0f ? r : 0.0f; sig[a] = rp; denom += rp; }
         if (denom > 0.0f) { for (uint32_t a = 0; a < na; a++) sig[a] /= denom; }
         else { float u = 1.0f / (float)na; for (uint32_t a = 0; a < na; a++) sig[a] = u; }
         float ncfv = 0.0f; for (uint32_t a = 0; a < na; a++) ncfv += sig[a] * cv[a];
-        cfv[(size_t)nid * stride + h] = ncfv;
+        cf_st<CF>(cfv, (size_t)nid * stride + h, ncfv);
         for (uint32_t a = 0; a < na; a++) { uint32_t idx = off + a * reg_stride + h; strategy[idx] = strategy[idx] * gamma + sig[a]; }
         for (uint32_t a = 0; a < na; a++) { uint32_t idx = off + a * reg_stride + h; float c = regrets[idx]; float coef = (c >= 0.0f) ? alpha : beta; regrets[idx] = c * coef + cv[a] - ncfv; }
     } else {
-        float s = 0.0f; for (uint32_t a = 0; a < na; a++) s += cfv[(size_t)(cs + a) * stride + h]; cfv[(size_t)nid * stride + h] = s;
+        float s = 0.0f; for (uint32_t a = 0; a < na; a++) s += cf_ld<CF>(cfv, (size_t)(cs + a) * stride + h); cf_st<CF>(cfv, (size_t)nid * stride + h, s);
     }
 }
 
@@ -1378,26 +1448,29 @@ __global__ void rcfr_upsweep(
 extern "C" int slab_river_run_iteration(SlabRiverState* s, float alpha, float beta, float gamma)
 {
     if (!s) return 997;
+    if (s->fp16_scratch) return 990;   // 寬範圍 Part 3:fp16 暫態 buffer 僅 wave 路徑支援(此 per-launch 路徑 f32-only)
     cudaError_t e = cudaSuccess;
     int block = 256;
     uint32_t stride = s->max_h;
+    // fp16 已於上方拒絕 → 此處 d_cfreach/d_cfv 必為 f32,安全 cast。
+    float* d_cfreach = (float*)s->d_cfreach; float* d_cfv = (float*)s->d_cfv;
     for (int player = 0; player < 2; player++) {
         int opp = player ^ 1;
         uint32_t H_opp = s->h[opp], H_hero = s->h[player];
         int grid_opp  = (int)((H_opp  + block - 1) / block); if (grid_opp  < 1) grid_opp  = 1;
         int grid_hero = (int)((H_hero + block - 1) / block); if (grid_hero < 1) grid_hero = 1;
         rcfr_downsweep<<<grid_opp, block>>>(s->d_nodes, s->d_topo, s->num_nodes, s->root_index,
-            player, s->d_cfreach, stride, s->d_regrets, s->d_initial_weights[opp], H_opp);
+            player, d_cfreach, stride, s->d_regrets, s->d_initial_weights[opp], H_opp);
         e = cudaGetLastError(); if (e) return (int)e;
-        e = cudaMemset(s->d_cfv, 0, sizeof(float) * (size_t)s->num_nodes * stride); if (e) return (int)e;
+        e = cudaMemset(d_cfv, 0, sizeof(float) * (size_t)s->num_nodes * stride); if (e) return (int)e;
         if (s->num_terminal > 0) {
             rcfr_terminal<<<s->num_terminal, block>>>(s->d_nodes, s->d_terminal_ids, player,
-                s->d_cfreach, s->d_cfv, stride, make_term_tables(s),
+                d_cfreach, d_cfv, stride, make_term_tables(s),
                 s->d_same_hand_index[player], s->starting_pot, s->num_combinations);
             e = cudaGetLastError(); if (e) return (int)e;
         }
         rcfr_upsweep<<<grid_hero, block>>>(s->d_nodes, s->d_topo, s->num_nodes,
-            player, s->d_cfv, stride, s->d_regrets, s->d_strategy,
+            player, d_cfv, stride, s->d_regrets, s->d_strategy,
             alpha, beta, gamma, H_hero, make_iso_tables(s));
         e = cudaGetLastError(); if (e) return (int)e;
     }
@@ -1416,6 +1489,18 @@ extern "C" int slab_river_download(SlabRiverState* s, float* strat_out, float* r
     size_t off = (size_t)slot * s->strat_total_len;
     e = cudaMemcpy(strat_out, s->d_strategy + off, sizeof(float) * len, cudaMemcpyDeviceToHost); if (e) return (int)e;
     e = cudaMemcpy(reg_out,   s->d_regrets  + off, sizeof(float) * len, cudaMemcpyDeviceToHost); return (int)e;
+}
+
+// 寬範圍 Part 3 前置量測(**唯讀 debug**,不改 solve):下載最後一次迭代的 d_cfreach / d_cfv(slot 0,
+//   長 num_nodes*max_h)→ host 量值分布以定 int16 暫態 buffer 之量化 scale 方案。**不影響求解路徑**。
+extern "C" int slab_river_download_scratch(SlabRiverState* s, float* cfreach_out, float* cfv_out, uint32_t len)
+{
+    if (!s) return 997;
+    if (s->fp16_scratch) return 990;   // 寬範圍 Part 3:fp16 模式 buffer 為 __half → 以 f32 讀為亂碼 → 拒絕(量測用 f32 模式)
+    if (len != (uint32_t)((size_t)s->num_nodes * s->max_h)) return 994;
+    cudaError_t e;
+    e = cudaMemcpy(cfreach_out, (const float*)s->d_cfreach, sizeof(float) * len, cudaMemcpyDeviceToHost); if (e) return (int)e;
+    e = cudaMemcpy(cfv_out,     (const float*)s->d_cfv,     sizeof(float) * len, cudaMemcpyDeviceToHost); return (int)e;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1470,6 +1555,7 @@ __global__ void rcfr_persistent(
 extern "C" int slab_river_run_persistent(SlabRiverState* s, const float* discount, uint32_t n_iters)
 {
     if (!s || n_iters == 0) return 997;
+    if (s->fp16_scratch) return 990;   // 寬範圍 Part 3:fp16 僅 wave 路徑(此單 block 持久 kernel f32-only)
     cudaError_t e;
     float* d_disc = nullptr;
     e = cudaMalloc(&d_disc, sizeof(float) * 3 * n_iters);                                   if (e) return (int)e;
@@ -1478,7 +1564,7 @@ extern "C" int slab_river_run_persistent(SlabRiverState* s, const float* discoun
     rcfr_persistent<<<1, block>>>(
         s->d_nodes, s->d_topo, s->num_nodes, s->root_index,
         s->d_terminal_ids, s->num_terminal,
-        s->d_cfreach, s->d_cfv, s->max_h,
+        (float*)s->d_cfreach, (float*)s->d_cfv, s->max_h,
         s->d_regrets, s->d_strategy,
         s->d_initial_weights[0], s->d_initial_weights[1], make_term_tables(s), make_iso_tables(s),
         s->d_same_hand_index[0], s->d_same_hand_index[1],
@@ -1505,12 +1591,14 @@ namespace cg = cooperative_groups;
 // 解庫優化試驗結論(2026-06-07):__launch_bounds__(256,6) 把占用率 3→6 blocks/SM,但終端相 89.7→90.2ms
 //   **零加速**(終端非占用/latency-bound,而是 reduce 的 scattered 表讀 + smem-atomic 散射 + divergent
 //   二分 的序列化成本)→ 移除(無益、略慢)。終端優化須走演算法面(減 atomic/divergence),非更多並行。
+template <typename CF>   // 寬範圍 Part 3:cfreach/cfv 儲存式(CF ∈ {float,__half};fp16 opt-in toggle)。
+                         //   CF=float 特化 = 位元等同今碼(cf_ld/cf_st 為 p[i]/p[i]=v);__half 特化由 run_wave_impl 依 fp16_scratch 選。
 __global__ void rcfr_persistent_wave(
     const GpuNode* nodes, const uint32_t* topo, uint32_t num_nodes,
     const uint32_t* level_start, uint32_t num_levels, uint32_t root_index,
     const uint32_t* term_ids, uint32_t num_terminal,
     const uint32_t* tile_start, const uint32_t* tile_count, uint32_t num_tiles,  // D:register-block tile 派工(bunching-only)
-    float* cfreach, float* cfv, uint32_t stride,
+    CF* cfreach, CF* cfv, uint32_t stride,
     float* regrets, float* strategy,
     const float* iw0, const float* iw1, GpuTermTables tt, GpuIsoTables iso, GpuBunchTables bt,
     const uint16_t* same0, const uint16_t* same1,
@@ -1546,7 +1634,7 @@ __global__ void rcfr_persistent_wave(
             // root cfreach init(每 spot 各自 root 行)
             for (size_t idx = gtid; idx < (size_t)batch * H_opp; idx += gstride) {
                 uint32_t b = (uint32_t)(idx / H_opp), h = (uint32_t)(idx % H_opp);
-                cfreach[(size_t)b * spot_scratch + (size_t)root_index * stride + h] = iw_opp[(size_t)b * H_opp + h];
+                cf_st<CF>(cfreach, (size_t)b * spot_scratch + (size_t)root_index * stride + h, iw_opp[(size_t)b * H_opp + h]);
             }
             grid.sync();
 
@@ -1565,7 +1653,7 @@ __global__ void rcfr_persistent_wave(
             }
 
             // zero cfv(全 B× 緩衝;無效 hero 終端手保持 0)
-            for (size_t i = gtid; i < (size_t)batch * cfv_total; i += gstride) cfv[i] = 0.0f;
+            for (size_t i = gtid; i < (size_t)batch * cfv_total; i += gstride) cf_st<CF>(cfv, i, 0.0f);
             grid.sync();
 
             // terminal-reduce。**bunching → D register-block**(一 block 一 (b,tile)、同 tile ≤K 終端共用 arena W,
@@ -1580,7 +1668,7 @@ __global__ void rcfr_persistent_wave(
                         uint32_t b = w / num_tiles, til = w % num_tiles;
                         rcfr_dense_bunching_block_kblock(term_ids + tile_start[til], tile_count[til], player, nodes,
                             cfreach + (size_t)b * spot_scratch, cfv + (size_t)b * spot_scratch,
-                            stride, starting_pot, bt, H_hero, H_opp);
+                            stride, starting_pot, bt, tt);  // Part1:compact(tt bridge valid-set)
                     }
                 } else {
                     const uint16_t* same_hand_hero = (player == 0) ? same0 : same1;
@@ -1626,8 +1714,11 @@ static int run_wave_impl(SlabRiverState* s, const float* discount, uint32_t n_it
     if (!prop.cooperativeLaunch) return 992;
 
     int block = 256;
+    // 寬範圍 Part 3:依 fp16_scratch 選 wave kernel 實例(取址 → 強制實例化兩者)。占用率查詢與 launch 用**同一** kfn
+    //   → grid 尺寸與 grid-導出的 global showdown scratch 配置對該實例自洽。CF=float 為預設(位元等同今碼)。
+    void* kfn = s->fp16_scratch ? (void*)rcfr_persistent_wave<__half> : (void*)rcfr_persistent_wave<float>;
     int max_bpsm = 0;
-    if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&max_bpsm, rcfr_persistent_wave, block, 0)) return 993;
+    if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&max_bpsm, kfn, block, 0)) return 993;
     int grid = max_bpsm * prop.multiProcessorCount;
     if (grid < 1) grid = 1;
 
@@ -1671,7 +1762,7 @@ static int run_wave_impl(SlabRiverState* s, const float* discount, uint32_t n_it
         (void*)&d_sd_pref, (void*)&d_sd_cardCfr, (void*)&d_sd_str, (void*)&d_sd_cardStr, (void*)&sd_cap,
         (void*)&phases
     };
-    e = cudaLaunchCooperativeKernel((void*)rcfr_persistent_wave, dim3(grid), dim3(block), args, 0, 0);
+    e = cudaLaunchCooperativeKernel(kfn, dim3(grid), dim3(block), args, 0, 0);
     if (!e) e = cudaDeviceSynchronize();
     cudaFree(d_disc);
     cudaFree(d_sd_pref); cudaFree(d_sd_cardCfr); cudaFree(d_sd_str); cudaFree(d_sd_cardStr);
@@ -1953,10 +2044,10 @@ extern "C" int slab_river_wave_occupancy(int* out_bpsm, int* out_smem_bytes, int
     int dev; cudaDeviceProp prop;
     if (cudaGetDevice(&dev)) return 993;
     if (cudaGetDeviceProperties(&prop, dev)) return 993;
-    int block = 256, bpsm = 0;
-    if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&bpsm, (void*)rcfr_persistent_wave, block, 0)) return 993;
+    int block = 256, bpsm = 0;  // 診斷查 f32 實例(與歷史數字可比;Part 3 fp16 為 opt-in,不改此診斷基準)
+    if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&bpsm, (void*)rcfr_persistent_wave<float>, block, 0)) return 993;
     cudaFuncAttributes attr;
-    if (cudaFuncGetAttributes(&attr, (void*)rcfr_persistent_wave)) return 993;
+    if (cudaFuncGetAttributes(&attr, (void*)rcfr_persistent_wave<float>)) return 993;
     if (out_bpsm) *out_bpsm = bpsm;
     if (out_smem_bytes) *out_smem_bytes = (int)attr.sharedSizeBytes;
     if (out_regs) *out_regs = attr.numRegs;
