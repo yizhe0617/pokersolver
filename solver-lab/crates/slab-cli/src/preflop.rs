@@ -1,4 +1,4 @@
-//! Preflop chart 查表/顯示 —— 載入 CV 轉錄的 `charts.json`(免費 PokerCoaching PDF;6-max 100bb
+//! Preflop chart 查表/顯示 —— 載入 CV 轉錄的 `charts.json`(免費 PokerCoaching PDF;9-handed full-ring 100bb+ante
 //! **簡化單動作/手** chart,非 mixed-frequency)。**不解算,純查表** → 任意位置/對位節點的 13×13
 //! raise/call/3bet/4bet 頻率 grid + 逐手查詢(live「我這手該怎麼打」)。
 //!

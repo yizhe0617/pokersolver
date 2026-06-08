@@ -34,7 +34,7 @@ def classify(cellpx):
     d2=((p[:,None,:]-PAL[None,:,:])**2).sum(2)
     return PAL_NAMES[np.bincount(d2.argmin(1),minlength=4).argmax()]
 d=fitz.open('preflop_charts/pokercoaching_full.pdf'); SC=3.0
-out={"meta":{"source":"PokerCoaching free full-preflop-charts.pdf (6max 100bb)","note":"simplified single-action-per-hand; CV auto-extracted"},"nodes":{}}
+out={"meta":{"source":"PokerCoaching free full-preflop-charts.pdf","table":"9-handed (full ring)","stack":"100bb + ante (適用 ~50bb+)","sizes":"IP: open 2.5bb / 3bet 3x / 4bet 2.5x ; OOP: open 3.5bb / 3bet 3.5x / 4bet 2.75x","note":"simplified single-action-per-hand (not mixed-frequency); CV auto-extracted"},"nodes":{}}
 miss=0
 for pi in range(2,14):
     pg=d[pi]; pix=pg.get_pixmap(matrix=fitz.Matrix(SC,SC))
