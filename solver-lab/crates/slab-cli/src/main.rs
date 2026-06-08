@@ -20,6 +20,7 @@ mod protocol;
 mod solution_store; // 解庫(lib-build):方案序列化 + build/lookup 命令
 mod lib_build; // 解庫(lib-build):批次驅動(spot 清單 → 解 → 寫庫 + 索引)+ build-lib/lookup-lib 子命令
 mod lib_suitmap; // 解庫:非-canonical flop 查表(花色置換 σ → canonical 代表)+ lookup-flop 子命令
+mod preflop; // preflop chart 查表/顯示(CV 轉錄的 charts.json;不解算,純查表)
 
 use protocol::{handle, Request};
 use slab_cfr::game::SlabGame;
@@ -87,6 +88,15 @@ fn main() {
             };
             if let Err(e) = r {
                 eprintln!("lookup-flop 失敗:{e}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        Some("preflop") => {
+            // preflop chart 查表:slab preflop <charts.json> [node] [hand]
+            let rest: Vec<&str> = pos.iter().skip(2).map(|s| s.as_str()).collect();
+            if let Err(e) = preflop::run_cli(&rest) {
+                eprintln!("preflop 失敗:{e}");
                 std::process::exit(1);
             }
             return;

@@ -3,3 +3,21 @@
 **/*.rs.bk
 
 # 注意:Cargo.lock 為文字檔且本 workspace 含執行檔(slab-cli),故「保留」提交。
+
+# 解庫生成資料(大型二進位,執行 build-flop-lib / build-lib 產生;勿提交)
+flop_lib_out/
+out_probe/
+out_trees/
+out_usertree/
+out_streets/
+*.slabsol
+# (flop_lib_build.log 已由 repo 根 .gitignore 的 *.log 涵蓋)
+
+# 全建探索的暫存 spec(已棄用完整預解,改 on-demand;勿提交)
+flop_lib_template.json
+flop_lib_probe.json
+probe_*.json
+
+# preflop chart:原始 PDF(大型/受版權)+ 渲染 PNG / 偵測圖(可由 *.py 重建);保留 charts.json + *.py
+preflop_charts/*.pdf
+preflop_charts/*.png
