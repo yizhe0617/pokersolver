@@ -99,6 +99,9 @@ extern "C" {
     fn slab_river_run_persistent_wave(state: *mut c_void, discount: *const f32, n_iters: u32) -> i32;
     // P4-B1 診斷:phase 遮罩計時(bit0=down/bit1=terminal/bit2=up 工作;grid.sync 永遠保留)。結果非正確解。
     fn slab_river_run_persistent_wave_phases(state: *mut c_void, discount: *const f32, n_iters: u32, phases: u32) -> i32;
+    // 節點鎖定:上傳鎖定策略表(strategy 同佈局,len=strat_total_len;未鎖 (node,hand)=-1 哨兵)。
+    //   locked=null → 清除。996=len 不符。
+    fn slab_river_upload_locked(state: *mut c_void, locked: *const f32, len: u32) -> i32;
     // 解庫優化診斷:wave kernel 占用率(blocks/SM)+ smem/暫存器/SM 數。
     fn slab_river_wave_occupancy(out_bpsm: *mut i32, out_smem_bytes: *mut i32, out_regs: *mut i32, out_sm_count: *mut i32) -> i32;
     // 解庫 M0 PoC:dense 矩陣終端 microbench(合成 arena);回平均 ms/pass。
@@ -490,6 +493,38 @@ impl GpuRiverSolver {
             let rc = unsafe {
                 slab_river_run_persistent_wave_phases(self.handle, discount.as_ptr(), n_iters, phases)
             };
+            if rc != 0 {
+                return Err(rc);
+            }
+            Ok(())
+        }
+    }
+
+    /// **節點鎖定**(study UI lock/re-solve):上傳鎖定策略表(`strategy_blob` 同佈局,長度
+    /// 須 = `strat_total_len`;**未鎖 (node,hand) = `-1.0` 哨兵**、鎖定手 = 鎖定分佈機率)。
+    /// kernel 對鎖定手以鎖定分佈為當前策略、**跳過**遺憾/累積更新(凍結);未鎖手照常。
+    /// `None` → 清除(回無鎖路徑,與今碼逐位元同)。批次模式各 spot 共用同一表(resolve 恆單-spot)。
+    pub fn upload_locked(&self, locked: Option<&[f32]>) -> Result<(), i32> {
+        #[cfg(no_cuda)]
+        {
+            let _ = locked;
+            return Err(-1);
+        }
+        #[cfg(not(no_cuda))]
+        {
+            let (ptr, len) = match locked {
+                Some(l) => {
+                    assert_eq!(
+                        l.len(),
+                        self.upload.strat_total_len as usize,
+                        "locked 表長度須 = strat_total_len"
+                    );
+                    (l.as_ptr(), l.len() as u32)
+                }
+                None => (std::ptr::null(), 0u32),
+            };
+            // SAFETY:ptr/len 成對正確(None → null,C 端視為清除);handle 有效。
+            let rc = unsafe { slab_river_upload_locked(self.handle, ptr, len) };
             if rc != 0 {
                 return Err(rc);
             }

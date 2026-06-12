@@ -69,6 +69,28 @@ pub const fn cuda_available() -> bool {
     cfg!(not(no_cuda))
 }
 
+#[cfg(not(no_cuda))]
+extern "C" {
+    /// 對應 `cuda/trivial.cu::slab_cuda_mem_info`。回 0=成功 / 非 0=cudaError_t。
+    fn slab_cuda_mem_info(free_b: *mut u64, total_b: *mut u64) -> i32;
+}
+
+/// 裝置 VRAM 查詢:`(free_bytes, total_bytes)`(study UI GPU 預估提示)。
+/// 回 `Err(rc)`:`rc<0` = 此 build 無 CUDA;`rc>0` = cudaError_t。
+pub fn cuda_mem_info() -> Result<(u64, u64), i32> {
+    #[cfg(not(no_cuda))]
+    {
+        let (mut f, mut t) = (0u64, 0u64);
+        // SAFETY:兩個出參皆為有效可寫指標;C 端僅寫入。
+        let rc = unsafe { slab_cuda_mem_info(&mut f, &mut t) };
+        if rc == 0 { Ok((f, t)) } else { Err(rc) }
+    }
+    #[cfg(no_cuda)]
+    {
+        Err(-1)
+    }
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Phase 2 P0:cooperative-groups grid.sync 可行性探針
 // ─────────────────────────────────────────────────────────────────────────────

@@ -1,0 +1,276 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SLAB · 牌局研究室</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:wght@500;700;800&family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans+TC:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<header class="topbar">
+  <div class="brand">
+    <span class="brand-mark">♠</span>
+    <span class="brand-name">SLAB<span class="brand-dot">·</span>LAB</span>
+    <span class="brand-sub">牌局研究室</span>
+  </div>
+  <nav class="tabs" role="tablist">
+    <button class="tab active" data-tab="postflop" role="tab" id="tabbtn-postflop"
+            aria-selected="true" aria-controls="tab-postflop">翻後解算 Postflop</button>
+    <button class="tab" data-tab="preflop" role="tab" id="tabbtn-preflop"
+            aria-selected="false" aria-controls="tab-preflop">翻前圖表 Preflop</button>
+  </nav>
+  <div class="engine-status" id="engineStatus">
+    <span class="dot idle" id="engineDot"></span>
+    <span id="engineText">引擎待命</span>
+  </div>
+</header>
+
+<!-- ════════════════ POSTFLOP ════════════════ -->
+<main class="layout" id="tab-postflop" role="tabpanel" aria-labelledby="tabbtn-postflop">
+
+  <!-- ── 左欄:Spot 設定 ───────────────────── -->
+  <aside class="rail rail-left" id="spotRail">
+    <h2 class="rail-title">牌局設定 <span class="en">SPOT</span></h2>
+
+    <section class="panel">
+      <h3 class="panel-label">翻前行動 <span class="en">PREFLOP</span>
+        <button class="btn-ghost sm" id="btnPreReset" style="float:right">↺ 重新開始</button>
+      </h3>
+      <div class="table-felt" id="seatPicker">
+        <div class="felt-oval"></div>
+        <!-- seats injected by JS(顯示各位狀態:輪到/棄牌/加注/跟注) -->
+      </div>
+      <div class="pre-quick">
+        <button class="chip" data-quick="btnbb">BTN vs BB 單加注</button>
+        <button class="chip" data-quick="cobb">CO vs BB 單加注</button>
+        <button class="chip" data-quick="sbbb">SB vs BB 單加注</button>
+      </div>
+      <!-- 行動按鈕在中央卡片列下方(#preCardActions);此處只留推導結果 -->
+      <div class="seat-derived" id="seatDerived">UTG 開始行動;或點中央位置卡片直選(前面位置自動棄牌)</div>
+    </section>
+
+    <section class="panel">
+      <h3 class="panel-label">範圍 <span class="en">RANGES</span></h3>
+      <label class="field-label" id="oopRangeLabel">OOP 範圍</label>
+      <textarea id="oopRange" rows="3" spellcheck="false">66-22,A8s-A2s,K9s-K5s,Q9s-Q6s,J9s-J7s,T9s-T7s,98s-96s,87s-85s,76s-74s,65s,54s,ATo-A7o,KJo-K9o,QTo-Q9o,JTo-J9o,T9o,98o</textarea>
+      <label class="field-label" id="ipRangeLabel">IP 範圍</label>
+      <textarea id="ipRange" rows="3" spellcheck="false">22+,A2s+,K5s+,Q7s+,J7s+,T7s+,96s+,86s+,75s+,64s+,54s,A7o+,K9o+,Q9o+,J9o+,T8o+,98o</textarea>
+    </section>
+
+    <section class="panel">
+      <h3 class="panel-label">公共牌 <span class="en">BOARD</span></h3>
+      <div class="board-slots" id="boardSlots"></div>
+      <div class="card-grid" id="boardPicker"></div>
+      <div class="hint">點 3 張=翻牌、4=轉牌、5=河牌起始;再點一次取消</div>
+    </section>
+
+    <section class="panel">
+      <h3 class="panel-label">籌碼 <span class="en">STAKES</span></h3>
+      <div class="field-row">
+        <label>有效碼深(bb)<input type="number" id="depthBB" value="100" min="5" step="5"></label>
+      </div>
+      <div class="bb-readout" id="bbReadout">底池 — bb · 有效後手 — bb(由翻前行動推算)</div>
+      <details class="adv">
+        <summary>手動覆寫(籌碼單位 = 0.5bb)</summary>
+        <div class="field-row">
+          <label>底池 <input type="number" id="pot" value="11" min="1"></label>
+          <label>有效後手 <input type="number" id="stack" value="195" min="1"></label>
+        </div>
+      </details>
+    </section>
+
+    <section class="panel">
+      <h3 class="panel-label">下注樹 <span class="en">BET TREE</span></h3>
+      <label class="field-label">下注尺寸(各街/雙方)</label>
+      <input type="text" id="betSizes" value="33%,75%" spellcheck="false">
+      <div class="chip-row" data-target="betSizes">
+        <button class="chip">25%</button><button class="chip">33%</button><button class="chip">50%</button>
+        <button class="chip">75%</button><button class="chip">125%</button><button class="chip">a</button>
+      </div>
+      <label class="field-label">加注尺寸</label>
+      <input type="text" id="raiseSizes" value="2.5x" spellcheck="false">
+      <label class="field-label">轉牌 donk(OOP 領出)</label>
+      <input type="text" id="turnDonk" value="" placeholder="留空 = 無 donk" spellcheck="false">
+      <div class="chip-row" data-target="turnDonk">
+        <button class="chip">25%</button><button class="chip">33%</button><button class="chip">50%</button>
+      </div>
+      <label class="field-label">河牌 donk</label>
+      <input type="text" id="riverDonk" value="" placeholder="留空 = 無 donk" spellcheck="false">
+      <div class="chip-row" data-target="riverDonk">
+        <button class="chip">25%</button><button class="chip">33%</button><button class="chip">50%</button>
+      </div>
+      <details class="adv">
+        <summary>進階(all-in / 合併門檻)</summary>
+        <div class="field-row">
+          <label>all-in 門檻 <input type="number" id="allinThr" value="1.5" step="0.1"></label>
+          <label>合併門檻 <input type="number" id="mergeThr" value="0.1" step="0.05"></label>
+        </div>
+      </details>
+      <label class="gpu-toggle"><input type="checkbox" id="bunchOn">
+        <span>bunching 精確去牌(其餘座位蓋牌,自動推算)</span>
+      </label>
+      <div id="bunchCfg" hidden>
+        <div class="hint" id="bunchSeats">先完成翻前行動(蓋牌者自動帶入)</div>
+        <div class="mode-chips" id="bunchTabs"></div>
+        <div class="mini-matrix" id="bunchGrid"></div>
+        <div class="hint" id="bunchCount"></div>
+      </div>
+    </section>
+
+    <section class="panel">
+      <h3 class="panel-label">解算器 <span class="en">SOLVER</span></h3>
+      <div class="field-row">
+        <label>迭代 <input type="number" id="iters" value="600" min="10"></label>
+        <label title="解算停止精度:可剝削度(對手完美反制每手平均可多贏的量)降到底池的此百分比即提前停止。0.3%–1% 為業界常用;越小越準越慢。CPU 每 10 迭代檢查早停;GPU 跑滿迭代。">目標 expl%ⓘ <input type="number" id="targetExpl" value="0.3" step="0.1" min="0"></label>
+      </div>
+      <div class="hint">expl = 對手完美反制每手平均多贏的量(% 底池);達標即早停</div>
+      <label class="gpu-toggle"><input type="checkbox" id="useGpu"> <span class="gpu-chip">⚡ GPU</span> 後端(需 gpu build;含鎖定重解)</label>
+      <!-- GPU VRAM 預估(勾選/改 spot 即時更新;超過可用 VRAM 變紅警告) -->
+      <div class="hint gpu-est" id="gpuEst" hidden></div>
+      <button class="btn-solve" id="btnSolve">▶ 解算 SOLVE</button>
+      <div class="progress" id="progress" hidden>
+        <div class="progress-bar"><div class="progress-fill" id="progressFill"></div></div>
+        <div class="progress-text" id="progressText"></div>
+      </div>
+    </section>
+  </aside>
+
+  <!-- ── 中央:13×13 矩陣 ──────────────────── -->
+  <section class="center">
+    <!-- GTOW 卡片式翻前動作列:每位置一張卡顯示其動作;點未行動位置 = 前面自動全棄牌、
+         點已行動位置 = 回溯到該動作前改線;當前行動者選項顯示在卡列下方 -->
+    <div class="pre-cards" id="preCards"></div>
+    <div class="pre-card-actions" id="preCardActions"></div>
+    <div class="center-head">
+      <div class="view-toggle" id="viewToggle">
+        <button class="vt active" data-view="strategy">策略</button>
+        <button class="vt" data-view="ev">EV</button>
+        <button class="vt" data-view="eq">EQ</button>
+      </div>
+      <div class="actor-banner" id="actorBanner">尚未解算 — 左側設定 spot 後按「解算」</div>
+      <div class="legend" id="legend"></div>
+    </div>
+    <!-- GTOW 式逐層動作列:每層 = 行動位置 + 全部動作(頻率),點同層其他動作直接改線 -->
+    <div class="line-strip" id="lineStrip" hidden></div>
+    <div class="matrix-wrap">
+      <div class="lockpick-bar" id="lockpickBar" hidden>
+        <span>🔒 選擇要鎖定的手(點格;未選 = 不鎖、繼續訓練)</span>
+        <button class="btn-ghost sm" id="btnLockAll">全選</button>
+        <button class="btn-ghost sm" id="btnLockNone">清除</button>
+        <span class="lock-count" id="lockPickCount"></span>
+      </div>
+      <div class="matrix" id="matrix"></div>
+      <div class="matrix-empty" id="matrixEmpty">
+        <div class="empty-mark">♦</div>
+        <p>13×13 策略矩陣會顯示在這裡</p>
+      </div>
+    </div>
+    <div class="combo-strip" id="comboStrip" hidden>
+      <h3 class="panel-label" id="comboTitle">COMBOS</h3>
+      <div class="combo-rows" id="comboRows"></div>
+    </div>
+  </section>
+
+  <!-- ── 右欄:節點導覽 ────────────────────── -->
+  <aside class="rail rail-right">
+    <h2 class="rail-title">行動樹 <span class="en">GAME TREE</span></h2>
+
+    <section class="panel">
+      <h3 class="panel-label">公共牌面</h3>
+      <div class="board-display" id="boardDisplay"><span class="hint">—</span></div>
+    </section>
+
+    <section class="panel">
+      <h3 class="panel-label">賽局樹 <span class="en">TREE</span></h3>
+      <div class="tree-view" id="treeView"><span class="hint">解算後可展開瀏覽</span></div>
+    </section>
+
+    <section class="panel">
+      <div class="node-head">
+        <h3 class="panel-label" id="nodeWho">當前節點</h3>
+        <span class="lock-badge" id="lockBadge" hidden>🔒 已鎖定</span>
+      </div>
+      <div class="action-list" id="actionList"><span class="hint">—</span></div>
+      <div class="runout" id="runoutPicker" hidden>
+        <h3 class="panel-label" id="runoutTitle">選擇發牌</h3>
+        <button class="btn-ghost" id="btnRunoutOpen">🂠 開啟中央選牌</button>
+      </div>
+    </section>
+
+    <section class="panel" id="lockSection" hidden>
+      <h3 class="panel-label">節點鎖定 <span class="en">NODE LOCK</span></h3>
+      <button class="btn-ghost" id="btnLockEdit">🔒 鎖定此節點策略…</button>
+      <button class="btn-ghost" id="btnUnlock" hidden>解除鎖定</button>
+      <div class="lock-editor" id="lockEditor" hidden>
+        <div id="lockSliders"></div>
+        <div class="lock-actions">
+          <button class="btn-ghost" id="btnLockApply">套用鎖定</button>
+          <button class="btn-ghost" id="btnLockCancel">取消</button>
+        </div>
+        <div class="hint">調整各動作總頻率;逐手結構按比例保留後重新正規化</div>
+      </div>
+      <div class="resolve-row" id="resolveRow" hidden>
+        <span id="lockCount" class="lock-count"></span>
+        <button class="btn-solve small" id="btnResolve">↻ 以鎖定重解</button>
+      </div>
+    </section>
+  </aside>
+</main>
+
+<!-- ════════════════ PREFLOP ════════════════ -->
+<main class="layout preflop-layout" id="tab-preflop" role="tabpanel" aria-labelledby="tabbtn-preflop" hidden>
+  <aside class="rail rail-left">
+    <h2 class="rail-title">翻前位置 <span class="en">9-MAX</span></h2>
+    <section class="panel">
+      <div class="table-felt nine" id="pfSeats">
+        <div class="felt-oval"></div>
+      </div>
+      <div class="seat-derived" id="pfSeatHint">點選你的位置</div>
+    </section>
+    <section class="panel">
+      <h3 class="panel-label">情境 <span class="en">SPOT</span></h3>
+      <div class="mode-chips" id="pfModes"></div>
+      <div class="node-chips" id="pfNodes"></div>
+    </section>
+    <section class="panel">
+      <h3 class="panel-label">手牌查詢</h3>
+      <input type="text" id="pfQuery" placeholder="例:AKo / T9s / 77" spellcheck="false">
+      <div class="pf-answer" id="pfAnswer"></div>
+    </section>
+    <section class="panel meta" id="pfMeta"></section>
+  </aside>
+
+  <section class="center">
+    <div class="center-head">
+      <div class="actor-banner" id="pfTitle">選位置 → 選情境</div>
+      <div class="legend" id="pfLegend"></div>
+    </div>
+    <div class="matrix-wrap">
+      <div class="matrix pf" id="pfMatrix"></div>
+      <div class="matrix-empty" id="pfEmpty">
+        <div class="empty-mark">♣</div>
+        <p>翻前 13×13 圖表會顯示在這裡</p>
+      </div>
+    </div>
+  </section>
+</main>
+
+<!-- 發牌中央彈窗(chance 節點選 runout) -->
+<div class="modal-backdrop" id="runoutModal" hidden>
+  <div class="modal-card">
+    <div class="modal-head">
+      <h3 class="panel-label" id="runoutModalTitle">選擇發牌</h3>
+      <button class="btn-ghost sm" id="btnRunoutClose">✕</button>
+    </div>
+    <div class="card-grid big" id="runoutModalGrid"></div>
+    <div class="hint">點選一張未使用的牌(反灰 = 已在公共牌/起始牌)</div>
+  </div>
+</div>
+
+<script src="app.js"></script>
+</body>
+</html>

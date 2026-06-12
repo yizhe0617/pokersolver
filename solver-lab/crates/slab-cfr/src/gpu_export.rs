@@ -5,7 +5,7 @@
 
 use crate::game::{SlabGame, SwapList};
 use slab_core::game::{GameNode, PLAYER_FOLD_FLAG, PLAYER_MASK};
-use slab_equity_cuda::{GpuNode, GpuStrengthItem, GpuUploadData};
+use slab_equity_cuda::{GpuStrengthItem, GpuUploadData};
 
 impl SlabGame {
     /// 抽取 river-only 全-CFR-on-GPU 的上傳資料(節點拓樸 + 單一 (turn,river) 牌對靜態表)。
@@ -333,26 +333,199 @@ impl SlabGame {
     /// 省 per-spot CPU best-response;收斂曲線:200 迭代達 0.10% pot)。lib-build 批次驅動的 GPU 後端。
     /// 回 `Err(rc)`:`rc<0`=此 build 無 CUDA、`rc>0`=cudaError_t / 990(fp16 非 wave 入口,不應發生)。
     pub fn solve_gpu_blob(&self, iters: u32, fp16: bool) -> Result<Vec<f32>, i32> {
+        self.solve_gpu_blob_with_progress(iters, fp16, |_| {})
+    }
+
+    /// 同 [`solve_gpu_blob`](Self::solve_gpu_blob),但**分塊 launch + 逐塊進度回呼**(`progress(已完成迭代)`)。
+    ///
+    /// **WDDM 防凍結(關鍵)**:單次 cooperative kernel 跑完全部迭代會獨佔顯示 GPU
+    /// 數十秒~數分鐘 → Windows 桌面合成器搶不到 GPU = **整台電腦畫面凍結**(且可能觸發 TDR
+    /// 驅動重置)。改為**分塊 launch**(自適應塊長,目標 ~0.1s/塊)且**塊間強制讓渡**
+    /// (sleep ~1 個顯示影格):分塊若背靠背仍是 ~100% GPU 佔用,瀏覽器/桌面合成器照樣
+    /// 搶不到 → 網頁畫面凍結;讓渡間隙留給合成器繪製(代價 ~13% 牆鐘)。首塊固定 1 迭代
+    /// ——樹大小未知,大樹首塊若 4 迭代起跳可能單塊 >2s 觸 TDR。**數學上與單次 launch
+    /// 等價**:regrets/strategy 駐留裝置跨 launch 保留,折扣表按**絕對迭代序**切片 →
+    /// 迭代序列完全相同(讓渡 sleep 不參與計算)。
+    /// 已知極限:單一迭代本身 >2s 的超大樹仍可能觸 TDR(迭代為最小切割粒度)。
+    pub fn solve_gpu_blob_with_progress(
+        &self,
+        iters: u32,
+        fp16: bool,
+        mut progress: impl FnMut(u32),
+    ) -> Result<Vec<f32>, i32> {
         use crate::solver::DiscountParams;
         let u = self.extract_gpu_upload_data();
         let solver = slab_equity_cuda::GpuRiverSolver::new_batched_opts(&u, 1, fp16)?;
+        // 節點鎖定(study UI lock/re-solve):有鎖 → 上傳鎖定表(strategy_blob 同佈局,-1=未鎖)。
+        //   kernel 對鎖定手以鎖定分佈為當前策略並凍結更新;無鎖 → 不上傳(路徑與今碼逐位元同)。
+        //   注意:GPU 對鎖定手不累積 → 下載 blob 該欄為 0,呼叫端 `load_strategy_blob` 後須以
+        //   [`SlabGame::restore_locked_columns`] 回填鎖定值。
+        if let Some(locked) = self.locked_strategy_blob() {
+            solver.upload_locked(Some(&locked))?;
+        }
+        // 全程折扣表(絕對迭代 t → 分塊切片仍是同一序列)
         let disc: Vec<f32> = (0..iters)
             .flat_map(|t| {
                 let p = DiscountParams::new(t);
                 [p.alpha_t, p.beta_t, p.gamma_t]
             })
             .collect();
-        solver.run_persistent_wave(&disc)?;
+        let mut done = 0u32;
+        let mut chunk = 1u32; // 首塊 1 迭代:樹大小未知,先量單迭代耗時再自適應放大(防首塊 >2s TDR)
+        const TARGET_S: f64 = 0.1; // 每塊目標時長(<< TDR 2s;塊長越短桌面/瀏覽器越流暢)
+        const YIELD_MS: u64 = 15; // 塊間讓渡 ~1 影格:背靠背分塊仍 ~100% 佔用 → 合成器搶不到 GPU
+        while done < iters {
+            let n = chunk.min(iters - done);
+            let t0 = std::time::Instant::now();
+            solver.run_persistent_wave(&disc[(done as usize) * 3..((done + n) as usize) * 3])?;
+            done += n;
+            progress(done);
+            let per_iter = t0.elapsed().as_secs_f64() / n as f64;
+            chunk = ((TARGET_S / per_iter.max(1e-6)) as u32).clamp(1, 2000);
+            if done < iters {
+                std::thread::sleep(std::time::Duration::from_millis(YIELD_MS));
+            }
+        }
         let (g_strat, _) = solver.download_strategy_regrets()?;
         Ok(g_strat) // 累積策略,strat_offset 序 = strategy_blob 佈局
     }
+
+    /// **GPU 記憶體預估**(study UI 解算前提示;**不**跑昂貴的 [`extract_gpu_upload_data`]
+    /// (Self::extract_gpu_upload_data) / 不碰 GPU):從 `node_arena` / `private_cards` /
+    /// `valid_indices_*` / `hand_strength` 直接以 `slab_river_init` 的配置公式加總。
+    ///
+    /// 涵蓋(對齊 river_cfr.cu slab_river_init,B=1):
+    /// - strategy+regrets:`2×4×strat_total`;scratch cfreach+cfv:`2×esz×nodes×max_h`
+    ///   (`esz` = fp16 ? 2 : 4 —— 與 serve 的 >700 手自動 fp16 啟發式同步傳入)
+    /// - 終端表(river/turn/flop valid + strength CSR)、iso rep/suit/perm、節點/topo/terminal-ids/tiles
+    /// - showdown global scratch(sd_cap>256 才配,`grid×sd_cap×30B`;grid 由 occupancy 查詢,
+    ///   失敗(如估算時無 CUDA)以 4096 高估)
+    /// - `bunching=true` → 以 valid set 投影 compact int16 arena(樹與非 bunching 相同,
+    ///   呼叫端可用**無 bunching** 的 game 估,免跑 BunchingData::process)
+    ///
+    /// 為「數量級正確」的預估(非逐 byte):未含 CUDA context/碎片開銷,呼叫端應留 ~10% 餘裕。
+    pub fn estimate_gpu_mem(&self, fp16: bool, bunching: bool) -> GpuMemEstimate {
+        use std::mem::size_of;
+        let h = [self.private_cards[0].len() as u64, self.private_cards[1].len() as u64];
+        let max_h = h[0].max(h[1]);
+        let num_nodes = self.node_arena.len() as u64;
+        let esz: u64 = if fp16 { 2 } else { 4 };
+
+        let (mut strat_total, mut num_terminal, mut iso_entries) = (0u64, 0u64, 0u64);
+        for n in &self.node_arena {
+            if n.is_terminal() {
+                num_terminal += 1;
+            } else if n.is_chance() {
+                iso_entries += match n.turn {
+                    None => self.isomorphism_ref_turn.len() as u64,
+                    Some(t) => self.isomorphism_ref_river[t.index() as usize].len() as u64,
+                };
+            } else {
+                let p = (n.player & PLAYER_MASK) as usize;
+                strat_total += (n.num_actions as u64) * h[p];
+            }
+        }
+
+        let strategy_regrets = 2 * 4 * strat_total;
+        let scratch = 2 * esz * num_nodes * max_h;
+
+        // 終端表 + sd_cap(showdown strength 段長 − 2 哨兵,同 slab_river_init)
+        let (mut terminal, mut sd_cap) = (0u64, 0u64);
+        for p in 0..2 {
+            let (mut tvr, mut tsr) = (0u64, 0u64);
+            for pi in 0..self.valid_indices_river.len() {
+                tvr += self.valid_indices_river[pi][p].len() as u64;
+                let s = self.hand_strength[pi][p].len() as u64;
+                tsr += s;
+                if s >= 2 {
+                    sd_cap = sd_cap.max(s - 2);
+                }
+            }
+            let tvt: u64 = self.valid_indices_turn.iter().map(|t| t[p].len() as u64).sum();
+            let tvf = self.valid_indices_flop[p].len() as u64;
+            // valid u16 + strength 4B + CSR off(1327×2 + 53)×u32 + 單表 valid/strength/cards/weights/same-hand
+            terminal += tvr * 2 + tsr * 4 + tvt * 2 + tvf * 2 + (1327 + 1327 + 53) * 4 + h[p] * 14;
+        }
+
+        // iso:rep u16 + suit u8 + perm(2 player × stride × u16)
+        let iso = iso_entries * 3 + iso_entries * 2 * max_h * 2;
+        // 節點/topo/terminal-ids/tile 表(tiles ≤ terminals → start+count 各 ≤ terminals×4)
+        let mut other = num_nodes * (size_of::<GpuNode>() as u64 + 4) + num_terminal * 12 + iso;
+        // showdown global scratch(sd_cap > RCFR_MAX_SD=256 才配):grid×sd_cap×(8+16+2+4)
+        if sd_cap > 256 {
+            let grid = slab_equity_cuda::wave_occupancy()
+                .map(|(bpsm, _, _, sm)| (bpsm as u64) * (sm as u64))
+                .unwrap_or(4096); // 查詢失敗 → 高估保守值
+            other += grid * sd_cap * 30;
+        }
+
+        // bunching compact int16 arena 投影(= extract 的 valid_o×valid_h 段,2B/元素)
+        let mut bunch = 0u64;
+        if bunching {
+            for p in 0..2 {
+                let (mut arena, mut strength) = (0u64, 0u64);
+                for pi in 0..self.valid_indices_river.len() {
+                    let vh = self.valid_indices_river[pi][p].len() as u64;
+                    let vo = self.valid_indices_river[pi][p ^ 1].len() as u64;
+                    arena += vh * vo;
+                    strength += vh;
+                }
+                let arena_t: u64 = self
+                    .valid_indices_turn
+                    .iter()
+                    .map(|t| t[p].len() as u64 * t[p ^ 1].len() as u64)
+                    .sum();
+                let arena_f =
+                    self.valid_indices_flop[p].len() as u64 * self.valid_indices_flop[p ^ 1].len() as u64;
+                bunch += 2 * (arena + arena_t + arena_f) + 2 * strength + (1327 + 1327 + 53) * 4;
+            }
+        }
+
+        GpuMemEstimate {
+            bytes: strategy_regrets + scratch + terminal + other + bunch,
+            strategy_regrets,
+            scratch,
+            terminal_tables: terminal,
+            bunching: bunch,
+            other,
+            num_nodes: num_nodes as usize,
+            strat_total,
+            max_hands: max_h as usize,
+            fp16,
+        }
+    }
 }
+
+/// [`SlabGame::estimate_gpu_mem`] 的分項結果(bytes)。
+#[derive(Debug, Clone, Copy)]
+pub struct GpuMemEstimate {
+    /// 總預估(= 各分項和)。
+    pub bytes: u64,
+    /// d_strategy + d_regrets。
+    pub strategy_regrets: u64,
+    /// d_cfreach + d_cfv(fp16 砍半)。
+    pub scratch: u64,
+    /// 終端 valid/strength CSR 表。
+    pub terminal_tables: u64,
+    /// bunching compact int16 arena 投影(未啟用 = 0)。
+    pub bunching: u64,
+    /// 節點/topo/tiles/iso/showdown scratch 等其餘。
+    pub other: u64,
+    pub num_nodes: usize,
+    pub strat_total: u64,
+    pub max_hands: usize,
+    pub fp16: bool,
+}
+
+/// 裝置查詢/型別 re-export(slab-cli 不直接依賴 slab-equity-cuda;
+/// `GpuNode` 供分析式預估取節點 meta 大小、`wave_occupancy` 算 showdown scratch grid)。
+pub use slab_equity_cuda::{cuda_mem_info, wave_occupancy, GpuNode};
 
 #[cfg(test)]
 mod tests {
     use crate::{CardConfig, SlabGame};
     use slab_equity_cuda::GpuUploadData;
-    use slab_core::game::{GameNode, PLAYER_MASK};
+    use slab_core::game::{Game, GameNode, PLAYER_MASK};
     use slab_core::{Card, Range, Rank, Suit};
     use slab_tree::action_tree::{ActionTree, BoardState, TreeConfig};
     use slab_tree::bet_size::{BetSizeOptions, DonkSizeOptions};
@@ -2702,5 +2875,68 @@ mod tests {
         );
         // 不對速度設硬門檻(reframed gate:打平=GO);僅確認各端皆完成正常迭代。
         assert!(gpu_ms > 0.0 && cpu_ms > 0.0 && pers_ms > 0.0 && wave_ms > 0.0, "各端應皆完成計時");
+    }
+
+    // ── 節點鎖定 GPU gate(study UI lock/re-solve):部分鎖定(root 前半手 100% Bet)→
+    //    GPU wave 鎖定重解 vs CPU 鎖定重解,受限均衡一致(開發期一次性交叉驗證;執行期零成本)。
+    //    覆蓋:per-hand -1 哨兵(未鎖手照常訓練)、鎖定手凍結、load+restore 回填、CPU BR 尊重鎖定。
+    #[test]
+    #[ignore] // release + 實機 GPU:cargo test -p slab-cfr --features gpu --release -- --ignored gpu_locked
+    fn gpu_locked_resolve_matches_cpu_locked() {
+        // 共同鎖:root(OOP)前半手 100% Bet(120)(action 1),後半手零欄=不鎖。
+        let mk_lock = |g: &SlabGame| {
+            let na = g.node_arena[g.root_index].num_actions;
+            let nh = g.num_private_hands(0);
+            assert!(na >= 2);
+            let mut lock = vec![0.0f32; na * nh];
+            for h in 0..nh / 2 {
+                lock[nh + h] = 1.0;
+            }
+            (lock, na, nh)
+        };
+
+        // CPU 受限解(參照)
+        let mut cpu = e2_river_game();
+        cpu.solve(300, 0.0);
+        cpu.back_to_root();
+        let (lock, _na, nh) = mk_lock(&cpu);
+        cpu.lock_current_node_strategy(&lock).unwrap();
+        cpu.reset_for_resolve().unwrap();
+        let cpu_expl = cpu.solve(400, 0.0);
+        let ev_c = cpu.current_ev();
+
+        // GPU 受限解:同 spot 同鎖 → kernel 內鎖定手凍結
+        let mut gpu = e2_river_game();
+        gpu.back_to_root();
+        gpu.lock_current_node_strategy(&lock).unwrap();
+        let locked = gpu.locked_strategy_blob().expect("有鎖 → Some");
+        let blob = gpu.solve_gpu_blob(400, false).expect("GPU locked solve");
+        gpu.reset_for_resolve().unwrap();
+        gpu.load_strategy_blob(&blob);
+        gpu.restore_locked_columns(&locked);
+        gpu.finalize();
+        let gpu_expl = gpu.compute_exploitability(); // CPU BR,尊重鎖定 = 受限均衡 expl
+
+        // ① 鎖定手凍結(GPU 解後仍 = 鎖定分佈);未鎖手為合法分佈
+        let s = gpu.root_average_strategy();
+        for h in 0..nh / 2 {
+            assert!((s[nh + h] - 1.0).abs() < 1e-6, "GPU 鎖定手 h{h} 應凍結 100% Bet,got {}", s[nh + h]);
+        }
+        let na = gpu.node_arena[gpu.root_index].num_actions;
+        for h in nh / 2..nh {
+            let sum: f32 = (0..na).map(|a| s[a * nh + h]).sum();
+            assert!((sum - 1.0).abs() < 1e-3, "未鎖手 h{h} 應為合法分佈");
+        }
+        // ② 受限均衡收斂 + ③ 與 CPU 受限解 EV 一致(<1% pot;pot=200)
+        let pot = 200.0f32;
+        assert!(gpu_expl.is_finite() && gpu_expl >= -1e-2 && gpu_expl < pot * 0.01,
+            "GPU 鎖定重解應收斂,expl={gpu_expl}");
+        let ev_g = gpu.current_ev();
+        assert!((ev_c[0] - ev_g[0]).abs() < pot * 0.01,
+            "受限解 EV 應一致:cpu={} gpu={}", ev_c[0], ev_g[0]);
+        eprintln!(
+            "gpu locked gate: cpu_expl={cpu_expl:.4} gpu_expl={gpu_expl:.4} ev cpu={:.3} gpu={:.3} locked={}/{nh}",
+            ev_c[0], ev_g[0], nh / 2
+        );
     }
 }

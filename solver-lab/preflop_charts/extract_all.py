@@ -33,6 +33,7 @@ def classify(cellpx):
     if keep.sum()>5: p=p[keep]
     d2=((p[:,None,:]-PAL[None,:,:])**2).sum(2)
     return PAL_NAMES[np.bincount(d2.argmin(1),minlength=4).argmax()]
+TITLE_FIX={"p14_g41":"BTN vs SB/BB 3bet","p14_g619":"SB Limp vs BB Raise","p14_g1204":"SB RFI vs BB 3bet"}
 d=fitz.open('preflop_charts/pokercoaching_full.pdf'); SC=3.0
 out={"meta":{"source":"PokerCoaching free full-preflop-charts.pdf","table":"9-handed (full ring)","stack":"100bb + ante (適用 ~50bb+)","sizes":"IP: open 2.5bb / 3bet 3x / 4bet 2.5x ; OOP: open 3.5bb / 3bet 3.5x / 4bet 2.75x","note":"simplified single-action-per-hand (not mixed-frequency); CV auto-extracted"},"nodes":{}}
 miss=0
@@ -62,6 +63,8 @@ for pi in range(2,14):
             cand=[(abs(tc-(x+w/2)),t) for (t,tc,tcy) in titles if abs(tcy-(y+h/2))<400 and (x-30)<tc<(x+w+30)]
             title=min(cand)[1] if cand else None
         if title is None: miss+=1; title=f"p{pi+1}_g{int(x)}"
+        # p14(最末頁)三格標題與格線距離過遠 → spatial 配對失敗,以 fallback 鍵手動補正
+        title=TITLE_FIX.get(title,title)
         sb = spot=="RFI" and ("Small Blind" in title or title=="SB")
         g=min(w,h); cs=g/13.0; cells={}
         for r in range(13):
@@ -73,5 +76,6 @@ for pi in range(2,14):
         if spot=="RFI" and "vs" not in title: key+="_RFI"
         if key in out["nodes"]: key+=f"_{pi+1}_{gi}"
         out["nodes"][key]={"page":pi+1,"spot":spot,"title":title,"actions":cells}
-json.dump(out,open('preflop_charts/charts.json','w'),separators=(',',':'))
+# utf-8 + ensure_ascii=False:meta 含中文;Windows 預設 cp950 會寫壞(serde/瀏覽器都要 UTF-8)
+json.dump(out,open('preflop_charts/charts.json','w',encoding='utf-8'),ensure_ascii=False,separators=(',',':'))
 print("nodes:",len(out["nodes"]),"| title-miss:",miss)

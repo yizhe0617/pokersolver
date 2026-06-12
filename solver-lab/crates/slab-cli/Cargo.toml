@@ -23,6 +23,8 @@ slab-bunching.workspace = true
 slab-equity.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+# study UI HTTP bridge(`slab serve`):極小 HTTP server(零 async runtime,符合最小依賴原則)
+tiny_http = "0.12"
 
 [dev-dependencies]
 serde_json.workspace = true

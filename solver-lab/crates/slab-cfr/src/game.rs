@@ -426,6 +426,19 @@ pub struct SlabGame {
     /// 📌 來源 mod.rs:23-30(State enum → 簡化為 bool)
     pub is_solved: bool,
 
+    /// **節點鎖定**(study UI / PioSolver-style node locking)。`locked_nodes[node_idx]=true` 的
+    /// 決策節點:**鎖定手**的策略固定為寫入 `node.strategy` 的鎖定分佈 — solve 不更新其遺憾/
+    /// 累積策略、exploitability 的 best-response 亦不可在該手偏離(鎖定 = 強制行為)。
+    /// **空 vec = 無鎖定(預設)→ 所有 solve/讀取路徑逐位元不變**(`gate:lock_allfalse_bit_identical`)。
+    /// API:[`lock_current_node_strategy`](Self::lock_current_node_strategy) /
+    /// [`unlock_current_node`](Self::unlock_current_node) / [`reset_for_resolve`](Self::reset_for_resolve)。
+    pub locked_nodes: Vec<bool>,
+
+    /// **per-hand 部分鎖定 mask**:`node_idx → [bool; num_hands(player)]`(true=該手鎖定)。
+    /// 鎖定策略中**每手欄總和為 0 的手 = 不鎖**(繼續訓練,postflop-solver 語意)。
+    /// 鎖定節點查無 mask = 全節點鎖定(手動構造路徑;`lock_current_node_strategy` 恆寫入 mask)。
+    pub locked_hand_masks: std::collections::BTreeMap<usize, Vec<bool>>,
+
     // ── bunching(M2)──────────────────────────────────────────────────────
     /// bunching 死牌數 = 2 × 折牌人數(0 = 未啟用 bunching = M1 路徑)。
     /// 影響 chance_factor(45/44 − 此值)與終端評估;由 `set_bunching_effect`(M2-B)設定。
@@ -595,6 +608,8 @@ impl SlabGame {
             hs_gamma0: 15.0,
             compression_enabled: compression,
             is_solved: false,
+            locked_nodes: Vec::new(),
+            locked_hand_masks: std::collections::BTreeMap::new(),
             bunching_num_dead_cards: 0,
             bunching_num_combinations: 0.0,
             bunching_arena: Vec::new(),
@@ -2725,6 +2740,197 @@ mod tests {
                 "hand {h} 策略總和應≈1,got {sum}"
             );
         }
+    }
+
+    // ── 節點鎖定 gate(study UI lock/re-solve;v1 CPU 非壓縮)────────────────────
+
+    // gate:locked_nodes 全 false(非空)與空 vec 必須**逐位元一致**
+    // (證明鎖定分支為純增量:無鎖定時原路徑數學完全不變)。
+    #[test]
+    fn lock_allfalse_bit_identical() {
+        let mut g0 = SlabGame::new(make_river_card_config(), make_river_action_tree()).unwrap();
+        let mut g1 = SlabGame::new(make_river_card_config(), make_river_action_tree()).unwrap();
+        g1.locked_nodes = vec![false; g1.node_arena.len()];
+        let e0 = g0.solve(100, 0.0);
+        let e1 = g1.solve(100, 0.0);
+        assert_eq!(e0.to_bits(), e1.to_bits(), "exploitability 應逐位元一致");
+        let s0 = g0.root_average_strategy();
+        let s1 = g1.root_average_strategy();
+        assert_eq!(s0.len(), s1.len());
+        for (i, (a, b)) in s0.iter().zip(&s1).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "root 策略 [{i}] 應逐位元一致");
+        }
+        let (ev0, ev1) = (g0.current_ev(), g1.current_ev());
+        assert_eq!(ev0[0].to_bits(), ev1[0].to_bits(), "EV 應逐位元一致");
+    }
+
+    // gate:鎖定 root 全壓 Bet(120) 後重解 — ① root 策略恆 = 鎖定分佈(凍結);
+    // ② 受限重解收斂(expl 下降、有限非負);③ IP 對 bet 的回應相對無鎖基準改變(適應)。
+    #[test]
+    fn lock_freeze_and_constrained_resolve() {
+        // 基準(無鎖):IP 對 Bet(120) 的均衡回應
+        let mut base = SlabGame::new(make_river_card_config(), make_river_action_tree()).unwrap();
+        base.solve(300, 0.0);
+        base.back_to_root();
+        base.play(1); // root actions = [Check, Bet(120), AllIn(900)]
+        let ip_base = base.strategy();
+
+        // 鎖定:root 全部手 100% Bet(120)
+        let mut g = SlabGame::new(make_river_card_config(), make_river_action_tree()).unwrap();
+        g.solve(300, 0.0);
+        g.back_to_root();
+        let na = g.node_arena[g.root_index].num_actions;
+        let nh = g.num_private_hands(0);
+        assert!(na >= 2, "測試需 root ≥2 動作");
+        let mut lock = vec![0.0f32; na * nh];
+        for h in 0..nh {
+            lock[nh + h] = 1.0; // action 1 = Bet(120)
+        }
+        g.lock_current_node_strategy(&lock).unwrap();
+        assert!(g.current_node_locked());
+        assert_eq!(g.locked_node_count(), 1);
+
+        // 鎖定立即可見:strategy()(讀累積儲存)= 鎖定分佈,未重解亦然
+        let s_now = g.strategy();
+        for h in 0..nh {
+            assert!(
+                (s_now[nh + h] - 1.0).abs() < 1e-6,
+                "鎖定後 strategy() 應立即 = 鎖定值,h{h}={}",
+                s_now[nh + h]
+            );
+        }
+
+        // 受限重解(未鎖節點歸零 fresh + 重跑 solve)
+        g.reset_for_resolve().unwrap();
+        let expl_initial = g.compute_exploitability();
+        let expl = g.solve(300, 0.0);
+        assert!(expl.is_finite() && expl >= -1e-2, "受限重解 expl 應有限非負,got {expl}");
+        assert!(expl < expl_initial, "受限重解 expl 應下降:{expl_initial}→{expl}");
+
+        // ① root 策略恆 = 鎖定分佈(凍結:solve 不更新鎖定節點)
+        let s = g.root_average_strategy();
+        for h in 0..nh {
+            for a in 0..na {
+                let want = if a == 1 { 1.0 } else { 0.0 };
+                assert!(
+                    (s[a * nh + h] - want).abs() < 1e-6,
+                    "重解後 root 應維持鎖定:a{a} h{h} = {}",
+                    s[a * nh + h]
+                );
+            }
+        }
+
+        // ③ IP 對 bet 的回應改變(OOP 全範圍下注 → IP 防守須適應 merged 範圍)
+        g.back_to_root();
+        g.play(1);
+        let ip_locked = g.strategy();
+        assert_eq!(ip_base.len(), ip_locked.len());
+        let max_diff = ip_base
+            .iter()
+            .zip(&ip_locked)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_diff > 1e-3, "鎖定重解後 IP 回應應改變(max_diff={max_diff})");
+        eprintln!("lock gate: expl {expl_initial:.4}→{expl:.4}, IP max_diff={max_diff:.4}");
+    }
+
+    // gate:per-hand 部分鎖定 — 鎖定手凍結 = 鎖定分佈、未鎖手繼續訓練(≠鎖定分佈、為合法分佈)、
+    // 受限重解收斂、locked_strategy_blob 哨兵正確。
+    #[test]
+    fn lock_partial_hands_freeze_and_train() {
+        let mut g = SlabGame::new(make_river_card_config(), make_river_action_tree()).unwrap();
+        g.solve(300, 0.0);
+        g.back_to_root();
+        let na = g.node_arena[g.root_index].num_actions;
+        let nh = g.num_private_hands(0);
+        assert!(na >= 2 && nh >= 4, "測試需 root ≥2 動作、≥4 手");
+        // 前半手鎖 100% action 1;後半手零欄 = 不鎖
+        let half = nh / 2;
+        let mut lock = vec![0.0f32; na * nh];
+        for h in 0..half {
+            lock[nh + h] = 1.0;
+        }
+        g.lock_current_node_strategy(&lock).unwrap();
+        assert!(g.current_node_locked());
+        assert_eq!(g.current_node_locked_hand_count(), half, "鎖定手數 = 前半");
+
+        // locked_strategy_blob:root 段鎖定手 = 機率、未鎖手 = -1
+        let blob = g.locked_strategy_blob().expect("有鎖 → Some");
+        // root 是 arena 第一個決策節點(root_index=0)→ blob 開頭即 root 段
+        for h in 0..half {
+            assert!((blob[nh + h] - 1.0).abs() < 1e-6, "鎖定手 a1 應=1");
+            assert!(blob[h].abs() < 1e-6, "鎖定手 a0 應=0");
+        }
+        for h in half..nh {
+            for a in 0..na {
+                assert_eq!(blob[a * nh + h], -1.0, "未鎖手應為 -1 哨兵");
+            }
+        }
+
+        // 受限重解
+        g.reset_for_resolve().unwrap();
+        let expl = g.solve(300, 0.0);
+        assert!(expl.is_finite() && expl >= -1e-2, "部分鎖定重解 expl 應有限非負,got {expl}");
+
+        let s = g.root_average_strategy();
+        // 鎖定手:恆 = 鎖定分佈
+        for h in 0..half {
+            assert!((s[nh + h] - 1.0).abs() < 1e-6, "鎖定手 h{h} 應凍結 100% a1,got {}", s[nh + h]);
+        }
+        // 未鎖手:合法分佈(總和≈1)且整體非全 a1(有訓練自由度)
+        let mut any_free = false;
+        for h in half..nh {
+            let sum: f32 = (0..na).map(|a| s[a * nh + h]).sum();
+            assert!((sum - 1.0).abs() < 1e-3, "未鎖手 h{h} 應為合法分佈,sum={sum}");
+            if s[nh + h] < 0.99 {
+                any_free = true;
+            }
+        }
+        assert!(any_free, "未鎖手應有訓練結果(非全部 100% a1)");
+        eprintln!("partial lock gate: expl={expl:.4}, locked={half}/{nh}");
+    }
+
+    // gate:鎖定輸入驗證(壓縮 / 長度 / 負值 / 零欄 / 未鎖 unlock)
+    #[test]
+    fn lock_validation_errors() {
+        // 壓縮模式拒絕(v1)
+        let mut gc =
+            SlabGame::new_compressed(make_river_card_config(), make_river_action_tree()).unwrap();
+        gc.run_iterations(10);
+        gc.back_to_root();
+        assert!(gc.lock_current_node_strategy(&[]).is_err(), "壓縮模式應拒絕鎖定");
+
+        let mut g = SlabGame::new(make_river_card_config(), make_river_action_tree()).unwrap();
+        g.run_iterations(10);
+        g.back_to_root();
+        let na = g.node_arena[g.root_index].num_actions;
+        let nh = g.num_private_hands(0);
+        // 長度錯誤
+        assert!(g.lock_current_node_strategy(&vec![1.0; na * nh - 1]).is_err(), "長度錯誤應拒絕");
+        // 負值
+        let mut bad = vec![1.0f32; na * nh];
+        bad[0] = -0.5;
+        assert!(g.lock_current_node_strategy(&bad).is_err(), "負值應拒絕");
+        // 全零(無任何鎖定手)→ 拒絕
+        assert!(
+            g.lock_current_node_strategy(&vec![0.0; na * nh]).is_err(),
+            "全零應拒絕(至少需鎖一手)"
+        );
+        // 零欄 = 部分鎖定(第 0 手不鎖,其餘鎖)→ 合法
+        let mut zerocol = vec![1.0f32; na * nh];
+        for a in 0..na {
+            zerocol[a * nh] = 0.0;
+        }
+        assert!(g.lock_current_node_strategy(&zerocol).is_ok(), "零欄=部分鎖定應合法");
+        assert_eq!(g.current_node_locked_hand_count(), nh - 1, "部分鎖定手數 = nh-1");
+        assert!(g.unlock_current_node().is_ok());
+        // 未鎖 unlock
+        assert!(g.unlock_current_node().is_err(), "未鎖定節點 unlock 應拒絕");
+        // 正常鎖定(每手均勻)→ unlock OK
+        assert!(g.lock_current_node_strategy(&vec![1.0; na * nh]).is_ok());
+        assert_eq!(g.locked_node_count(), 1);
+        assert!(g.unlock_current_node().is_ok());
+        assert_eq!(g.locked_node_count(), 0);
     }
 
     // ── E2:對 oracle(postflop-solver)交叉驗收(第一個數值硬里程碑) ──────────

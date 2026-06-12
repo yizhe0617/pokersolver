@@ -1,14 +1,14 @@
-# slab-ui — study 前端(Tauri + Vue,自有風格)模組文件
+# slab-ui — study 前端(風格規格 + 交接文件)模組文件
 
 > 上層導覽:[../../codemap.md](../../codemap.md) | 計畫:[改造計畫/M4.md](../../改造計畫/M4.md) | 前後端介面 = slab-cli JSON 契約,見 [slab-cli.md](./slab-cli.md)。
-> 狀態:🟡 **M4-B 風格交付完成**(視覺定案 + 元件↔JSON 綁定);**Rust src 為 M0 佔位 lib**;Tauri + Vue app(含 node/npm scaffold)由**外部開發者**做。
+> 狀態:✅ **真前端已交付(2026-06-12)** —— 實作落在 **`solver-lab/ui/`**(vanilla,`slab serve` 供檔,見 [slab-cli.md §study UI 前端](./slab-cli.md)),**取代原 Tauri+Vue 計畫**;本 crate 的 `design/`(mockup + style-spec)仍為**風格唯一來源**,`src/` 為 M0 佔位 lib。
 
 ## 架構
 
-`slab-ui` 是引擎的 **study(離線研究)消費面**:一個 Tauri + Vue 桌面 app,承 Desktop Postflop / GTO Wizard 風格但自有美學。它**不直接呼叫引擎 Rust API**,而是透過 **slab-cli 的子進程 + 逐行 JSON 契約**驅動已解引擎(與 live 消費面 pokersolver 共用同一介面)。
+`slab-ui` 是 study(離線研究)消費面的**風格與規格層**:`design/` 定案視覺("felt & brass instrument")與元件↔JSON 綁定;**實際前端 = `solver-lab/ui/`**(index.html/style.css/app.js,token 對齊本 crate style-spec),由 **`slab serve` HTTP bridge** 供檔並接通引擎(取代原 Tauri+Vue/子進程路線 —— 同一 protocol JSON 契約,傳輸層從 stdio 換 HTTP)。
 
-- 本 crate 目前的**核心價值在 `design/`**(視覺定案 + 前後端綁定規格),不在 `src/`。`src/lib.rs` 是 M0 佔位 lib(僅文件化「Phase 1 旋鈕」:DCFR+ 迭代/accuracy、raise-cap、bunching 開關、GPU/CPU 後端切換),依賴 5 個引擎 crate 但尚無實作。
-- **資料流**:Vue 前端 → Tauri 指令 → spawn `slab`(slab-cli)子進程 → 逐行 JSON(`solve`/`navigate`/`strategy`/`values`)→ 渲染 13×13 手牌矩陣 / 動作樹 / EV·equity 熱圖。
+- 本 crate 的**核心價值在 `design/`**(視覺定案 + 前後端綁定規格),不在 `src/`。`src/lib.rs` 是 M0 佔位 lib(僅文件化「Phase 1 旋鈕」),依賴 5 個引擎 crate 但尚無實作。
+- **資料流(現行)**:瀏覽器(`ui/`)→ `slab serve`(HTTP:`/api` 同步指令、`/api/solve`/`/api/resolve` 背景解算+`/api/status` 進度、`/api/preflop` 圖表)→ 引擎執行緒(slab-cfr)→ 13×13 手牌矩陣 / 行動樹 / EV·equity 熱圖 / 節點鎖定重解。
 
 ## 貢獻邊界(前端 vs 後端)
 
@@ -29,4 +29,5 @@
 ## 狀態與後續
 
 - ✅ **M4-B 風格交付**:mockup + style-spec + 交接文件齊備(frontend-design 技能產出,預覽驗證無 console 錯誤)。
-- ⬜ **Tauri + Vue app**:由外部開發者依交接文件實作(需 node/npm 工具鏈);非本資料夾後端工作。
+- ✅ **真前端交付(2026-06-12)**:`solver-lab/ui/` + `slab serve`(vanilla,token 對齊 style-spec;座位圖選位、52 牌 picker、13×13 三檢視、runout 選牌、**節點鎖定/重解**、preflop 9 人桌分頁)。e2e 瀏覽器驗證 + sonnet 審查團 6 項確認問題全修。詳見 [slab-cli.md §study UI 前端](./slab-cli.md) 與 README changelog 2026-06-12。
+- ⬜(可選)Tauri 桌面包裝:現行為 localhost 網頁;若要桌面 app 可再以 Tauri 包 `slab serve` + webview。

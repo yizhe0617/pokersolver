@@ -12,6 +12,8 @@
 //!   - `{"cmd":"node"}` → 當前節點資訊(board/玩家/可用動作/history)。
 //!   - `{"cmd":"strategy"}` → 當前**決策**節點行動方的平均策略 grid([action][hand])。
 //!   - `{"cmd":"values","player":p}` → 當前節點 player 的**逐手 EV + equity**(+ 手牌清單)。
+//!   - `{"cmd":"estimate_gpu","spot":{...}}` → GPU 記憶體預估(建樹不解;bytes/分項/free/total VRAM;
+//!     gpu build 限定)。
 //! Response:`{"ok":true,"result":...}` 或 `{"ok":false,"error":"..."}`。
 //!
 //! **範圍(M4-A)**:非-bunching 同構導覽已支援(M4-3);bunching 解可建可解,但**導覽穿過發牌**待 M4-3b。
@@ -121,6 +123,18 @@ pub enum Request {
     // 解庫(lib-build):build = 解 spot + 寫方案檔;lookup = 載方案檔成常駐 state(後續 navigate/strategy/values 重用)。
     Build { spot: SpotConfig, path: String },
     Lookup { path: String },
+    // 節點鎖定(study UI):lock = 導覽至 history 後鎖定該節點策略(row-major [action][hand],
+    // 每手欄正規化);unlock = 解除;resolve = 以鎖定重解(未鎖節點 fresh 歸零 + 重跑 CPU solve)。
+    Lock { history: Vec<usize>, strategy: Vec<f32> },
+    Unlock { history: Vec<usize> },
+    Resolve {
+        #[serde(default = "default_iters")]
+        iterations: u32,
+        #[serde(default)]
+        target_exploitability: f32,
+    },
+    /// GPU 記憶體預估(study UI 解算前提示):建樹(不解)→ 配置公式加總 + 裝置 free/total VRAM。
+    EstimateGpu { spot: SpotConfig },
 }
 
 /// study UI 友善的 spot 輸入(bet sizes 字串套用全街/雙方)。
@@ -209,6 +223,12 @@ pub struct NodeInfo {
     pub is_chance: bool,
     pub available_actions: Vec<ActionJson>,
     pub history: Vec<usize>,
+    /// 當前節點是否已鎖定(node locking)。
+    pub locked: bool,
+    /// 全樹鎖定節點總數(UI 顯示「以鎖定重解」徽章)。
+    pub locked_count: usize,
+    /// 當前節點鎖定手數(per-hand 部分鎖定;未鎖 = 0)。
+    pub locked_hands: usize,
 }
 
 #[derive(Debug, Serialize)]
@@ -238,7 +258,7 @@ pub struct ValuesResult {
 // 轉換 helper
 // ─────────────────────────────────────────────────────────────────────────────
 
-fn action_json(a: Action) -> ActionJson {
+pub(crate) fn action_json(a: Action) -> ActionJson {
     let (kind, amount, card) = match a {
         Action::None => ("none", None, None),
         Action::Fold => ("fold", None, None),
@@ -263,7 +283,7 @@ fn hands_json(game: &SlabGame, player: usize) -> Vec<HandJson> {
         .collect()
 }
 
-fn node_info(game: &SlabGame) -> NodeInfo {
+pub(crate) fn node_info(game: &SlabGame) -> NodeInfo {
     let board_idx = game.current_board();
     let board = board_idx
         .iter()
@@ -285,6 +305,9 @@ fn node_info(game: &SlabGame) -> NodeInfo {
         is_chance,
         available_actions,
         history: game.history().to_vec(),
+        locked: game.current_node_locked(),
+        locked_count: game.locked_node_count(),
+        locked_hands: game.current_node_locked_hand_count(),
     }
 }
 
@@ -292,9 +315,11 @@ fn node_info(game: &SlabGame) -> NodeInfo {
 // spot → 引擎
 // ─────────────────────────────────────────────────────────────────────────────
 
-pub(crate) fn build_game(spot: &SpotConfig) -> Result<SlabGame, String> {
-    let oop: Range = spot.oop_range.parse().map_err(|e| format!("OOP range: {e}"))?;
-    let ip: Range = spot.ip_range.parse().map_err(|e| format!("IP range: {e}"))?;
+/// spot → 牌面 + ActionTree(純下注樹,毫秒級;**不**建 SlabGame)。
+/// `build_game` 與 GPU 記憶體預估(`gpu_estimate`,免 34s 建樹)共用,確保兩者同一棵樹。
+pub(crate) fn spot_tree(
+    spot: &SpotConfig,
+) -> Result<(ActionTree, [Card; 3], Option<Card>, Option<Card>), String> {
     let flop = parse_flop(&spot.flop)?;
     let parse_opt = |o: &Option<String>| -> Result<Option<Card>, String> {
         match o {
@@ -304,7 +329,6 @@ pub(crate) fn build_game(spot: &SpotConfig) -> Result<SlabGame, String> {
     };
     let turn = parse_opt(&spot.turn)?;
     let river = parse_opt(&spot.river)?;
-    let card_config = CardConfig { range: [oop, ip], flop, turn, river };
 
     let initial_state = match spot.initial_state.to_lowercase().as_str() {
         "flop" => BoardState::Flop,
@@ -338,6 +362,14 @@ pub(crate) fn build_game(spot: &SpotConfig) -> Result<SlabGame, String> {
         merging_threshold: spot.merging_threshold,
     };
     let action_tree = ActionTree::new(tree_config).map_err(|e| format!("action tree: {e}"))?;
+    Ok((action_tree, flop, turn, river))
+}
+
+pub(crate) fn build_game(spot: &SpotConfig) -> Result<SlabGame, String> {
+    let oop: Range = spot.oop_range.parse().map_err(|e| format!("OOP range: {e}"))?;
+    let ip: Range = spot.ip_range.parse().map_err(|e| format!("IP range: {e}"))?;
+    let (action_tree, flop, turn, river) = spot_tree(spot)?;
+    let card_config = CardConfig { range: [oop, ip], flop, turn, river };
     let mut game = SlabGame::new(card_config, action_tree).map_err(|e| format!("game: {e}"))?;
     if spot.compression {
         game.set_compression(true);
@@ -445,6 +477,53 @@ pub fn handle(state: &mut Option<SlabGame>, req: Request) -> Result<serde_json::
                 "file_bytes": bytes.len(),
             }))
         }
+        // 節點鎖定:導覽至 history → 鎖定該節點策略(slab-cfr 驗證 + per-hand 正規化)→ 回 node info。
+        Request::Lock { history, strategy } => {
+            let game = state.as_mut().ok_or("尚未 solve(無常駐引擎)")?;
+            game.apply_history(&history);
+            game.lock_current_node_strategy(&strategy)?;
+            game.cache_normalized_weights();
+            serde_json::to_value(node_info(game)).map_err(|e| e.to_string())
+        }
+        Request::Unlock { history } => {
+            let game = state.as_mut().ok_or("尚未 solve(無常駐引擎)")?;
+            game.apply_history(&history);
+            game.unlock_current_node()?;
+            game.cache_normalized_weights();
+            serde_json::to_value(node_info(game)).map_err(|e| e.to_string())
+        }
+        // 以鎖定重解:未鎖節點 fresh 歸零 → 重跑 CPU solve(鎖定節點策略固定)。
+        Request::Resolve { iterations, target_exploitability } => {
+            let game = state.as_mut().ok_or("尚未 solve(無常駐引擎)")?;
+            game.reset_for_resolve()?;
+            let exploitability = game.solve(iterations, target_exploitability);
+            game.back_to_root();
+            let ev = game.current_ev();
+            let root_actions = game.available_actions().into_iter().map(action_json).collect();
+            let result = SolveResult {
+                exploitability,
+                num_oop_hands: game.num_private_hands(0),
+                num_ip_hands: game.num_private_hands(1),
+                game_value_oop: ev[0],
+                game_value_ip: ev[1],
+                root_actions,
+                memory_bytes: game.memory_usage(),
+            };
+            serde_json::to_value(result).map_err(|e| e.to_string())
+        }
+        // GPU 記憶體預估:ActionTree 分析式(毫秒級;**不**建 SlabGame —— 寬範圍 flop spot
+        // SlabGame::new 要 ~34s 配置數百萬節點儲存,會卡死單執行緒 HTTP 迴圈)。
+        Request::EstimateGpu { spot } => {
+            #[cfg(feature = "gpu")]
+            {
+                crate::gpu_estimate::estimate_spot(&spot)
+            }
+            #[cfg(not(feature = "gpu"))]
+            {
+                let _ = spot;
+                Err("此 build 無 GPU 後端(無法預估;請以 --features gpu 編譯)".into())
+            }
+        }
         // 解庫:載方案檔重建查表 game 成常駐 state(後續 navigate/strategy/values 重用,無需重解)。
         Request::Lookup { path } => {
             let bytes = std::fs::read(&path).map_err(|e| format!("讀方案檔 {path}: {e}"))?;
@@ -510,5 +589,52 @@ mod tests {
         let r: Request =
             serde_json::from_str(r#"{"cmd":"navigate","history":[0,1,2]}"#).unwrap();
         assert!(matches!(r, Request::Navigate { .. }));
+    }
+
+    #[test]
+    fn lock_requests_parse() {
+        let r: Request =
+            serde_json::from_str(r#"{"cmd":"lock","history":[1],"strategy":[0.5,0.5]}"#).unwrap();
+        assert!(matches!(r, Request::Lock { .. }));
+        let r: Request = serde_json::from_str(r#"{"cmd":"unlock","history":[]}"#).unwrap();
+        assert!(matches!(r, Request::Unlock { .. }));
+        // resolve:iterations/target 可省略(預設 1000 / 0.0)
+        let r: Request = serde_json::from_str(r#"{"cmd":"resolve"}"#).unwrap();
+        assert!(matches!(r, Request::Resolve { iterations: 1000, .. }));
+        let r: Request =
+            serde_json::from_str(r#"{"cmd":"resolve","iterations":50,"target_exploitability":0.5}"#)
+                .unwrap();
+        assert!(matches!(r, Request::Resolve { iterations: 50, .. }));
+    }
+
+    #[test]
+    fn estimate_gpu_request_parses() {
+        let r: Request = serde_json::from_str(
+            r#"{"cmd":"estimate_gpu","spot":{"oop_range":"AA","ip_range":"KK","flop":"Td9d6h","pot":100,"stack":900}}"#,
+        )
+        .unwrap();
+        assert!(matches!(r, Request::EstimateGpu { .. }));
+    }
+
+    // 預估 = 分項和、非零、free/total 欄存在(gpu build 才有 handle 實作)。
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn estimate_gpu_handle_sane() {
+        let spot: SpotConfig = serde_json::from_str(
+            r#"{"oop_range":"AA,KK","ip_range":"QQ,JJ","flop":"Td9d6h","turn":"Qc","river":"2c",
+                "pot":100,"stack":900,"initial_state":"river","bunching_fold_ranges":["AA"]}"#,
+        )
+        .unwrap();
+        let mut state = None;
+        let v = handle(&mut state, Request::EstimateGpu { spot }).unwrap();
+        let b = v["bytes"].as_u64().unwrap();
+        let sum: u64 = ["strategy_regrets", "scratch", "terminal_tables", "bunching", "other"]
+            .iter()
+            .map(|k| v["breakdown"][k].as_u64().unwrap())
+            .sum();
+        assert_eq!(b, sum, "bytes 應 = 分項和");
+        assert!(b > 0);
+        assert!(v["breakdown"]["bunching"].as_u64().unwrap() > 0, "帶 bunching → arena 投影非零");
+        assert!(v.get("free").is_some() && v.get("total").is_some());
     }
 }

@@ -38,3 +38,14 @@ extern "C" int slab_trivial_vector_add(const float* a, const float* b, float* ou
     cudaFree(dout);
     return err == cudaSuccess ? 0 : 2;
 }
+
+// 裝置記憶體查詢(study UI GPU 預估提示):free/total VRAM bytes。
+// 回傳 0=成功;非 0 = cudaError_t(如無裝置)。
+extern "C" int slab_cuda_mem_info(unsigned long long* free_b, unsigned long long* total_b) {
+    size_t f = 0, t = 0;
+    cudaError_t err = cudaMemGetInfo(&f, &t);
+    if (err != cudaSuccess) return (int)err;
+    *free_b = (unsigned long long)f;
+    *total_b = (unsigned long long)t;
+    return 0;
+}

@@ -139,6 +139,10 @@ struct GpuIsoTables {
 struct SlabRiverState {
     GpuNode* d_nodes;  uint32_t num_nodes;
     float* d_strategy; float* d_regrets; uint32_t strat_total_len;
+    // 節點鎖定(study UI lock/re-solve):strategy 同佈局;未鎖 (node,hand) = -1 哨兵、
+    // 鎖定手 = 鎖定分佈機率。nullptr(預設)= 無鎖 → 所有路徑逐位元同今碼。
+    // 批次(batch>1)時各 spot 共用同一鎖定表(resolve 恆單-spot;lib 批次不上鎖)。
+    float* d_locked;
     uint32_t h[2];
     int32_t  starting_pot; float num_combinations; uint32_t root_index;
     uint8_t*  d_private_cards[2];
@@ -263,6 +267,7 @@ extern "C" void slab_river_free(SlabRiverState* s) {
     cudaFree(s->d_nodes);
     cudaFree(s->d_strategy);
     cudaFree(s->d_regrets);
+    cudaFree(s->d_locked);
     for (int p = 0; p < 2; p++) {
         cudaFree(s->d_private_cards[p]);
         cudaFree(s->d_initial_weights[p]);
@@ -677,7 +682,7 @@ done:
 template <typename CF>   // 寬範圍 Part 3:CF ∈ {float,__half}(cfreach 儲存式;cf_ld/cf_st 進出 f32;CF=float 位元等同)
 __device__ inline void rcfr_down_node(
     uint32_t nid, uint32_t h, const GpuNode* nodes, CF* cfreach, uint32_t stride,
-    const float* regrets, uint32_t reg_stride, int pass_player)
+    const float* regrets, const float* locked, uint32_t reg_stride, int pass_player)
 {
     GpuNode nd = nodes[nid];
     if (nd.is_terminal) return;
@@ -693,10 +698,17 @@ __device__ inline void rcfr_down_node(
     }
     if (na == 1) { cf_st<CF>(cfreach, (size_t)cs * stride + h, my); return; }  // passthrough
     if ((nd.player & 3) != pass_player) {
-        float sig[RCFR_MAXA]; float denom = 0.0f; uint32_t off = nd.strat_offset;
-        for (uint32_t a = 0; a < na; a++) { float r = regrets[off + a * reg_stride + h]; r = r > 0.0f ? r : 0.0f; sig[a] = r; denom += r; }
-        if (denom > 0.0f) { for (uint32_t a = 0; a < na; a++) sig[a] /= denom; }
-        else { float u = 1.0f / (float)na; for (uint32_t a = 0; a < na; a++) sig[a] = u; }
+        float sig[RCFR_MAXA]; uint32_t off = nd.strat_offset;
+        // 節點鎖定:locked[off+h] ≥ 0 → 此 (node,hand) 鎖定 → σ = 鎖定分佈(已正規化機率,免 regret-match)。
+        //   locked==nullptr(無鎖,預設)→ 原路徑逐位元同。
+        if (locked && locked[(size_t)off + h] >= 0.0f) {
+            for (uint32_t a = 0; a < na; a++) sig[a] = locked[(size_t)off + a * reg_stride + h];
+        } else {
+            float denom = 0.0f;
+            for (uint32_t a = 0; a < na; a++) { float r = regrets[off + a * reg_stride + h]; r = r > 0.0f ? r : 0.0f; sig[a] = r; denom += r; }
+            if (denom > 0.0f) { for (uint32_t a = 0; a < na; a++) sig[a] /= denom; }
+            else { float u = 1.0f / (float)na; for (uint32_t a = 0; a < na; a++) sig[a] = u; }
+        }
         for (uint32_t a = 0; a < na; a++) cf_st<CF>(cfreach, (size_t)(cs + a) * stride + h, my * sig[a]);
     } else {
         for (uint32_t a = 0; a < na; a++) cf_st<CF>(cfreach, (size_t)(cs + a) * stride + h, my);  // hero:原樣
@@ -707,11 +719,11 @@ __device__ inline void rcfr_down_node(
 __device__ inline void rcfr_downsweep_hand(
     uint32_t h, const GpuNode* nodes, const uint32_t* topo, uint32_t num_nodes,
     uint32_t root_index, int pass_player, float* cfreach, uint32_t stride,
-    const float* regrets, uint32_t reg_stride, const float* iw_opp)
+    const float* regrets, const float* locked, uint32_t reg_stride, const float* iw_opp)
 {
     cfreach[(size_t)root_index * stride + h] = iw_opp[h];
     for (uint32_t ti = 0; ti < num_nodes; ti++)
-        rcfr_down_node(topo[ti], h, nodes, cfreach, stride, regrets, reg_stride, pass_player);
+        rcfr_down_node(topo[ti], h, nodes, cfreach, stride, regrets, locked, reg_stride, pass_player);
 }
 
 // terminal-reduce **單一終端 × 單一 hero 手位 t**(P2b:board-indexed,依 nd.river_card/turn_card 查 CSR)。
@@ -1354,8 +1366,8 @@ __device__ inline void rcfr_terminal_block(
 template <typename CF>   // 寬範圍 Part 3:cfv 儲存式(cf_ld/cf_st);regrets/strategy 仍 f32(DCFR+ 累加器不動)
 __device__ inline void rcfr_up_node(
     uint32_t nid, uint32_t h, const GpuNode* nodes, CF* cfv, uint32_t stride,
-    float* regrets, float* strategy, uint32_t reg_stride, float alpha, float beta, float gamma,
-    int pass_player, GpuIsoTables iso)
+    float* regrets, float* strategy, const float* locked, uint32_t reg_stride,
+    float alpha, float beta, float gamma, int pass_player, GpuIsoTables iso)
 {
     GpuNode nd = nodes[nid];
     if (nd.is_terminal) return;  // cfv 已由 terminal-reduce 填
@@ -1381,14 +1393,24 @@ __device__ inline void rcfr_up_node(
         uint32_t off = nd.strat_offset;
         float cv[RCFR_MAXA];
         for (uint32_t a = 0; a < na; a++) cv[a] = cf_ld<CF>(cfv, (size_t)(cs + a) * stride + h);
-        float sig[RCFR_MAXA]; float denom = 0.0f;
-        for (uint32_t a = 0; a < na; a++) { float r = regrets[off + a * reg_stride + h]; float rp = r > 0.0f ? r : 0.0f; sig[a] = rp; denom += rp; }
-        if (denom > 0.0f) { for (uint32_t a = 0; a < na; a++) sig[a] /= denom; }
-        else { float u = 1.0f / (float)na; for (uint32_t a = 0; a < na; a++) sig[a] = u; }
+        float sig[RCFR_MAXA];
+        // 節點鎖定:鎖定 (node,hand) → σ = 鎖定分佈、**跳過**累積策略/遺憾更新(凍結);
+        //   未鎖手照常 regret-match + DCFR+ 更新。locked==nullptr → 原路徑逐位元同。
+        bool h_locked = locked && locked[(size_t)off + h] >= 0.0f;
+        if (h_locked) {
+            for (uint32_t a = 0; a < na; a++) sig[a] = locked[(size_t)off + a * reg_stride + h];
+        } else {
+            float denom = 0.0f;
+            for (uint32_t a = 0; a < na; a++) { float r = regrets[off + a * reg_stride + h]; float rp = r > 0.0f ? r : 0.0f; sig[a] = rp; denom += rp; }
+            if (denom > 0.0f) { for (uint32_t a = 0; a < na; a++) sig[a] /= denom; }
+            else { float u = 1.0f / (float)na; for (uint32_t a = 0; a < na; a++) sig[a] = u; }
+        }
         float ncfv = 0.0f; for (uint32_t a = 0; a < na; a++) ncfv += sig[a] * cv[a];
         cf_st<CF>(cfv, (size_t)nid * stride + h, ncfv);
-        for (uint32_t a = 0; a < na; a++) { uint32_t idx = off + a * reg_stride + h; strategy[idx] = strategy[idx] * gamma + sig[a]; }
-        for (uint32_t a = 0; a < na; a++) { uint32_t idx = off + a * reg_stride + h; float c = regrets[idx]; float coef = (c >= 0.0f) ? alpha : beta; regrets[idx] = c * coef + cv[a] - ncfv; }
+        if (!h_locked) {
+            for (uint32_t a = 0; a < na; a++) { uint32_t idx = off + a * reg_stride + h; strategy[idx] = strategy[idx] * gamma + sig[a]; }
+            for (uint32_t a = 0; a < na; a++) { uint32_t idx = off + a * reg_stride + h; float c = regrets[idx]; float coef = (c >= 0.0f) ? alpha : beta; regrets[idx] = c * coef + cv[a] - ncfv; }
+        }
     } else {
         float s = 0.0f; for (uint32_t a = 0; a < na; a++) s += cf_ld<CF>(cfv, (size_t)(cs + a) * stride + h); cf_st<CF>(cfv, (size_t)nid * stride + h, s);
     }
@@ -1398,22 +1420,22 @@ __device__ inline void rcfr_up_node(
 __device__ inline void rcfr_upsweep_hand(
     uint32_t h, const GpuNode* nodes, const uint32_t* topo, uint32_t num_nodes,
     int pass_player, float* cfv, uint32_t stride, float* regrets, float* strategy,
-    uint32_t reg_stride, float alpha, float beta, float gamma, GpuIsoTables iso)
+    const float* locked, uint32_t reg_stride, float alpha, float beta, float gamma, GpuIsoTables iso)
 {
     for (int ti = (int)num_nodes - 1; ti >= 0; ti--)
-        rcfr_up_node(topo[ti], h, nodes, cfv, stride, regrets, strategy, reg_stride, alpha, beta, gamma, pass_player, iso);
+        rcfr_up_node(topo[ti], h, nodes, cfv, stride, regrets, strategy, locked, reg_stride, alpha, beta, gamma, pass_player, iso);
 }
 
 // 薄 kernel 包裝(per-launch S4 路徑)。
 __global__ void rcfr_downsweep(
     const GpuNode* nodes, const uint32_t* topo, uint32_t num_nodes, uint32_t root_index,
-    int pass_player, float* cfreach, uint32_t stride, const float* regrets,
+    int pass_player, float* cfreach, uint32_t stride, const float* regrets, const float* locked,
     const float* iw_opp, uint32_t H_opp)
 {
     uint32_t h = blockIdx.x * blockDim.x + threadIdx.x;
     if (h >= H_opp) return;
     // opp 節點 owner = 對手 → regret 行距 = H_opp。
-    rcfr_downsweep_hand(h, nodes, topo, num_nodes, root_index, pass_player, cfreach, stride, regrets, H_opp, iw_opp);
+    rcfr_downsweep_hand(h, nodes, topo, num_nodes, root_index, pass_player, cfreach, stride, regrets, locked, H_opp, iw_opp);
 }
 
 __global__ void rcfr_terminal(
@@ -1434,13 +1456,13 @@ __global__ void rcfr_terminal(
 __global__ void rcfr_upsweep(
     const GpuNode* nodes, const uint32_t* topo, uint32_t num_nodes,
     int pass_player, float* cfv, uint32_t stride,
-    float* regrets, float* strategy,
+    float* regrets, float* strategy, const float* locked,
     float alpha, float beta, float gamma, uint32_t H_hero, GpuIsoTables iso)
 {
     uint32_t h = blockIdx.x * blockDim.x + threadIdx.x;
     if (h >= H_hero) return;
     // hero 節點 owner = hero → regret/strategy 行距 = H_hero。
-    rcfr_upsweep_hand(h, nodes, topo, num_nodes, pass_player, cfv, stride, regrets, strategy, H_hero, alpha, beta, gamma, iso);
+    rcfr_upsweep_hand(h, nodes, topo, num_nodes, pass_player, cfv, stride, regrets, strategy, locked, H_hero, alpha, beta, gamma, iso);
 }
 
 // 跑完整一迭代(player 0 then 1;各趟 down→terminal→up;單一預設 stream 序列)。
@@ -1460,7 +1482,7 @@ extern "C" int slab_river_run_iteration(SlabRiverState* s, float alpha, float be
         int grid_opp  = (int)((H_opp  + block - 1) / block); if (grid_opp  < 1) grid_opp  = 1;
         int grid_hero = (int)((H_hero + block - 1) / block); if (grid_hero < 1) grid_hero = 1;
         rcfr_downsweep<<<grid_opp, block>>>(s->d_nodes, s->d_topo, s->num_nodes, s->root_index,
-            player, d_cfreach, stride, s->d_regrets, s->d_initial_weights[opp], H_opp);
+            player, d_cfreach, stride, s->d_regrets, s->d_locked, s->d_initial_weights[opp], H_opp);
         e = cudaGetLastError(); if (e) return (int)e;
         e = cudaMemset(d_cfv, 0, sizeof(float) * (size_t)s->num_nodes * stride); if (e) return (int)e;
         if (s->num_terminal > 0) {
@@ -1470,7 +1492,7 @@ extern "C" int slab_river_run_iteration(SlabRiverState* s, float alpha, float be
             e = cudaGetLastError(); if (e) return (int)e;
         }
         rcfr_upsweep<<<grid_hero, block>>>(s->d_nodes, s->d_topo, s->num_nodes,
-            player, d_cfv, stride, s->d_regrets, s->d_strategy,
+            player, d_cfv, stride, s->d_regrets, s->d_strategy, s->d_locked,
             alpha, beta, gamma, H_hero, make_iso_tables(s));
         e = cudaGetLastError(); if (e) return (int)e;
     }
@@ -1515,7 +1537,7 @@ __global__ void rcfr_persistent(
     const GpuNode* nodes, const uint32_t* topo, uint32_t num_nodes, uint32_t root_index,
     const uint32_t* term_ids, uint32_t num_terminal,
     float* cfreach, float* cfv, uint32_t stride,
-    float* regrets, float* strategy,
+    float* regrets, float* strategy, const float* locked,
     const float* iw0, const float* iw1, GpuTermTables tt, GpuIsoTables iso,
     const uint16_t* same0, const uint16_t* same1,
     uint32_t h0, uint32_t h1, int32_t starting_pot, float num_combinations,
@@ -1535,7 +1557,7 @@ __global__ void rcfr_persistent(
             const uint16_t* same_hand_hero = (player == 0) ? same0 : same1;
 
             for (uint32_t h = tid; h < H_opp; h += bd)
-                rcfr_downsweep_hand(h, nodes, topo, num_nodes, root_index, player, cfreach, stride, regrets, H_opp, iw_opp);
+                rcfr_downsweep_hand(h, nodes, topo, num_nodes, root_index, player, cfreach, stride, regrets, locked, H_opp, iw_opp);
             __syncthreads();
             for (size_t i = tid; i < cfv_total; i += bd) cfv[i] = 0.0f;
             __syncthreads();
@@ -1545,7 +1567,7 @@ __global__ void rcfr_persistent(
                     bunch_disabled(), 0u, 0u);  // 單-block 持久 = 決定性參照;bunching 僅 wave
             __syncthreads();
             for (uint32_t h = tid; h < H_hero; h += bd)
-                rcfr_upsweep_hand(h, nodes, topo, num_nodes, player, cfv, stride, regrets, strategy, H_hero, alpha, beta, gamma, iso);
+                rcfr_upsweep_hand(h, nodes, topo, num_nodes, player, cfv, stride, regrets, strategy, locked, H_hero, alpha, beta, gamma, iso);
             __syncthreads();
         }
     }
@@ -1565,7 +1587,7 @@ extern "C" int slab_river_run_persistent(SlabRiverState* s, const float* discoun
         s->d_nodes, s->d_topo, s->num_nodes, s->root_index,
         s->d_terminal_ids, s->num_terminal,
         (float*)s->d_cfreach, (float*)s->d_cfv, s->max_h,
-        s->d_regrets, s->d_strategy,
+        s->d_regrets, s->d_strategy, s->d_locked,
         s->d_initial_weights[0], s->d_initial_weights[1], make_term_tables(s), make_iso_tables(s),
         s->d_same_hand_index[0], s->d_same_hand_index[1],
         s->h[0], s->h[1], s->starting_pot, s->num_combinations,
@@ -1599,7 +1621,7 @@ __global__ void rcfr_persistent_wave(
     const uint32_t* term_ids, uint32_t num_terminal,
     const uint32_t* tile_start, const uint32_t* tile_count, uint32_t num_tiles,  // D:register-block tile 派工(bunching-only)
     CF* cfreach, CF* cfv, uint32_t stride,
-    float* regrets, float* strategy,
+    float* regrets, float* strategy, const float* locked,  // 節點鎖定(nullptr=無鎖;batch 共用,resolve 恆 B=1)
     const float* iw0, const float* iw1, GpuTermTables tt, GpuIsoTables iso, GpuBunchTables bt,
     const uint16_t* same0, const uint16_t* same1,
     uint32_t h0, uint32_t h1, int32_t starting_pot, float num_combinations,
@@ -1647,7 +1669,7 @@ __global__ void rcfr_persistent_wave(
                     uint32_t b = (uint32_t)(idx / cnt), rest = (uint32_t)(idx % cnt);
                     rcfr_down_node(topo[l0 + rest / H_opp], rest % H_opp, nodes,
                         cfreach + (size_t)b * spot_scratch, stride,
-                        regrets + (size_t)b * spot_strat, H_opp, player);
+                        regrets + (size_t)b * spot_strat, locked, H_opp, player);
                 }
                 grid.sync();
             }
@@ -1693,7 +1715,7 @@ __global__ void rcfr_persistent_wave(
                     rcfr_up_node(topo[l0 + rest / H_hero], rest % H_hero, nodes,
                         cfv + (size_t)b * spot_scratch, stride,
                         regrets + (size_t)b * spot_strat, strategy + (size_t)b * spot_strat,
-                        H_hero, alpha, beta, gamma, player, iso);
+                        locked, H_hero, alpha, beta, gamma, player, iso);
                 }
                 grid.sync();
             }
@@ -1753,7 +1775,7 @@ static int run_wave_impl(SlabRiverState* s, const float* discount, uint32_t n_it
         (void*)&s->d_terminal_ids, (void*)&s->num_terminal,
         (void*)&s->d_tile_start, (void*)&s->d_tile_count, (void*)&s->num_tiles,  // D:register-block tile 派工
         (void*)&s->d_cfreach, (void*)&s->d_cfv, (void*)&stride,
-        (void*)&s->d_regrets, (void*)&s->d_strategy,
+        (void*)&s->d_regrets, (void*)&s->d_strategy, (void*)&s->d_locked,
         (void*)&s->d_initial_weights[0], (void*)&s->d_initial_weights[1], (void*)&tt, (void*)&iso, (void*)&bt,
         (void*)&s->d_same_hand_index[0], (void*)&s->d_same_hand_index[1],
         (void*)&s->h[0], (void*)&s->h[1], (void*)&s->starting_pot, (void*)&s->num_combinations,
@@ -1772,6 +1794,22 @@ static int run_wave_impl(SlabRiverState* s, const float* discount, uint32_t n_it
 extern "C" int slab_river_run_persistent_wave(SlabRiverState* s, const float* discount, uint32_t n_iters)
 {
     return run_wave_impl(s, discount, n_iters, 7u);  // 全相(正常解)
+}
+
+// 節點鎖定(study UI lock/re-solve):上傳鎖定策略表(strategy 同佈局,len 須 = strat_total_len;
+//   未鎖 (node,hand) = -1 哨兵、鎖定手 = 鎖定分佈機率)。locked==nullptr → 清除(回無鎖路徑)。
+//   錯誤碼:997=null state、996=len 不符。
+extern "C" int slab_river_upload_locked(SlabRiverState* s, const float* locked, uint32_t len)
+{
+    if (!s) return 997;
+    if (s->d_locked) { cudaFree(s->d_locked); s->d_locked = nullptr; }
+    if (!locked) return 0;
+    if (len != s->strat_total_len) return 996;
+    cudaError_t e = cudaMalloc(&s->d_locked, sizeof(float) * (size_t)len);
+    if (e) { s->d_locked = nullptr; return (int)e; }
+    e = cudaMemcpy(s->d_locked, locked, sizeof(float) * (size_t)len, cudaMemcpyHostToDevice);
+    if (e) { cudaFree(s->d_locked); s->d_locked = nullptr; return (int)e; }
+    return 0;
 }
 
 // P4-B1 診斷:phase 遮罩計時(跳某相工作但保留所有 grid.sync)→ 量各相耗時佔比。結果非正確解。

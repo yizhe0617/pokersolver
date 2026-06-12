@@ -340,6 +340,38 @@ pub(crate) struct EvalData<'a> {
     pub iso_card_river: &'a [Vec<u8>; 4],
     /// river-deal chance:`[turn 花色][被消去花色]` → 互換清單。
     pub iso_swap_river: &'a [[SwapList; 4]; 4],
+    // ── 節點鎖定(node locking;study UI)─────────────────────────────────────
+    /// 鎖定節點旗標(`[node_idx]`;= `SlabGame.locked_nodes`)。**空 = 無鎖定**(預設)→
+    /// 鎖定檢查 `!locked.is_empty() && locked[idx]` 恆 false,所有路徑逐位元不變。
+    /// 鎖定節點:solve 以 `node.strategy` 內鎖定分佈為**鎖定手**的當前策略(覆寫 regret-matching)、
+    /// 跳過該手遺憾/累積更新;best_cfv 英雄側鎖定手改鎖定策略加權(不可偏離)。
+    pub locked: &'a [bool],
+    /// per-hand 部分鎖定 mask(= `SlabGame.locked_hand_masks`;`node_idx → [bool;num_hands]`,
+    /// true=鎖定)。鎖定節點查無 mask = 全節點鎖定。
+    pub locked_masks: &'a std::collections::BTreeMap<usize, Vec<bool>>,
+}
+
+/// 鎖定覆寫(部分鎖定):把 `strat`(當前策略,row-major `[action][hand]`)中**鎖定手**的欄
+/// 覆寫為累積儲存(=鎖定分佈)的 per-hand 正規化值;`mask=None` = 全節點鎖定(全部覆寫)。
+/// 未鎖手保留傳入的 regret-matching 結果(繼續訓練)。
+fn overwrite_locked_columns(
+    strat: &mut [f32],
+    node: &SlabNode,
+    num_actions: usize,
+    compression: bool,
+    mask: Option<&[bool]>,
+) {
+    let mut lockbuf = Vec::new();
+    let mut lockden = Vec::new();
+    avg_strategy_into(&mut lockbuf, &mut lockden, node, num_actions, compression);
+    let nh = strat.len() / num_actions;
+    for h in 0..nh {
+        if mask.is_none_or(|m| m[h]) {
+            for a in 0..num_actions {
+                strat[a * nh + h] = lockbuf[a * nh + h];
+            }
+        }
+    }
 }
 
 /// 在 `result` 寫入終端節點對 `player` 的 CFV(river,無 rake)。
@@ -622,6 +654,12 @@ fn solve_recursive(
             );
         }
 
+        // 節點鎖定:鎖定手的當前策略 = 鎖定分佈(`node.strategy` 內鎖定值,per-hand 正規化讀出),
+        // 覆寫 regret-matching;未鎖手(部分鎖定)保留 regret-matching 繼續訓練。
+        // `d.locked` 空(預設)→ 此分支恆 false,原路徑逐位元不變。
+        let locked = !d.locked.is_empty() && d.locked[node_idx];
+        let lock_mask: Option<&[bool]> =
+            if locked { d.locked_masks.get(&node_idx).map(|v| v.as_slice()) } else { None };
         // 策略 = regret-matching(寫進 frame.strat);壓縮模式讀 i16 regrets_c(scale 抵銷)。
         if d.compression {
             regret_matching_compressed_into(
@@ -638,6 +676,15 @@ fn solve_recursive(
                 num_actions,
             );
         }
+        if locked {
+            overwrite_locked_columns(
+                &mut frame.strat,
+                &arena[node_idx],
+                num_actions,
+                d.compression,
+                lock_mask,
+            );
+        }
         // node CFV = Σ_a σ[a]·cfv[a](共用:frame.strat/cfv 皆 f32)
         for h in 0..num_hands {
             let mut s = 0.0f32;
@@ -647,7 +694,39 @@ fn solve_recursive(
             result[h] = s;
         }
 
-        if d.compression {
+        if locked {
+            // 鎖定節點:鎖定手凍結(累積儲存恆=鎖定分佈);**未鎖手**(部分鎖定 mask)照常
+            // DCFR+ 更新(per-element 合併:cum·(α|β)+cfv−nodeCFV 與「先全元素再扣列」逐元素等價)。
+            // mask=None(全節點鎖定)→ 全凍結。鎖定僅非壓縮(lock API 拒壓縮)。
+            if let Some(mask) = lock_mask {
+                if !d.compression {
+                    let gamma = params.gamma_t;
+                    {
+                        let cum = arena[node_idx].strategy.as_mut_slice();
+                        for a in 0..num_actions {
+                            let base = a * num_hands;
+                            for h in 0..num_hands {
+                                if !mask[h] {
+                                    cum[base + h] = cum[base + h] * gamma + frame.strat[base + h];
+                                }
+                            }
+                        }
+                    }
+                    let (alpha, beta) = (params.alpha_t, params.beta_t);
+                    let cum = arena[node_idx].regrets.as_mut_slice();
+                    for a in 0..num_actions {
+                        let base = a * num_hands;
+                        for h in 0..num_hands {
+                            if !mask[h] {
+                                let i = base + h;
+                                let coef = if cum[i] >= 0.0 { alpha } else { beta };
+                                cum[i] = cum[i] * coef + frame.cfv[i] - result[h];
+                            }
+                        }
+                    }
+                }
+            }
+        } else if d.compression {
             // ── 壓縮 DCFR+ 更新(📌 oracle solver.rs:255-299;block-FP per-node scale)──
             // 累積策略:frame.strat += γ·decode(strategy_c);再 encode_unsigned 回 strategy_c。
             // (frame.strat 此刻 = 本迭代 σ;decode 用「上一迭代的 scale」)
@@ -716,6 +795,8 @@ fn solve_recursive(
     } else {
         // 對手節點(📌 solver.rs:320-355):策略乘進 reach(frame.strat),遞迴後加總。
         // 對手節點不更新累積量,只讀 regrets 算當前策略 → 壓縮模式讀 i16 regrets_c。
+        // 節點鎖定:鎖定手以鎖定分佈為當前策略(覆寫);未鎖手保留 regret-matching。
+        let locked = !d.locked.is_empty() && d.locked[node_idx];
         if d.compression {
             regret_matching_compressed_into(
                 &mut frame.strat,
@@ -729,6 +810,15 @@ fn solve_recursive(
                 &mut frame.denom,
                 arena[node_idx].regrets(),
                 num_actions,
+            );
+        }
+        if locked {
+            overwrite_locked_columns(
+                &mut frame.strat,
+                &arena[node_idx],
+                num_actions,
+                d.compression,
+                d.locked_masks.get(&node_idx).map(|v| v.as_slice()),
             );
         }
         let row_size = cfreach.len();
@@ -837,15 +927,47 @@ fn best_cfv_recursive(
                 tail,
             );
         }
-        for h in 0..num_hands {
-            let mut m = frame.cfv[h]; // a=0
-            for a in 1..num_actions {
-                let v = frame.cfv[a * num_hands + h];
-                if v > m {
-                    m = v;
+        // 節點鎖定:英雄**鎖定手**在此節點不可偏離(鎖定 = 強制行為)→ 以鎖定分佈加權;
+        // 未鎖手(部分鎖定)仍取 max(可自由 best-response)。子樹內(未鎖定處)亦自由。
+        // `d.locked` 空 → 原 max 路徑逐位元不變。
+        if !d.locked.is_empty() && d.locked[node_idx] {
+            let mask = d.locked_masks.get(&node_idx).map(|v| v.as_slice());
+            avg_strategy_into(
+                &mut frame.strat,
+                &mut frame.denom,
+                &arena[node_idx],
+                num_actions,
+                d.compression,
+            );
+            for h in 0..num_hands {
+                if mask.is_none_or(|m| m[h]) {
+                    let mut s = 0.0f32;
+                    for a in 0..num_actions {
+                        s += frame.strat[a * num_hands + h] * frame.cfv[a * num_hands + h];
+                    }
+                    result[h] = s;
+                } else {
+                    let mut m = frame.cfv[h]; // a=0
+                    for a in 1..num_actions {
+                        let v = frame.cfv[a * num_hands + h];
+                        if v > m {
+                            m = v;
+                        }
+                    }
+                    result[h] = m;
                 }
             }
-            result[h] = m;
+        } else {
+            for h in 0..num_hands {
+                let mut m = frame.cfv[h]; // a=0
+                for a in 1..num_actions {
+                    let v = frame.cfv[a * num_hands + h];
+                    if v > m {
+                        m = v;
+                    }
+                }
+                result[h] = m;
+            }
         }
     } else {
         // 對手節點:用**平均策略**乘進 reach(frame.strat),遞迴後加總(📌 utility.rs:678-719)
@@ -1141,6 +1263,8 @@ impl crate::game::SlabGame {
                 iso_ref_river: &self.isomorphism_ref_river,
                 iso_card_river: &self.isomorphism_card_river,
                 iso_swap_river: &self.isomorphism_swap_river,
+                locked: &self.locked_nodes,
+                locked_masks: &self.locked_hand_masks,
             };
             let cfreach = &self.initial_weights[player ^ 1];
             let root = self.root_index;
@@ -1199,6 +1323,8 @@ impl crate::game::SlabGame {
                 iso_ref_river: &self.isomorphism_ref_river,
                 iso_card_river: &self.isomorphism_card_river,
                 iso_swap_river: &self.isomorphism_swap_river,
+                locked: &self.locked_nodes,
+                locked_masks: &self.locked_hand_masks,
             };
             let cfreach = &self.initial_weights[player ^ 1];
             let num_hands = self.private_cards[player].len();
@@ -1279,6 +1405,63 @@ impl crate::game::SlabGame {
             off += len;
         }
         assert_eq!(off, blob.len(), "load_strategy_blob:blob 長度 {} 須 = strat_total_len {off}(spot 結構須相同)", blob.len());
+    }
+
+    /// **GPU 鎖定**:鎖定策略 blob([`strategy_blob`](Self::strategy_blob) **同佈局**;
+    /// **未鎖定 (node,hand) = `-1.0` 哨兵**,鎖定手 = 鎖定分佈機率〔儲存內已 per-hand 正規化〕)。
+    /// 全樹無鎖 → `None`(GPU 走原路徑,零開銷)。**僅非壓縮**。
+    pub fn locked_strategy_blob(&self) -> Option<Vec<f32>> {
+        if !self.locked_nodes.iter().any(|&b| b) {
+            return None;
+        }
+        assert!(!self.compression_enabled, "locked_strategy_blob:鎖定僅非壓縮");
+        let mut out = Vec::new();
+        for (idx, n) in self.node_arena.iter().enumerate() {
+            if n.is_terminal() || n.is_chance() {
+                continue;
+            }
+            let len = n.strategy().len();
+            let start = out.len();
+            if !self.locked_nodes.get(idx).copied().unwrap_or(false) {
+                out.resize(start + len, -1.0);
+                continue;
+            }
+            out.extend_from_slice(n.strategy());
+            if let Some(mask) = self.locked_hand_masks.get(&idx) {
+                let na = n.num_actions;
+                let nh = len / na;
+                for h in 0..nh {
+                    if !mask[h] {
+                        for a in 0..na {
+                            out[start + a * nh + h] = -1.0;
+                        }
+                    }
+                }
+            }
+        }
+        Some(out)
+    }
+
+    /// **GPU 鎖定**:把鎖定手欄的鎖定分佈**重新寫回**儲存(GPU 解算後 `load_strategy_blob`
+    /// 會以 GPU 累積值覆寫全部欄;GPU kernel 對鎖定手不累積 → 該欄為 0 → 需以鎖定值回填,
+    /// 讓讀取端 per-hand 正規化後恆 = 鎖定分佈)。`locked_blob` = 解前的 [`locked_strategy_blob`](Self::locked_strategy_blob)。
+    pub fn restore_locked_columns(&mut self, locked_blob: &[f32]) {
+        let mut off = 0usize;
+        for n in &self.node_arena {
+            if n.is_terminal() || n.is_chance() {
+                continue;
+            }
+            let len = n.strategy().len();
+            let dst = n.strategy.as_mut_slice();
+            for i in 0..len {
+                let lv = locked_blob[off + i];
+                if lv >= 0.0 {
+                    dst[i] = lv;
+                }
+            }
+            off += len;
+        }
+        assert_eq!(off, locked_blob.len(), "restore_locked_columns:blob 長度不符");
     }
 
     /// **解庫(int16 壓縮)**:全決策節點的**正規化平均策略**串成 flat blob(與 [`strategy_blob`] **同佈局**:
@@ -1711,6 +1894,149 @@ impl crate::game::SlabGame {
         self.total_bet_amount
     }
 
+    // ─────────────────────────────────────────────────────────────────────
+    // 節點鎖定(node locking;study UI「鎖定重解」,PioSolver-style)
+    // 鎖定值直接寫入 `node.strategy` 累積儲存 → 所有讀取路徑(strategy()/finalize/EV/
+    // best-response)經 per-hand 正規化讀出,自動看到鎖定分佈,無需額外分支。
+    // ─────────────────────────────────────────────────────────────────────
+
+    /// 鎖定**當前導覽節點**的策略為 `strategy`(row-major `[action][hand]`;每手欄將被正規化)。
+    /// **per-hand 部分鎖定**:每手欄總和為 0 的手 = **不鎖**(繼續訓練;postflop-solver 語意);
+    /// 總和 > 0 的手鎖定 — solve / 重解時該手策略固定、不參與遺憾/累積更新,exploitability 的
+    /// best-response 亦不可在該手偏離(鎖定 = 強制行為)。重解流程:鎖定 →
+    /// [`reset_for_resolve`](Self::reset_for_resolve) → [`solve`](Self::solve)。
+    /// **限制**:非壓縮模式;當前節點須為玩家決策節點;至少需鎖定一手。
+    pub fn lock_current_node_strategy(&mut self, strategy: &[f32]) -> Result<(), String> {
+        if self.compression_enabled {
+            return Err("節點鎖定僅支援非壓縮模式".into());
+        }
+        let cur = self.current_node_idx();
+        let node = &self.node_arena[cur];
+        if node.is_terminal() || node.is_chance() {
+            return Err("終端 / 機會節點不可鎖定".into());
+        }
+        let player = node.player();
+        let num_actions = node.num_actions;
+        let num_hands = self.private_cards[player].len();
+        let expected = num_actions * num_hands;
+        if strategy.len() != expected {
+            return Err(format!(
+                "鎖定策略長度 {} ≠ num_actions×num_hands = {num_actions}×{num_hands} = {expected}",
+                strategy.len()
+            ));
+        }
+        if strategy.iter().any(|&x| x < 0.0 || !x.is_finite()) {
+            return Err("鎖定策略含負值或非有限值".into());
+        }
+        let mut normalized = vec![0.0f32; expected];
+        let mut mask = vec![false; num_hands];
+        let mut any = false;
+        for h in 0..num_hands {
+            let sum: f32 = (0..num_actions).map(|a| strategy[a * num_hands + h]).sum();
+            if sum <= 0.0 {
+                continue; // 零欄 = 該手不鎖(部分鎖定)
+            }
+            mask[h] = true;
+            any = true;
+            for a in 0..num_actions {
+                normalized[a * num_hands + h] = strategy[a * num_hands + h] / sum;
+            }
+        }
+        if !any {
+            return Err("鎖定策略全為 0(至少需鎖定一手;零欄 = 該手不鎖)".into());
+        }
+        // 只覆寫**鎖定手**的欄(未鎖手保留現有累積策略,讀取端 avg 仍正確)
+        {
+            let cum = self.node_arena[cur].strategy.as_mut_slice();
+            for h in 0..num_hands {
+                if mask[h] {
+                    for a in 0..num_actions {
+                        cum[a * num_hands + h] = normalized[a * num_hands + h];
+                    }
+                }
+            }
+        }
+        if self.locked_nodes.is_empty() {
+            self.locked_nodes = vec![false; self.node_arena.len()];
+        }
+        self.locked_nodes[cur] = true;
+        self.locked_hand_masks.insert(cur, mask);
+        Ok(())
+    }
+
+    /// 解除當前導覽節點的鎖定。策略儲存保留鎖定分佈(之後 solve 自此繼續累積);
+    /// 重解前 [`reset_for_resolve`](Self::reset_for_resolve) 會將其與遺憾一併歸零重訓。
+    pub fn unlock_current_node(&mut self) -> Result<(), String> {
+        let cur = self.current_node_idx();
+        if self.locked_nodes.get(cur).copied() != Some(true) {
+            return Err("當前節點未鎖定".into());
+        }
+        self.locked_nodes[cur] = false;
+        self.locked_hand_masks.remove(&cur);
+        Ok(())
+    }
+
+    /// 當前導覽節點的**鎖定手數**(未鎖定 = 0;鎖定但無 mask〔手動構造〕= 全部手)。
+    pub fn current_node_locked_hand_count(&self) -> usize {
+        let cur = self.current_node_idx();
+        if !self.locked_nodes.get(cur).copied().unwrap_or(false) {
+            return 0;
+        }
+        match self.locked_hand_masks.get(&cur) {
+            Some(m) => m.iter().filter(|&&b| b).count(),
+            None => {
+                let p = self.node_arena[cur].player();
+                self.private_cards[p].len()
+            }
+        }
+    }
+
+    /// 當前導覽節點是否已鎖定。
+    pub fn current_node_locked(&self) -> bool {
+        self.locked_nodes.get(self.current_node_idx()).copied().unwrap_or(false)
+    }
+
+    /// 鎖定節點總數。
+    pub fn locked_node_count(&self) -> usize {
+        self.locked_nodes.iter().filter(|&&b| b).count()
+    }
+
+    /// **鎖定重解**前置:所有**未鎖定**決策節點的累積策略 / 遺憾歸零(fresh re-solve),
+    /// 鎖定節點保留鎖定分佈;`is_solved=false` 使重解後 `finalize` 重算 CFV 快取。
+    /// 之後呼叫 [`solve`](Self::solve) 即為「以鎖定重解」。v1 僅非壓縮模式。
+    pub fn reset_for_resolve(&mut self) -> Result<(), String> {
+        if self.compression_enabled {
+            return Err("鎖定重解僅支援非壓縮模式".into());
+        }
+        for (idx, node) in self.node_arena.iter().enumerate() {
+            if node.is_terminal() || node.is_chance() {
+                continue;
+            }
+            if self.locked_nodes.get(idx).copied().unwrap_or(false) {
+                // 鎖定節點:鎖定手欄保留鎖定分佈;**未鎖手欄**(部分鎖定)歸零 fresh 重訓;
+                // 遺憾全歸零(鎖定手遺憾不被讀、未鎖手 fresh)。mask 無(全鎖)→ 策略全保留。
+                node.regrets.as_mut_slice().fill(0.0);
+                if let Some(mask) = self.locked_hand_masks.get(&idx) {
+                    let na = node.num_actions;
+                    let nh = mask.len();
+                    let cum = node.strategy.as_mut_slice();
+                    for h in 0..nh {
+                        if !mask[h] {
+                            for a in 0..na {
+                                cum[a * nh + h] = 0.0;
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            node.strategy.as_mut_slice().fill(0.0);
+            node.regrets.as_mut_slice().fill(0.0);
+        }
+        self.is_solved = false;
+        Ok(())
+    }
+
     /// `player` 在根節點的**每手 CFV**(現行平均策略;EV per hand,單位=籌碼)。
     /// 📌 對應 compute_current_ev 的 per-hand 向量(未對 reach 加權)。`save=false` 不寫節點。
     pub fn expected_value_per_hand(&mut self, player: usize) -> Vec<f32> {
@@ -1744,6 +2070,8 @@ impl crate::game::SlabGame {
             iso_ref_river: &self.isomorphism_ref_river,
             iso_card_river: &self.isomorphism_card_river,
             iso_swap_river: &self.isomorphism_swap_river,
+            locked: &self.locked_nodes,
+            locked_masks: &self.locked_hand_masks,
         };
         let cfreach = &self.initial_weights[player ^ 1];
         let root = self.root_index;
@@ -1803,6 +2131,8 @@ impl crate::game::SlabGame {
             iso_ref_river: &self.isomorphism_ref_river,
             iso_card_river: &self.isomorphism_card_river,
             iso_swap_river: &self.isomorphism_swap_river,
+            locked: &self.locked_nodes,
+            locked_masks: &self.locked_hand_masks,
         }
     }
 
@@ -1983,6 +2313,8 @@ impl crate::game::SlabGame {
                 iso_ref_river: &self.isomorphism_ref_river,
                 iso_card_river: &self.isomorphism_card_river,
                 iso_swap_river: &self.isomorphism_swap_river,
+                locked: &self.locked_nodes,
+                locked_masks: &self.locked_hand_masks,
             };
             let cfreach = &self.initial_weights[player ^ 1];
             let root = self.root_index;
