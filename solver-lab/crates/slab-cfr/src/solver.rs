@@ -685,13 +685,16 @@ fn solve_recursive(
                 lock_mask,
             );
         }
-        // node CFV = Σ_a σ[a]·cfv[a](共用:frame.strat/cfv 皆 f32)
-        for h in 0..num_hands {
-            let mut s = 0.0f32;
-            for a in 0..num_actions {
-                s += frame.strat[a * num_hands + h] * frame.cfv[a * num_hands + h];
-            }
-            result[h] = s;
+        // node CFV = Σ_a σ[a]·cfv[a]。重排 a-outer/h-inner + 切等長子片(消 bounds-check)→ hand 維度
+        // 連續 → LLVM 自動向量化。Rust 不融 FMA → 出 vmulps+vaddps(每 lane 與純量逐位元同);單一
+        // result[h] 的 a 加總序(0.0→a0→a1…)不變 → **逐位元等價**(oracle gate 把關)。
+        let res = &mut result[..num_hands];
+        res.fill(0.0);
+        for a in 0..num_actions {
+            let base = a * num_hands;
+            let strat = &frame.strat[base..base + num_hands];
+            let cfv = &frame.cfv[base..base + num_hands];
+            res.iter_mut().zip(strat).zip(cfv).for_each(|((r, &s), &c)| *r += s * c);
         }
 
         if locked {
@@ -844,13 +847,13 @@ fn solve_recursive(
                 tail,
             );
         }
-        // result[h] = Σ_a cfv[a][h](📌 solver.rs:351-354)
-        for h in 0..num_hands {
-            let mut s = 0.0f32;
-            for a in 0..num_actions {
-                s += frame.cfv[a * num_hands + h];
-            }
-            result[h] = s;
+        // result[h] = Σ_a cfv[a][h](📌 solver.rs:351-354)。同上重排 a-outer/h-inner + 等長子片 →
+        // 向量化 vaddps(無乘法 → 必然非 FMA);單一 result[h] 的 a 加總序不變 → **逐位元等價**。
+        let res = &mut result[..num_hands];
+        res.fill(0.0);
+        for a in 0..num_actions {
+            let cfv = &frame.cfv[a * num_hands..a * num_hands + num_hands];
+            res.iter_mut().zip(cfv).for_each(|(r, &c)| *r += c);
         }
     }
 }
@@ -958,15 +961,17 @@ fn best_cfv_recursive(
                 }
             }
         } else {
-            for h in 0..num_hands {
-                let mut m = frame.cfv[h]; // a=0
-                for a in 1..num_actions {
-                    let v = frame.cfv[a * num_hands + h];
-                    if v > m {
-                        m = v;
+            // a-outer/h-inner + 等長子片(連續 streaming 取代 column-major stride);max fold 的 a 序
+            // (a0→a1…)與 `>` 嚴格比較不變(平手保留較早 a)→ **逐位元等價**。
+            let res = &mut result[..num_hands];
+            res.copy_from_slice(&frame.cfv[..num_hands]); // a=0
+            for a in 1..num_actions {
+                let cfv = &frame.cfv[a * num_hands..a * num_hands + num_hands];
+                for (r, &v) in res.iter_mut().zip(cfv) {
+                    if v > *r {
+                        *r = v;
                     }
                 }
-                result[h] = m;
             }
         }
     } else {
@@ -998,12 +1003,12 @@ fn best_cfv_recursive(
                 tail,
             );
         }
-        for h in 0..num_hands {
-            let mut s = 0.0f32;
-            for a in 0..num_actions {
-                s += frame.cfv[a * num_hands + h];
-            }
-            result[h] = s;
+        // a-outer/h-inner + 等長子片;Σ_a cfv 的 a 加總序不變 → 逐位元等價(同 solve_recursive 對手)。
+        let res = &mut result[..num_hands];
+        res.fill(0.0);
+        for a in 0..num_actions {
+            let cfv = &frame.cfv[a * num_hands..a * num_hands + num_hands];
+            res.iter_mut().zip(cfv).for_each(|(r, &c)| *r += c);
         }
     }
 }
@@ -1134,12 +1139,14 @@ fn cfvalue_recursive(
             num_actions,
             d.compression,
         );
-        for h in 0..num_hands {
-            let mut s = 0.0f32;
-            for a in 0..num_actions {
-                s += frame.strat[a * num_hands + h] * frame.cfv[a * num_hands + h];
-            }
-            result[h] = s;
+        // a-outer/h-inner + 等長子片;Σ_a σ·cfv 的 a 加總序不變 + Rust 不融 FMA → **逐位元等價**。
+        let res = &mut result[..num_hands];
+        res.fill(0.0);
+        for a in 0..num_actions {
+            let base = a * num_hands;
+            let strat = &frame.strat[base..base + num_hands];
+            let cfv = &frame.cfv[base..base + num_hands];
+            res.iter_mut().zip(strat).zip(cfv).for_each(|((r, &s), &c)| *r += s * c);
         }
         // 存各動作 CFV(M4 查詢;僅在 allocate 過 cfvalues 時)。📌 utility.rs:489-497
         // 陷阱⑦:cfvalues 是 finalize-only(此處 save=true 僅 finalize 呼叫),非逐迭代。
@@ -1187,12 +1194,12 @@ fn cfvalue_recursive(
                 tail,
             );
         }
-        for h in 0..num_hands {
-            let mut s = 0.0f32;
-            for a in 0..num_actions {
-                s += frame.cfv[a * num_hands + h];
-            }
-            result[h] = s;
+        // a-outer/h-inner + 等長子片;Σ_a cfv 的 a 加總序不變 → 逐位元等價(同 solve_recursive 對手)。
+        let res = &mut result[..num_hands];
+        res.fill(0.0);
+        for a in 0..num_actions {
+            let cfv = &frame.cfv[a * num_hands..a * num_hands + num_hands];
+            res.iter_mut().zip(cfv).for_each(|(r, &c)| *r += c);
         }
     }
 
