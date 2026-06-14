@@ -30,4 +30,5 @@
 
 - ✅ **M4-B 風格交付**:mockup + style-spec + 交接文件齊備(frontend-design 技能產出,預覽驗證無 console 錯誤)。
 - ✅ **真前端交付(2026-06-12)**:`solver-lab/ui/` + `slab serve`(vanilla,token 對齊 style-spec;座位圖選位、52 牌 picker、13×13 三檢視、runout 選牌、**節點鎖定/重解**、preflop 9 人桌分頁)。e2e 瀏覽器驗證 + sonnet 審查團 6 項確認問題全修。詳見 [slab-cli.md §study UI 前端](./slab-cli.md) 與 README changelog 2026-06-12。
+- ✅ **code-review 健壯化(2026-06-14)**:`ui/app.js` 修 ① **`withNav` 導覽序列化**(`navigate`/`strategy`/`values` 共用伺服端游標 → 所有移動游標的入口〔`gotoHistory`、樹節點展開〕排隊執行,`navGen` 仍讓被取代的舊導覽放棄;杜絕「A 的 node 配 B 的 strategy」競態;prefix 迴圈**不可改 Promise.all**〔並行 fetchMeta 會交錯游標〕)、② **GPU OOM 守門**:估算未就緒(改 spot 後 700ms debounce 視窗 `S.gpuEst=null`)按解算先補同步預估、`free` 改 `!= null` 判定(0=滿載仍警告)、③ **lock editor 全 0% 滑桿** → 拒絕(不寫 `1/na` 均勻鎖,守零欄=解鎖語義)、④ **`cellClick` lock-edit** 改 `data-lab` 定點 class toggle(免重建 169 cell)。詳見 README changelog 2026-06-14。
 - ⬜(可選)Tauri 桌面包裝:現行為 localhost 網頁;若要桌面 app 可再以 Tauri 包 `slab serve` + webview。

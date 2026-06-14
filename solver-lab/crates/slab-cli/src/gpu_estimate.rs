@@ -43,6 +43,14 @@ fn class_fanout(board: &[Card]) -> u64 {
 }
 
 /// 範圍是否花色對稱(同構適用前提):任一花色對換下逐 combo 權重不變(對換生成 S4 全群)。
+///
+/// ⚠️ **刻意用 `board_mask=0`(整副牌、含撞板 combo),勿改成 board-filtered**:
+/// 這裡要的是「折同構是否成立」的**充分**條件,而非剛好條件。class_fanout 只折
+/// board 簽章相同的花色(其置換 ⊆ board 的穩定子群 Stab(B))。若 R 在**全 S4** 下不變,
+/// 則對任一 π∈Stab(B),扣板後的有效範圍 R|_B 仍在 π 下不變(R 不變 ⇒ 子集 R∩{不撞板} 不變,
+/// 因 π(B)=B ⇒ {不撞板} 為 π 不變集)→ 折同構必然合法 ⇒ **預估不會低估**。
+/// 用 `board_mask=0` 只會讓判定**更嚴**(多了撞板 combo 的對稱約束):最壞是 false-negative
+/// (本可折卻判不對稱 → 用 49 全支數 → **高估**,安全方向),絕不會 false-positive 造成低估。
 fn range_suit_symmetric(r: &Range) -> bool {
     let (hands, weights) = r.get_hands_weights(0);
     let mut w = std::collections::HashMap::with_capacity(hands.len());
@@ -124,7 +132,7 @@ pub(crate) fn estimate_spot(spot: &SpotConfig) -> Result<serde_json::Value, Stri
         ip.get_hands_weights(board_mask).0.len() as u64,
     ];
     let max_h = h[0].max(h[1]);
-    let fp16 = max_h > 700; // 同 serve 的自動 fp16 啟發式
+    let fp16 = max_h > slab_cfr::game::FP16_HAND_THRESHOLD as u64; // 共用門檻(同 serve/lib_build)
     let esz: u64 = if fp16 { 2 } else { 4 };
 
     // 發牌支數:範圍花色對稱 → 折等價類;否則同構停用 → 全支數(精確)。
@@ -173,10 +181,13 @@ pub(crate) fn estimate_spot(spot: &SpotConfig) -> Result<serde_json::Value, Stri
     }
 
     let bytes = strategy_regrets + scratch + terminal_tables + bunching + other;
-    let (free, total) = slab_cfr::gpu_export::cuda_mem_info().unwrap_or((0, 0));
+    // 查詢失敗 / 無 CUDA → None → JSON null;與「裝置存在但 VRAM 滿(free=0)」明確區分
+    //(前端據此:null = 不顯示超標守門/顯示「無法查詢」;0 = 滿載 → 仍須觸發超標警告)。
+    let mem = slab_cfr::gpu_export::cuda_mem_info().ok();
+    let (free, total) = (mem.map(|m| m.0), mem.map(|m| m.1));
     Ok(serde_json::json!({
         "bytes": bytes,
-        "free": free,    // 0 = 無法查詢(無 CUDA 裝置)
+        "free": free,    // null = 無法查詢/無 CUDA;0 = 裝置存在但 VRAM 已滿
         "total": total,
         "fp16": fp16,
         "num_nodes": w.nodes,
@@ -222,7 +233,7 @@ mod tests {
         for spot in [river_spot(), turn_spot()] {
             let v = estimate_spot(&spot).unwrap();
             let game = build_game(&spot).unwrap();
-            let fp16 = game.private_cards[0].len().max(game.private_cards[1].len()) > 700;
+            let fp16 = game.auto_fp16();
             let exact = game.estimate_gpu_mem(fp16, false);
             assert_eq!(
                 v["num_nodes"].as_u64().unwrap(),

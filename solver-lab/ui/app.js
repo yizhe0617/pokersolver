@@ -613,7 +613,7 @@ async function runGpuEstimate() {
   if (gen !== estGen) return;
   S.gpuEst = r;
   const gb = b => (b / 2 ** 30).toFixed(b >= 10 * 2 ** 30 ? 0 : 1);
-  if (!r.free) { // 0 = 後端無法查詢 VRAM(無 CUDA 裝置)
+  if (r.free == null) { // null = 無法查詢 VRAM / 無 CUDA 裝置(0 = 裝置存在但已滿,須續判超標)
     box.textContent = `預估 GPU 記憶體 ~${gb(r.bytes)} GB(無法查詢可用 VRAM)`;
     return;
   }
@@ -632,8 +632,11 @@ $("btnSolve").addEventListener("click", async () => {
   let spot;
   try { spot = collectSpot(); } catch (e) { alert(e.message); return; }
   const gpu = $("useGpu").checked;
-  // 預估超標 → 解算前最後確認(預估隨輸入即時更新,此處用最近一次結果)
-  if (gpu && S.gpuEst && S.gpuEst.free && S.gpuEst.bytes > S.gpuEst.free * 0.9) {
+  // 預估尚未就緒(剛改 spot、debounce 視窗內 S.gpuEst=null)→ 先同步補算一次,
+  // 否則「超標確認」守門會被靜默跳過(改完 spot 立刻按解算就完全沒檢查)。
+  if (gpu && !S.gpuEst) { clearTimeout(estTimer); await runGpuEstimate(); }
+  // 預估超標 → 解算前最後確認(free 可能為 0=VRAM 滿載,須用 != null 判定而非 truthy)
+  if (gpu && S.gpuEst && S.gpuEst.free != null && S.gpuEst.bytes > S.gpuEst.free * 0.9) {
     const gb = b => (b / 2 ** 30).toFixed(1);
     if (!confirm(`預估 GPU 記憶體 ~${gb(S.gpuEst.bytes)} GB 超過可用 ${gb(S.gpuEst.free)} GB,` +
                  `很可能 OOM(整機可能短暫卡頓)。仍要用 GPU 解算?`)) return;
@@ -726,40 +729,55 @@ async function ensureMeta(hist) {
 /* ═══════════════ 導覽 ═══════════════ */
 let navGen = 0; // 世代計數:快速連點時,舊的 in-flight 導覽在每個 await 後自棄
                 //(否則 navigate A→B 交錯後,A 的 node 會配上 B 的 strategy)
-async function gotoHistory(hist) {
-  const gen = ++navGen;
-  // 先補齊路徑上所有前綴的摘要(line strip 需要;通常已在快取)
-  for (let k = 0; k < hist.length; k++) {
-    await ensureMeta(hist.slice(0, k));
-    if (gen !== navGen) return;
-  }
-  const node = await api({ cmd: "navigate", history: hist });
-  if (gen !== navGen) return;
-  S.node = node;
-  S.strategy = null; S.values = { 0:null, 1:null }; S.selLabel = null;
-  exitLockEdit();
-  if (!S.node.is_terminal && !S.node.is_chance) {
-    try {
-      const st = await api({ cmd: "strategy" });
+let navTail = Promise.resolve();
+// 導覽序列化:navigate / strategy / values 共用伺服端「當前節點」游標,任兩個導覽序列交錯
+// 都會錯配(A 的 node 配到 B 的 strategy)。所有會移動游標的入口(gotoHistory、樹節點展開)
+// 一律排隊執行,序列內各 await 照舊;navGen 讓被新導覽取代的舊序列在輪到時直接放棄。
+// ⚠️ 傳入的 fn 不可再呼叫 withNav(會自我死鎖)——fetchMeta/ensureMeta 只在已序列化的入口內
+// 被呼叫,故不另外包;prefix 迴圈亦不可改 Promise.all(並行 fetchMeta 會交錯游標)。
+function withNav(fn) {
+  const run = navTail.then(fn, fn);
+  navTail = run.then(() => {}, () => {}); // tail 永不 reject
+  return run;
+}
+function gotoHistory(hist) {
+  const gen = ++navGen; // 同步戳記:連點時只有最後一個在輪到時通過 gen 檢查
+  return withNav(async () => {
+    if (gen !== navGen) return; // 已被更新的導覽取代 → 直接放棄(不動游標)
+    // 先補齊路徑上所有前綴的摘要(line strip 需要;通常已在快取)。**須序列**:fetchMeta 走
+    // navigate+strategy 共用游標,並行會錯配。
+    for (let k = 0; k < hist.length; k++) {
+      await ensureMeta(hist.slice(0, k));
       if (gen !== navGen) return;
-      S.strategy = st;
-    } catch {}
-  }
-  if (!S.node.is_chance) {
-    for (const p of [0, 1]) {
+    }
+    const node = await api({ cmd: "navigate", history: hist });
+    if (gen !== navGen) return;
+    S.node = node;
+    S.strategy = null; S.values = { 0:null, 1:null }; S.selLabel = null;
+    exitLockEdit();
+    if (!S.node.is_terminal && !S.node.is_chance) {
       try {
-        const v = await api({ cmd: "values", player: p });
+        const st = await api({ cmd: "strategy" });
         if (gen !== navGen) return;
-        S.values[p] = v;
+        S.strategy = st;
       } catch {}
     }
-  }
-  if (S.strategy) S.valPlayer = S.strategy.player;
-  // 當前節點摘要(供 line strip 末層 / tree)
-  await ensureMeta(hist);
-  if (gen !== navGen) return;
-  $("runoutModal").hidden = true; // 導覽後關閉選牌彈窗(chance 節點由 renderNodePanel 重開)
-  renderAll();
+    if (!S.node.is_chance) {
+      for (const p of [0, 1]) {
+        try {
+          const v = await api({ cmd: "values", player: p });
+          if (gen !== navGen) return;
+          S.values[p] = v;
+        } catch {}
+      }
+    }
+    if (S.strategy) S.valPlayer = S.strategy.player;
+    // 當前節點摘要(供 line strip 末層 / tree)
+    await ensureMeta(hist);
+    if (gen !== navGen) return;
+    $("runoutModal").hidden = true; // 導覽後關閉選牌彈窗(chance 節點由 renderNodePanel 重開)
+    renderAll();
+  });
 }
 
 function actionName(a) {
@@ -943,8 +961,12 @@ function addTreeChildren(container, hist, depth) {
       else {
         S.treeOpen.add(ck);
         if (!S.meta.has(ck)) {
-          await ensureMeta(childHist);                       // 惰性抓子節點摘要
-          await api({ cmd: "navigate", history: S.node.history }); // 引擎導回當前
+          // 經 withNav 序列化:此處 navigate(子)→ strategy → navigate(回當前)會移動共用游標,
+          // 若與 gotoHistory 交錯會錯配策略。排隊執行即可保證原子性。
+          await withNav(async () => {
+            await ensureMeta(childHist);                       // 惰性抓子節點摘要
+            await api({ cmd: "navigate", history: S.node.history }); // 引擎導回當前
+          });
         }
       }
       renderTree();
@@ -1080,6 +1102,7 @@ function renderMatrix() {
     const lab = labelOf(r, c);
     const combos = map.get(lab);
     const cell = el("button", "mcell");
+    cell.dataset.lab = lab; // 供 cellClick 鎖定選格時定點 toggle(免整盤重繪)
     cell.style.animationDelay = ((r + c) * 9) + "ms";
     cell.appendChild(el("span", "lab", lab));
     if (!combos) {
@@ -1128,10 +1151,12 @@ function renderMatrix() {
 
 function cellClick(lab) {
   if (S.lockEditMode) {
-    if (S.lockSel.has(lab)) S.lockSel.delete(lab);
-    else S.lockSel.add(lab);
+    const sel = !S.lockSel.has(lab);
+    if (sel) S.lockSel.add(lab); else S.lockSel.delete(lab);
     $("lockPickCount").textContent = `已選 ${S.lockSel.size} 個 label`;
-    renderMatrix();
+    // 只更新被點的格(免重建全部 169 個 mcell → 避免連點時整盤閃爍/卡頓)
+    const cell = $("matrix").querySelector(`.mcell[data-lab="${lab}"]`);
+    if (cell) { cell.classList.toggle("locksel", sel); cell.classList.toggle("lockdim", !sel); }
     return;
   }
   S.selLabel = S.selLabel === lab ? null : lab;
@@ -1274,6 +1299,9 @@ $("btnLockApply").addEventListener("click", async () => {
   const na = st.num_actions, nh = st.num_hands;
   const sliders = [...$("lockSliders").querySelectorAll("input")].map(i => +i.value / 100);
   const sliderSum = sliders.reduce((x, y) => x + y, 0);
+  // 所有動作皆 0% → 沒有可鎖定的分佈。直接拒絕,而非靜默寫成 1/na 均勻鎖
+  //(零欄 = 不鎖的後端語義:寫均勻反而把這些手鎖成均勻策略)。
+  if (sliderSum <= 1e-9) { alert("所有動作頻率皆為 0% — 沒有可鎖定的分佈(要解除鎖定請用解鎖)"); return; }
   // 滑桿縮放基準 = 選中手的聚合頻率
   const aggSel = new Array(na).fill(0);
   let nSel = 0;
@@ -1295,7 +1323,8 @@ $("btnLockApply").addEventListener("click", async () => {
       sum += w;
     }
     if (sum <= 1e-12) {
-      for (let a = 0; a < na; a++) flat[a * nh + hi] = sliderSum > 1e-9 ? sliders[a] / sliderSum : 1 / na;
+      // 縮放後此手全 0(策略不落在滑桿偏好的動作上)→ 退用滑桿分佈本身(sliderSum>0 已保證)
+      for (let a = 0; a < na; a++) flat[a * nh + hi] = sliders[a] / sliderSum;
     }
   });
   try {

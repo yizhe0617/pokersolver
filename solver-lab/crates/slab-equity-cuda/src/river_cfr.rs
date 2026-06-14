@@ -122,6 +122,8 @@ pub struct GpuRiverSolver {
     // 寬範圍 Part 3:cfreach/cfv 暫態 buffer 用 fp16(預設 false=f32,位元等同)。僅 run_persistent_wave 路徑支援;
     //   其餘入口(run_iteration/run_persistent/download_scratch)於 fp16 模式回 Err(990)。
     fp16_scratch: bool,
+    // 批次 slot 數(=構造時的 batch);節點鎖定僅支援 B=1(C 端 locked 表 batch 共用、無 per-slot 偏移)。
+    batch: u32,
 }
 
 impl GpuRiverSolver {
@@ -285,7 +287,7 @@ impl GpuRiverSolver {
         if handle.is_null() {
             return Err(998);
         }
-        Ok(Self { handle, upload: own, fp16_scratch })
+        Ok(Self { handle, upload: own, fp16_scratch, batch })
     }
 
     /// no_cuda stub:不連結 CUDA。
@@ -504,7 +506,14 @@ impl GpuRiverSolver {
     /// 須 = `strat_total_len`;**未鎖 (node,hand) = `-1.0` 哨兵**、鎖定手 = 鎖定分佈機率)。
     /// kernel 對鎖定手以鎖定分佈為當前策略、**跳過**遺憾/累積更新(凍結);未鎖手照常。
     /// `None` → 清除(回無鎖路徑,與今碼逐位元同)。批次模式各 spot 共用同一表(resolve 恆單-spot)。
+    ///
+    /// ⚠️ **節點鎖定僅支援 `batch == 1`**:C 端 `rcfr_persistent_wave` 把 `locked` 指標**不做** per-slot
+    /// 偏移傳入(`regrets`/`strategy` 有 `+ b*spot_strat`,`locked` 無)→ B>1 時 slot>0 會讀 slot0 的鎖表,
+    /// 靜默產生錯誤均衡。故 `batch>1` 且傳入非空鎖表 → 直接回 `Err(992)`(而非靜默誤算)。
     pub fn upload_locked(&self, locked: Option<&[f32]>) -> Result<(), i32> {
+        if locked.is_some() && self.batch > 1 {
+            return Err(992); // 節點鎖定不支援批次(B>1);見上方說明
+        }
         #[cfg(no_cuda)]
         {
             let _ = locked;

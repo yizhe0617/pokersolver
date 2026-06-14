@@ -219,7 +219,7 @@ fn solve_one(spot: &SpotConfig) -> Result<(f32, Vec<f32>), String> {
     #[cfg(feature = "gpu")]
     {
         let game = crate::protocol::build_game(spot)?;
-        let fp16 = game.private_cards[0].len().max(game.private_cards[1].len()) > 700;
+        let fp16 = game.auto_fp16(); // 共用 slab_cfr::game::FP16_HAND_THRESHOLD(同 serve/estimate)
         let blob = game.solve_gpu_blob(spot.iterations, fp16).map_err(|rc| format!("GPU solve rc={rc}"))?;
         Ok((f32::NAN, blob)) // 校準迭代 → 不算 exploitability(省 per-spot best-response)
     }

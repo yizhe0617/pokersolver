@@ -15,7 +15,7 @@
 //! | 方法/路徑              | 行為 |
 //! |------------------------|------|
 //! | `POST /api/solve`      | `{spot: SpotConfig, gpu?: bool}` → 背景解算(忙碌中回錯) |
-//! | `POST /api/resolve`    | `{iterations?, target_exploitability?}` → 鎖定重解(CPU) |
+//! | `POST /api/resolve`    | `{iterations?, target_exploitability?, gpu?}` → 鎖定重解(CPU/GPU;需先鎖節點) |
 //! | `GET  /api/status`     | `{phase, iter, total, exploitability, gpu, result?/error?}` |
 //! | `POST /api`            | protocol Request(Solve/Build/Resolve 除外 → 用上面端點) |
 //! | `GET  /api/preflop`    | preflop charts.json(`--charts` 路徑,預設 `preflop_charts/charts.json`) |
@@ -255,9 +255,9 @@ fn run_solve(
     let exploitability = if gpu {
         #[cfg(feature = "gpu")]
         {
-            // 同 lib_build 啟發式:寬範圍 >700 手自動 fp16。
+            // 同 lib_build 啟發式:寬範圍自動 fp16(共用 [`slab_cfr::game::FP16_HAND_THRESHOLD`])。
             // 分塊 launch(WDDM 防整機凍結)+ 逐塊進度寫 atomics(expl GPU 期間未知 → NaN)。
-            let fp16 = game.private_cards[0].len().max(game.private_cards[1].len()) > 700;
+            let fp16 = game.auto_fp16();
             let blob = game
                 .solve_gpu_blob_with_progress(spot.iterations, fp16, |it| {
                     prog.update(it, f32::NAN);
@@ -291,13 +291,18 @@ fn run_resolve(
     prog: &Progress,
 ) -> Result<serde_json::Value, String> {
     let game = state.as_mut().ok_or("尚未 solve(無常駐引擎)")?;
+    // 無任何鎖定節點 → reset_for_resolve 會歸零整棵樹並從零重算,白白毀掉既有解。
+    // 直接拒絕(前端亦應禁用按鈕),避免誤點「鎖定重解」造成資料遺失。
+    if game.locked_node_count() == 0 {
+        return Err("無鎖定節點:請先鎖定至少一個節點再「鎖定重解」(否則會清空並重算整份解)".into());
+    }
     game.reset_for_resolve()?;
     prog.solving();
     let exploitability = if gpu {
         #[cfg(feature = "gpu")]
         {
             let locked = game.locked_strategy_blob();
-            let fp16 = game.private_cards[0].len().max(game.private_cards[1].len()) > 700;
+            let fp16 = game.auto_fp16();
             let blob = game
                 .solve_gpu_blob_with_progress(iterations, fp16, |it| {
                     prog.update(it, f32::NAN);
@@ -426,30 +431,46 @@ pub fn run_cli(args: &[&str]) -> Result<(), String> {
         charts.display()
     );
 
+    // charts.json 啟動時讀進記憶體一次:避免每次 /api/preflop 在單執行緒 accept 迴圈做阻塞磁碟讀
+    //(會延遲並行的 /api/status 輪詢)。讀失敗(檔尚未產生)→ None → per-request 讀(保留之後才
+    // 出現的檔與正確 404)。
+    let charts_cache: Option<Vec<u8>> = std::fs::read(&charts).ok();
+
     for mut request in server.incoming_requests() {
         let method = request.method().as_str().to_uppercase();
         let url = request.url().split('?').next().unwrap_or("/").to_string();
         let response = match (method.as_str(), url.as_str()) {
             ("GET", "/api/status") => json_response(&prog.status_json(), 200),
-            ("GET", "/api/preflop") => match std::fs::read(&charts) {
-                Ok(bytes) => {
-                    let header = tiny_http::Header::from_bytes(
-                        &b"Content-Type"[..],
-                        &b"application/json"[..],
-                    )
-                    .expect("static header");
-                    tiny_http::Response::from_data(bytes).with_header(header)
+            ("GET", "/api/preflop") => {
+                // 命中啟動快取 → 從記憶體複製;未快取(啟動時讀失敗)→ 退回 per-request 讀。
+                let bytes = match &charts_cache {
+                    Some(c) => Ok(c.clone()),
+                    None => std::fs::read(&charts),
+                };
+                match bytes {
+                    Ok(bytes) => {
+                        let header = tiny_http::Header::from_bytes(
+                            &b"Content-Type"[..],
+                            &b"application/json"[..],
+                        )
+                        .expect("static header");
+                        tiny_http::Response::from_data(bytes).with_header(header)
+                    }
+                    Err(e) => err_response(&format!("讀 charts {}: {e}", charts.display()), 404),
                 }
-                Err(e) => err_response(&format!("讀 charts {}: {e}", charts.display()), 404),
-            },
+            }
             ("POST", "/api/solve") => match read_body(&mut request)
                 .and_then(|b| serde_json::from_slice::<SolveStartReq>(&b).map_err(|e| e.to_string()))
             {
                 Ok(req) => {
                     if !prog.try_begin(req.gpu, req.spot.iterations) {
                         err_response("解算進行中(等 status=done/error 後再送)", 409)
+                    } else if tx.send(EngineMsg::Solve(Box::new(req.spot), req.gpu)).is_err() {
+                        // try_begin 已設 PHASE_BUILDING;send 失敗(引擎執行緒已死)須回滾,
+                        // 否則 phase 永久卡 building、UI 永久 busy。
+                        prog.finish_err("引擎執行緒已終止".into());
+                        err_response("引擎執行緒已終止", 500)
                     } else {
-                        let _ = tx.send(EngineMsg::Solve(Box::new(req.spot), req.gpu));
                         json_response(&serde_json::json!({ "ok": true, "started": true }), 200)
                     }
                 }
@@ -465,12 +486,18 @@ pub fn run_cli(args: &[&str]) -> Result<(), String> {
                 Ok(req) => {
                     if !prog.try_begin(req.gpu, req.iterations) {
                         err_response("解算進行中(等 status=done/error 後再送)", 409)
-                    } else {
-                        let _ = tx.send(EngineMsg::Resolve {
+                    } else if tx
+                        .send(EngineMsg::Resolve {
                             iterations: req.iterations,
                             target: req.target_exploitability,
                             gpu: req.gpu,
-                        });
+                        })
+                        .is_err()
+                    {
+                        // 同 /api/solve:send 失敗須回滾 phase,避免永久卡 building。
+                        prog.finish_err("引擎執行緒已終止".into());
+                        err_response("引擎執行緒已終止", 500)
+                    } else {
                         json_response(&serde_json::json!({ "ok": true, "started": true }), 200)
                     }
                 }

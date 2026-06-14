@@ -541,6 +541,16 @@ pub struct SlabGame {
     pub isomorphism_swap_river: [[SwapList; 4]; 4],
 }
 
+/// GPU 解算自動 fp16(cfreach/cfv 暫態 buffer 半精度)門檻:任一玩家私有手數 > 此值即啟用。
+/// 寬範圍(>700 手/board)走 fp16 省 VRAM;窄範圍維持 fp32。`slab serve`、`build-lib`、
+/// `gpu_estimate` 三條路徑共用此單一來源(估算與實解的 fp16 判定一致,避免 VRAM 估算偏差)。
+pub const FP16_HAND_THRESHOLD: usize = 700;
+
+/// 依兩玩家私有手數判定是否自動啟用 fp16(`max(h0,h1) > FP16_HAND_THRESHOLD`)。
+pub fn auto_fp16(num_oop_hands: usize, num_ip_hands: usize) -> bool {
+    num_oop_hands.max(num_ip_hands) > FP16_HAND_THRESHOLD
+}
+
 impl SlabGame {
     // ─────────────────────────────────────────────────────────────────────
     // 建構 API
@@ -1220,6 +1230,11 @@ impl SlabGame {
                     + node.cfvalues_ip.len() * 4 // M4-2:subgame-root 的 IP 節點級 CFV
             }
         })
+    }
+
+    /// GPU 解算是否自動啟用 fp16(寬範圍省 VRAM;見 [`FP16_HAND_THRESHOLD`])。
+    pub fn auto_fp16(&self) -> bool {
+        auto_fp16(self.private_cards[0].len(), self.private_cards[1].len())
     }
 
     // ─────────────────────────────────────────────────────────────────────
