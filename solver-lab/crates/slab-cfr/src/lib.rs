@@ -24,6 +24,8 @@
 pub mod compress;
 pub mod node;
 pub mod game;
+// Spike B(2026-06-15):顯式 SIMD node-CFV reduction(繞 LLVM 別名牆;逐位元安全,僅 no-lock 熱路徑)。
+pub mod simd;
 pub mod solver;
 pub mod storage;
 // M3 Phase 1(S1):從 SlabGame 抽取 river GPU CFR 上傳資料(僅 gpu feature;純讀、不改既有引擎)。

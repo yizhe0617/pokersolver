@@ -685,17 +685,11 @@ fn solve_recursive(
                 lock_mask,
             );
         }
-        // node CFV = Σ_a σ[a]·cfv[a]。重排 a-outer/h-inner + 切等長子片(消 bounds-check)→ hand 維度
-        // 連續 → LLVM 自動向量化。Rust 不融 FMA → 出 vmulps+vaddps(每 lane 與純量逐位元同);單一
-        // result[h] 的 a 加總序(0.0→a0→a1…)不變 → **逐位元等價**(oracle gate 把關)。
-        let res = &mut result[..num_hands];
-        res.fill(0.0);
-        for a in 0..num_actions {
-            let base = a * num_hands;
-            let strat = &frame.strat[base..base + num_hands];
-            let cfv = &frame.cfv[base..base + num_hands];
-            res.iter_mut().zip(strat).zip(cfv).for_each(|((r, &s), &c)| *r += s * c);
-        }
+        // node CFV = Σ_a σ[a]·cfv[a]。Spike B:顯式 SIMD(crate::simd)繞 LLVM 別名牆(result 是
+        // frame.cfv 同池子片,LLVM 證不出不重疊 → 自動向量化失敗、退化純量)。沿 hand 維度向量化、
+        // mul 後 add(非 FMA)、tail 走純量 → 每個 result[h] 的 a 加總序不變 → **逐位元等價**
+        // (simd.rs bit_identity_mac + oracle gate 雙重把關)。非 AVX-512 建置 fallback 純量(行為不變)。
+        crate::simd::node_cfv_mac(&mut result[..num_hands], &frame.strat, &frame.cfv, num_actions);
 
         if locked {
             // 鎖定節點:鎖定手凍結(累積儲存恆=鎖定分佈);**未鎖手**(部分鎖定 mask)照常
@@ -847,14 +841,9 @@ fn solve_recursive(
                 tail,
             );
         }
-        // result[h] = Σ_a cfv[a][h](📌 solver.rs:351-354)。同上重排 a-outer/h-inner + 等長子片 →
-        // 向量化 vaddps(無乘法 → 必然非 FMA);單一 result[h] 的 a 加總序不變 → **逐位元等價**。
-        let res = &mut result[..num_hands];
-        res.fill(0.0);
-        for a in 0..num_actions {
-            let cfv = &frame.cfv[a * num_hands..a * num_hands + num_hands];
-            res.iter_mut().zip(cfv).for_each(|(r, &c)| *r += c);
-        }
+        // result[h] = Σ_a cfv[a][h](📌 solver.rs:351-354)。Spike B:顯式 SIMD(crate::simd)繞別名牆。
+        // 沿 hand 維度 vaddps、a 加總序不變 → **逐位元等價**(simd.rs bit_identity_sum + oracle gate)。
+        crate::simd::node_cfv_sum(&mut result[..num_hands], &frame.cfv, num_actions);
     }
 }
 
