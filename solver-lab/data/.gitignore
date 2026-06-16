@@ -1,0 +1,4 @@
+# Tier B 訓練資料(slab-nn-export 產出)—— 大型二進位,不入 git。
+# 由 `slab-nn-export <prefix> <iters> <spots> <seed>` 可重現(seed 固定)。
+*
+!.gitignore
