@@ -713,9 +713,12 @@ Tier A+（精確 HU）在所有里程碑中持續平行獨立可用，無相依�
 3. `slab-cfvnet-infer` crate：ONNX Runtime C API 封裝，`Arc<Model>` + 無 `&mut self`
 4. 實測 RTX 5070 Ti batch=64 forward pass 延遲
 
-驗收：held-out 1000 個 river spot，RMSE ≤ 0.5% pot。
+驗收(**2026-06-16 裁決:改 exploitability-based,非裸 RMSE**):
+- **主 go/no-go = TB-2(尺度無關)**:把訓練好的 CFVnet 邊界值 splice 進 river DDLS 解,量結果策略對精確 Tier A+ 解的**可剝削度 / local-BR gap ≤ 2% pot**。直接量「夠不夠好」,不受標籤尺度影響。
+- **裸 RMSE 降為訓練進度信號**:用**相對 RMSE**(RMSE ÷ 標籤 std,held-out 1000 spot),非絕對 0.5% pot。
+- **理由(M-B1 實證 2026-06-16)**:首份訓練集(`data/river_train`,10000 樣本)量測發現 `expected_value_per_hand` **已 ÷num_combinations** → per-hand CFV÷pot 量級僅 **~±0.01 pot**,使原訂「RMSE≤0.5% pot=0.005」門檻與標籤同量級 → 預測≈0 即達標 → **失效**(即 §M10)。
 
-**若 M-B1 未達標，暫停 Tier B，回歸 Tier A+ 維運，重評網路架構後才繼續。**
+**若 M-B1 未達標(spliced DDLS 可剝削度過高),暫停 Tier B,回歸 Tier A+ 維運,重評網路架構/CFV 正規化後才繼續。**
 
 **M-B2：Turn DDLS Splice 驗收**
 
@@ -825,7 +828,7 @@ grounding gate M-B3：需讀 `slab-bunching` crate 全 API，確認被淨化分�
 
 - 這是**數月研究 track**，不是單一 feature
 - M-B1 CFVnet 擬合品質是整條路線的關鍵 go/no-go 點
-- 若 M-B1 失敗（RMSE > 0.5% pot），設計書整體需重新評估，不應強行推進 M-B2
+- 若 M-B1 失敗(**spliced DDLS 可剝削度過高**;2026-06-16 裁決改 exploitability-based go/no-go,非裸 RMSE —— 見 §6 M-B1 驗收與 §M10),設計書整體需重新評估,不應強行推進 M-B2
 - 多人擴張（M-B4）在收斂保證未確認前，定性為研究級問題，時程不可預測
 - 所有標有「待實測 gate」的數字（延遲、吞吐、記憶體節省）在 grounding gate 完成前屬推算，不得作為計畫依據
 
