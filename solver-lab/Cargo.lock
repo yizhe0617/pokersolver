@@ -233,6 +233,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "slab-nn"
+version = "0.0.0"
+dependencies = [
+ "slab-core",
+]
+
+[[package]]
 name = "slab-tree"
 version = "0.0.0"
 dependencies = [

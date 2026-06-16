@@ -14,6 +14,23 @@ members = [
     # binary / app crates(消費面,M4):
     "crates/slab-cli", # bin:stdio/JSON live CLI
     "crates/slab-ui",  # lib 佔位 → Tauri app
+    # Tier B 研究線(opt-in,不在 default-members → bare cargo build 不編):
+    "crates/slab-nn", # CFVnet 推論介面 + PBS 特徵化(M-B1)
+]
+
+# 🔒 隔離:bare `cargo build` / `cargo test`(無 --workspace)只編下列既有 9 crate;
+# Tier B(slab-nn 及後續)須以 `-p slab-nn` 或 `--workspace` 顯式編入 → 避免 Tier B 傳染
+# 既有 workspace-wide CI / clippy(設計書 §3.5.2 must_fix)。
+default-members = [
+    "crates/slab-core",
+    "crates/slab-eval",
+    "crates/slab-tree",
+    "crates/slab-bunching",
+    "crates/slab-equity",
+    "crates/slab-equity-cuda",
+    "crates/slab-cfr",
+    "crates/slab-cli",
+    "crates/slab-ui",
 ]
 
 [workspace.package]
@@ -34,6 +51,7 @@ slab-bunching = { path = "crates/slab-bunching" }
 slab-equity = { path = "crates/slab-equity" }
 slab-equity-cuda = { path = "crates/slab-equity-cuda" }
 slab-cfr = { path = "crates/slab-cfr" }
+slab-nn = { path = "crates/slab-nn" }
 
 # 發布前的最佳化(M3 GPU/效能用);M0 僅佔位。
 [profile.release]

@@ -1,0 +1,10 @@
+[package]
+name = "slab-nn"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish = false
+description = "Tier B CFVnet 推論介面 + PBS 特徵向量化(僅依賴 slab-core;ort 推論為後續 feature)"
+
+[dependencies]
+slab-core = { workspace = true }
