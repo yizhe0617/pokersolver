@@ -48,12 +48,25 @@
 //! (無 river 下注)→ 由 [`is_river_root_boundary`] 的**終端排除**自動濾除;僅策略性 turn 行動後的 river-root
 //! (決策節點)命中 NN,all-in 鏈仍走到終端由 locked `evaluate_terminal` 精確評估(符合 H4 設計意圖)。
 //!
-//! ## ⏳ 仍未定案(對抗審查 `wf_dc3b4d6f` 揭;fork #1/#2 已定但這項獨立、未解)
-//! 3. **PBS reach 語意(§M10「PBS reach 定義未定」)**:餵 [`river_root_pbs`] / [`cfvnet_river_boundary`] 的
-//!    `r_oop`/`r_ip` **必須是 river-root 的玩家 range(belief)**——對齊 exporter 的 `initial_weights` 語意;
-//!    **不可**傳 chance 節點 ÷44 後的 cfreach(整合 `ddls_recursive` 時 cfreach 自然在手 → 易誤傳 → OOD 系統性錯估)。
-//!    真 `ddls_recursive` 須把 range 逐層傳播到 river-root 再餵入([`ddls_walk_eval`] 原樣傳 root reach 為**佔位**,
-//!    僅字面 root 正確)。fork #2「直接寫入/單位已對齊」**只**解後置聚合與單位,**不**涵蓋此前置 reach 契約。
+//! ## ✅ §M10 PBS reach 語意定案(2026-06-17,三源碼交叉印證;對抗審查 `wf_dc3b4d6f` 第 3 叉路結案)
+//! 餵 [`river_root_pbs`] / [`cfvnet_river_boundary`] 的 `r_oop`/`r_ip` **= 各玩家到該 river-root 的「forward reach
+//! (前向到達權重)」** = `該玩家(turn 層)range 權重 × 沿途自己策略機率連乘`,**未正規化**、且**該 river 牌阻擋的
+//! combo 歸 0**。三處鐵證:① exporter manifest 明定 `reach: "unnormalized_initial_weights"`、X reach =
+//! `scatter(initial_weights)`(`slab-nn-export/src/lib.rs`);② [`pbs_features`] 對 reach **原樣 copy、零正規化**;
+//! ③ 故 NN 學的是 `CFV(river-root | 雙方未正規化 range 權重)`。
+//!
+//! **明確排除**(整合時最易誤傳):**不可**餵 `solve_recursive` 的 `cfreach`(那是**對手側 counterfactual** 且
+//! 機會節點已 ÷44 → 錯玩家、錯正規化);**不可**只傳 turn-root range(漏策略連乘 → 忽略「如何走到此 river」)。
+//!
+//! **結構性結論**:`ddls_recursive` 必須**額外維護雙方 forward reach**(DeepStack PBS 式),與核心 CFR 用的
+//! 單一 `cfreach` **並行但分離** —— 在 player 節點把該玩家策略 σ 乘進其 forward reach 傳子、對手 reach 不變;
+//! 截斷**關**時這兩條 reach 算了不用(只要核心算術順序不動 → **TB-1 逐位元**仍成立)。river-root splice 時把雙方
+//! forward reach scatter→1326(river 阻擋 combo 歸 0,對齊 exporter 5-board 過濾)餵 NN,輸出 gather 回 `result`。
+//!
+//! **一個量級子問題(已決,flag 給 TB-2)**:訓練 range ~均勻 (0,1];部署 forward-reach = range×∏σ 量級偏小 →
+//! 可能 OOD。**第一個 TB-2 採「原始 forward-reach」(理論正確 belief,DeepStack 式)**;若可剝削度因量級 OOD 惡化,
+//! 再 (a) 逐玩家正規化 或 (b) 用部署式 reach 分佈重訓。[`ddls_walk_eval`] 骨架仍原樣傳 root reach 為**佔位**
+//! (真傳播在 `ddls_recursive` 補)。
 
 use slab_core::{
     Action, Street, NUM_COMBOS, PLAYER_CHANCE_FLAG, PLAYER_IP, PLAYER_MASK, PLAYER_OOP,

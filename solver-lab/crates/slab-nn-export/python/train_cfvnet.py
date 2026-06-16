@@ -10,9 +10,12 @@
     x[0           : 2920]   = PBS 輸入(input_dim)
     y[2920        : 4246]   = Y_oop = 每手 CFV ÷ pot(output_dim=1326)
     y[4246        : 5572]   = Y_ip
-  載入:  np.fromfile(bin, dtype='<f4').reshape(-1, RECORD_FLOATS)
   PBS 段(x)細節見 slab-nn/src/pbs.rs:r_oop[1326] + r_ip[1326] + board[5*52] + street[3]
             + position[2] + pot_frac + spr + rake。
+
+**記憶體**:以 `np.memmap` 對 `.bin` 做**惰性映射**(不整包載入 RAM)→ 支援**遠大於 RAM** 的資料集
+  (1M 樣本 = 22GB > 31GB RAM 的整包載入會 OOM)。標準化統計**串流**算、每 batch 由 memmap **按需 gather**。
+  小資料集靠 OS page cache 等同 in-RAM(零額外成本)。
 
 ────────────────────────────────────────────────────────────────────────────
 go/no-go 裁決(2026-06-16,使用者):**主關卡是 TB-2 exploitability,不是這裡的裸 RMSE。**
@@ -21,11 +24,12 @@ go/no-go 裁決(2026-06-16,使用者):**主關卡是 TB-2 exploitability,不是�
   本腳本的 RMSE 僅「訓練進度信號」→ 故同時印**相對 RMSE(÷標籤 std)**,因 per-hand CFV÷pot
   量級僅 ~±0.01 pot(`expected_value_per_hand` 已 ÷num_combinations,非 DeepStack 的 O(pot))。
   → 目標 ONNX 直接輸出 CFV-尺度預測(de-standardization 已 bake 進模型),供 Rust `ort` 推論。
+  **經驗(2026-06-16)**:10k 樣本 rel-RMSE 卡 1.0(均值預測器);300k → 0.83 且未收斂 → 瓶頸是資料量。
 
 ────────────────────────────────────────────────────────────────────────────
 用法
-  pip install torch numpy
-  python train_cfvnet.py --data ../../../data/river_train --epochs 100 --out cfvnet
+  pip install torch numpy onnx onnxruntime
+  python train_cfvnet.py --data ../../../data/river_train_1m --epochs 200 --out cfvnet_1m
 產出:<out>.pt(checkpoint)、<out>.onnx(自含 de-standardization → 輸出 CFV 尺度)。
 
 決定性推論(study UI;設計書 §3.4.8 / H8):Rust 端用 CPU EP 或 deterministic cuDNN + 關 TF32
@@ -35,34 +39,52 @@ go/no-go 裁決(2026-06-16,使用者):**主關卡是 TB-2 exploitability,不是�
 import argparse
 import json
 import math
-import os
 
 import numpy as np
 
 try:
     import torch
     import torch.nn as nn
-    from torch.utils.data import DataLoader, TensorDataset
 except ImportError as e:  # 骨架:torch 缺席時給清楚指引而非堆疊追蹤
     raise SystemExit("需要 PyTorch:`pip install torch numpy`") from e
 
 
-# ── 資料載入 ────────────────────────────────────────────────────────────────
-def load_dataset(prefix: str):
-    """讀 <prefix>.json + <prefix>.bin → (X[N,input_dim], Y[N,2*output_dim], manifest)。"""
+# ── 資料(memmap,不整包載入)────────────────────────────────────────────────
+def read_manifest(prefix: str) -> dict:
     with open(prefix + ".json", "r", encoding="utf-8") as f:
-        manifest = json.load(f)
-    assert manifest["dtype"] == "f32" and manifest["byte_order"] == "little_endian"
+        m = json.load(f)
+    assert m["dtype"] == "f32" and m["byte_order"] == "little_endian"
+    return m
+
+
+def open_memmap(prefix: str, manifest: dict):
+    """惰性映射整個 `.bin`(`mode='r'`;行按需讀 → 支援 >RAM 資料集)。回 `(mm[N, rec], N)`。"""
     rec = manifest["record_floats"]
-    in_dim = manifest["input_dim"]
-    flat = np.fromfile(prefix + ".bin", dtype="<f4")
-    assert flat.size % rec == 0, f"{prefix}.bin 大小非 record_floats={rec} 的整數倍"
-    data = flat.reshape(-1, rec)
-    if data.shape[0] != manifest["num_samples"]:
-        print(f"[warn] manifest num_samples={manifest['num_samples']} != 實際 {data.shape[0]}")
-    x = data[:, :in_dim]
-    y = data[:, in_dim:]
-    return x, y, manifest
+    mm = np.memmap(prefix + ".bin", dtype="<f4", mode="r")
+    assert mm.size % rec == 0, f"{prefix}.bin 大小非 record_floats={rec} 的整數倍"
+    n = mm.size // rec
+    if n != manifest["num_samples"]:
+        print(f"[warn] manifest num_samples={manifest['num_samples']} != 實際 {n}")
+    return mm.reshape(n, rec), n
+
+
+def streaming_label_stats(mm, idx, in_dim, out2, chunk):
+    """串流(分塊)算 train Y 的 per-column mean/std + 全域 scalar std(供標準化 + rel-RMSE 分母)。
+    避免把 (N, out2) 全載入 RAM(1M×2652×4 ≈ 10GB)。float64 累積防數值漂移。"""
+    n = len(idx)
+    s1 = np.zeros(out2, dtype=np.float64)
+    s2 = np.zeros(out2, dtype=np.float64)
+    for st in range(0, n, chunk):
+        rows = np.asarray(mm[idx[st : st + chunk], in_dim:], dtype=np.float64)
+        s1 += rows.sum(axis=0)
+        s2 += (rows * rows).sum(axis=0)
+    mean = s1 / n
+    var = np.maximum(s2 / n - mean * mean, 0.0)
+    std = np.sqrt(var)
+    tot_n = float(n) * out2
+    tot_mean = s1.sum() / tot_n
+    label_std = math.sqrt(max(s2.sum() / tot_n - tot_mean * tot_mean, 0.0))
+    return mean.astype(np.float32), std.astype(np.float32), label_std
 
 
 # ── 模型 ────────────────────────────────────────────────────────────────────
@@ -110,7 +132,7 @@ def zero_sum_project(x: np.ndarray, cfv_oop: np.ndarray, cfv_ip: np.ndarray,
 
 # ── 訓練 ────────────────────────────────────────────────────────────────────
 def main():
-    ap = argparse.ArgumentParser(description="Tier B river CFVnet 訓練 + ONNX 匯出(骨架)")
+    ap = argparse.ArgumentParser(description="Tier B river CFVnet 訓練 + ONNX 匯出(骨架;memmap)")
     ap.add_argument("--data", required=True, help="資料 prefix(讀 <prefix>.bin/.json)")
     ap.add_argument("--out", default="cfvnet", help="輸出 prefix(<out>.pt / <out>.onnx)")
     ap.add_argument("--epochs", type=int, default=100)
@@ -121,65 +143,70 @@ def main():
     ap.add_argument("--val-frac", type=float, default=0.1)
     ap.add_argument("--limit", type=int, default=0, help=">0 則只取前 N 筆(快速 smoke)")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--stat-chunk", type=int, default=16384, help="標準化串流分塊列數")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     args = ap.parse_args()
 
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
 
-    x_np, y_np, manifest = load_dataset(args.data)
-    if args.limit > 0:
-        x_np, y_np = x_np[: args.limit], y_np[: args.limit]
+    manifest = read_manifest(args.data)
+    mm, n_total = open_memmap(args.data, manifest)
     in_dim = manifest["input_dim"]
-    out_dim = 2 * manifest["output_dim"]
-    print(f"資料:{x_np.shape[0]} 筆,X={in_dim},Y={out_dim}(schema {manifest['schema']})")
+    out2 = 2 * manifest["output_dim"]
+    n = n_total if args.limit <= 0 else min(args.limit, n_total)
+    print(f"資料(memmap):{n}/{n_total} 筆,X={in_dim},Y={out2}(schema {manifest['schema']})")
 
-    # train/val split(決定性 shuffle)
-    n = x_np.shape[0]
+    # train/val split(決定性 shuffle;只存 int 索引,不複製資料)
     perm = np.random.permutation(n)
     n_val = max(1, int(n * args.val_frac))
-    val_idx, tr_idx = perm[:n_val], perm[n_val:]
+    val_idx = perm[:n_val]
+    tr_idx = perm[n_val:]
 
-    x = torch.from_numpy(x_np)
-    y = torch.from_numpy(y_np)
-    x_tr, y_tr = x[tr_idx], y[tr_idx]
-    x_val, y_val = x[val_idx], y[val_idx]
-
-    # 標籤標準化統計(僅用訓練集;eps 防 always-zero combo 的 std=0)
-    y_mean = y_tr.mean(dim=0)
-    y_std = y_tr.std(dim=0).clamp_min(1e-8)
-    # 訓練進度信號:相對 RMSE 的分母 = 全標籤 std(尺度無關門檻基準)
-    label_std = float(y_tr.std().item())
+    # 標籤標準化統計(串流 over train;eps 防 always-zero combo 的 std=0)
+    ym_np, ys_np, label_std = streaming_label_stats(mm, tr_idx, in_dim, out2, args.stat_chunk)
+    ys_np = np.maximum(ys_np, 1e-8)
 
     dev = torch.device(args.device)
-    model = CfvNet(in_dim, out_dim, args.width, args.depth, y_mean, y_std).to(dev)
+    y_mean = torch.from_numpy(ym_np)
+    y_std = torch.from_numpy(ys_np)
+    model = CfvNet(in_dim, out2, args.width, args.depth, y_mean, y_std).to(dev)
     opt = torch.optim.Adam(model.parameters(), lr=args.lr)
     loss_fn = nn.MSELoss()
+    ymd, ysd = y_mean.to(dev), y_std.to(dev)
 
-    tr_loader = DataLoader(TensorDataset(x_tr, y_tr), batch_size=args.batch,
-                           shuffle=True, drop_last=False)
-    x_val_d, y_val_d = x_val.to(dev), y_val.to(dev)
-    y_val_std = ((y_val_d - y_mean.to(dev)) / y_std.to(dev))
+    def read_batch(idx_arr):
+        # memmap gather(sort → I/O 順序友善;batch 為集合,序不影響 SGD)→ 拷成連續 → GPU。
+        rows = np.asarray(mm[np.sort(idx_arr)])
+        xb = torch.from_numpy(rows[:, :in_dim]).to(dev)
+        yb = torch.from_numpy(rows[:, in_dim:]).to(dev)
+        return xb, yb
 
     best_rel = math.inf
     for ep in range(1, args.epochs + 1):
         model.train()
-        for xb, yb in tr_loader:
-            xb, yb = xb.to(dev), yb.to(dev)
-            yb_std = (yb - y_mean.to(dev)) / y_std.to(dev)
+        np.random.shuffle(tr_idx)
+        for st in range(0, len(tr_idx), args.batch):
+            xb, yb = read_batch(tr_idx[st : st + args.batch])
+            yb_std = (yb - ymd) / ysd
             opt.zero_grad()
-            pred_std = model(xb, raw=True)        # 標準化空間訓練(穩定)
-            loss = loss_fn(pred_std, yb_std)
+            loss = loss_fn(model(xb, raw=True), yb_std)  # 標準化空間訓練(穩定)
             loss.backward()
             opt.step()
 
+        # val(串流;單次前傳取 CFV 尺度,標準化空間誤差由反正規化導出)
         model.eval()
+        se, se_std, cnt = 0.0, 0.0, 0
         with torch.no_grad():
-            pred_cfv = model(x_val_d)             # CFV 尺度
-            raw_rmse = torch.sqrt(((pred_cfv - y_val_d) ** 2).mean()).item()
-            rel_rmse = raw_rmse / label_std if label_std > 0 else float("nan")
-            pred_std = model(x_val_d, raw=True)
-            std_rmse = torch.sqrt(((pred_std - y_val_std) ** 2).mean()).item()
+            for st in range(0, len(val_idx), args.batch):
+                xb, yb = read_batch(val_idx[st : st + args.batch])
+                pred = model(xb)  # CFV 尺度
+                se += float(((pred - yb) ** 2).sum())
+                se_std += float((((pred - yb) / ysd) ** 2).sum())  # = 標準化空間平方誤差
+                cnt += yb.numel()
+        raw_rmse = math.sqrt(se / cnt)
+        rel_rmse = raw_rmse / label_std if label_std > 0 else float("nan")
+        std_rmse = math.sqrt(se_std / cnt)
         if rel_rmse < best_rel:
             best_rel = rel_rmse
             torch.save({"model": model.state_dict(), "args": vars(args),
@@ -214,7 +241,7 @@ def main():
         assert max_diff < 1e-3, f"ONNX/PyTorch 輸出不符(max diff {max_diff:.2e})→ 匯出 bake 失效?"
     except ImportError:
         print("(未裝 onnxruntime → 跳過 ONNX/PyTorch 數值對比;建議 pip install onnxruntime 以驗 bake)")
-    print(f"已寫 {args.out}.pt 與 {args.out}.onnx(輸出 [batch, {out_dim}] = cfv_oop|cfv_ip)")
+    print(f"已寫 {args.out}.pt 與 {args.out}.onnx(輸出 [batch, {out2}] = cfv_oop|cfv_ip)")
     print("Rust 端:cfv[:1326]=Y_oop、cfv[1326:]=Y_ip(均 ÷pot 尺度);study 推論用 CPU EP。")
 
 
