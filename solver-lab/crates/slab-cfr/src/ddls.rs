@@ -445,6 +445,8 @@ fn ddls_river_root_splice(
 /// forward reach(private_cards 順序)→ 1326 canonical,且**含 `river` 的 combo 歸 0**
 /// (對齊 exporter 5-board 過濾:訓練時 river 子博弈的 private_cards 已排除 river 阻擋手)。
 fn scatter_reach_river_blocked(reach: &[f32], cards: &[(Card, Card)], river: Card) -> Vec<f32> {
+    // 防上游傳入長度不符的 reach 被 zip 靜默截斷(否則部分 combo reach 悄悄歸 0、PBS 失真)。
+    debug_assert_eq!(reach.len(), cards.len(), "reach 長度須 == private_cards[player] 手數");
     let mut out = vec![0.0f32; NUM_COMBOS];
     for (&w, &(a, b)) in reach.iter().zip(cards.iter()) {
         if a != river && b != river {
@@ -595,8 +597,10 @@ fn ddls_recursive(
             let (lo, hi) = (a * num_hands, (a + 1) * num_hands);
             let (rlo, rhi) = (a * row_size, (a + 1) * row_size);
             // forward reach:對手 reach × 純 σ[a];英雄 reach 原樣。
+            // ⚠️ 用 row_size(= acting 對手手數),非 num_hands(= 英雄手數):OOP/IP range 手數常不同,
+            // 誤用 num_hands 會越界 panic(num_hands>row_size)或截斷 reach(num_hands<row_size)。
             let child_acting: Vec<f32> =
-                (0..num_hands).map(|h| r_acting[h] * pure_sigma[a * row_size + h]).collect();
+                (0..row_size).map(|h| r_acting[h] * pure_sigma[a * row_size + h]).collect();
             let (cro, cri) = if acting == PLAYER_OOP as usize {
                 (child_acting.as_slice(), r_ip)
             } else {
@@ -618,7 +622,12 @@ fn ddls_recursive(
 pub fn ddls_run_iterations(game: &mut SlabGame, net: &dyn CfvNet, cfg: &DdlsConfig, num_iterations: u32) {
     let mut pool = vec![Scratch::default(); game.max_solve_depth + 1];
     for t in 0..num_iterations {
-        let params = DiscountParams::new(t);
+        // 折扣模式須鏡像 oracle solve_iteration:hs_dcfr_n=Some 時走 HS-DCFR,否則固定 DCFR+。
+        // (否則啟用 HS-DCFR 後 ddls 與 run_iterations 折扣係數不同 → 破 TB-1 逐位元契約。)
+        let params = match game.hs_dcfr_n {
+            Some(n) => DiscountParams::new_hs_g(t, n, game.hs_gamma0),
+            None => DiscountParams::new(t),
+        };
         for player in 0..2usize {
             let num_hands = game.private_cards[player].len();
             let d = game.eval_data();
@@ -642,9 +651,9 @@ pub fn ddls_run_iterations(game: &mut SlabGame, net: &dyn CfvNet, cfg: &DdlsConf
 /// 未觸及手(sum=0)留未鎖(reach≈0、不影響可剝削度)。前提:非壓縮(`debug_assert`)。
 fn lock_turn_decision_nodes(game: &mut SlabGame) {
     debug_assert!(!game.compression_enabled, "TB-2 鎖定重解僅非壓縮");
-    if game.locked_nodes.len() != game.node_arena.len() {
-        game.locked_nodes = vec![false; game.node_arena.len()];
-    }
+    // 無條件乾淨重置(TB-2 前提 = 全新 turn 樹;防殘留 UI 鎖〔曾鎖 river 等非 turn 節點〕污染重解)。
+    game.locked_nodes = vec![false; game.node_arena.len()];
+    game.locked_hand_masks.clear();
     for idx in 0..game.node_arena.len() {
         let node = &game.node_arena[idx];
         // turn 決策節點:非 chance/terminal 且 river 未發(river-root 及更深 river.is_some())。
@@ -692,6 +701,12 @@ pub fn ddls_tb2_locked_resolve_exploitability(
 ) -> f32 {
     ddls_run_iterations(game, net, cfg, ddls_iters);
     lock_turn_decision_nodes(game);
+    // 防假 GO:若無 turn 節點被鎖(如 ddls_iters 太小 → turn 累積全 0),reset+重解會退化成純精確解,
+    // 量到 ~= expl_exact 卻與 NN 無關。此守門使該退化在 API 層即 panic,而非靜默回傳假 GO。
+    assert!(
+        game.locked_node_count() > 0,
+        "TB-2:無 turn 決策節點被鎖定(ddls_iters={ddls_iters} 太小?)→ 退化成純精確重解 = 假 GO"
+    );
     game.reset_for_resolve().expect("reset_for_resolve(非壓縮)");
     game.run_iterations(resolve_iters);
     game.finalize();
@@ -970,6 +985,64 @@ mod tests {
             checked += 1;
         }
         assert!(checked > 0, "應比對 ≥1 節點");
+    }
+
+    /// turn 樹但 **OOP 與 IP range 手數不對稱**(AA=6 手 vs KK+,AQs+,KQs=多手)。
+    fn asym_turn_game() -> SlabGame {
+        let card_config = CardConfig {
+            range: ["AA".parse::<Range>().unwrap(), "KK+,AQs+,KQs".parse::<Range>().unwrap()],
+            flop: [
+                Card::new(Rank::Ten, Suit::Diamonds),
+                Card::new(Rank::Nine, Suit::Diamonds),
+                Card::new(Rank::Six, Suit::Hearts),
+            ],
+            turn: Some(Card::new(Rank::Queen, Suit::Clubs)),
+            river: None,
+        };
+        let bet = BetSizeOptions::try_from(("60%, a", "2.5x")).unwrap();
+        let config = TreeConfig {
+            initial_state: BoardState::Turn,
+            starting_pot: 100,
+            effective_stack: 200,
+            rake_rate: 0.0,
+            rake_cap: 0.0,
+            flop_bet_sizes: Default::default(),
+            turn_bet_sizes: [bet.clone(), bet.clone()],
+            river_bet_sizes: [bet.clone(), bet.clone()],
+            turn_donk_sizes: None,
+            river_donk_sizes: None,
+            add_allin_threshold: 1.5,
+            force_allin_threshold: 0.15,
+            merging_threshold: 0.1,
+        };
+        SlabGame::new(card_config, ActionTree::new(config).unwrap()).unwrap()
+    }
+
+    /// **TB-1 不對稱 range 回歸 gate(防 opponent 分支 num_hands/row_size 混用)**:OOP 與 IP 手數不同時,
+    /// `ddls_recursive` 對手分支若誤用 num_hands 迭代 forward reach,IP-hero pass 會在 OOP 對手節點越界 panic
+    /// (num_hands>row_size)或截斷 reach。此測以不對稱 range 跑無截斷 `ddls_run_iterations`,並驗與 oracle
+    /// **逐位元相等** —— 修正前必 panic / 不等,修正後通過。
+    #[test]
+    fn tb1_asym_ranges_ddls_bit_identical_to_oracle() {
+        let n_iters = 16u32;
+        let mut g_oracle = asym_turn_game();
+        let mut g_ddls = asym_turn_game();
+        // 前提:兩玩家手數確實不同(否則此測無意義)。
+        assert_ne!(
+            g_ddls.private_cards[PLAYER_OOP as usize].len(),
+            g_ddls.private_cards[PLAYER_IP as usize].len(),
+            "此回歸測試需 OOP/IP 手數不對稱"
+        );
+        g_oracle.run_iterations(n_iters);
+        ddls_run_iterations(&mut g_ddls, &ZeroNet, &DdlsConfig::default(), n_iters);
+        for (i, (no, nd)) in g_oracle.node_arena.iter().zip(g_ddls.node_arena.iter()).enumerate() {
+            for (h, (a, b)) in no.regrets().iter().zip(nd.regrets().iter()).enumerate() {
+                assert_eq!(a.to_bits(), b.to_bits(), "節點 {i} regrets[{h}] 非逐位元相等");
+            }
+            for (h, (a, b)) in no.strategy().iter().zip(nd.strategy().iter()).enumerate() {
+                assert_eq!(a.to_bits(), b.to_bits(), "節點 {i} strategy[{h}] 非逐位元相等");
+            }
+        }
     }
 
     /// **TB-B2 forward-reach 探針**:截斷**開**時,river-root 邊界餵 NN 的 OOP reach 必為 forward reach
