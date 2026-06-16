@@ -36,4 +36,9 @@ canonical river spot → SlabGame::new → solve(iters)
 
 **常數**:`RECORD_FLOATS = PBS_INPUT_DIM + 2·NUM_COMBOS = 2920 + 2·1326 = 5572`(編譯期 assert 自證)。每筆 `.bin` = `5572 × 4 = 22288` bytes。
 
-> 變更同步:本檔在 slab-nn-export 公開 API 異動時更新;對應 changelog 見 [README.md](../../README.md)。多 spot 取樣器**已建**(DeepStack 式隨機-range 子博弈)。**剩餘下一步(M-B1,部分需環境決策)**:① **spot 分佈定案**(研究決策:pot/stack/bet 多樣化、range 結構化、turn/flop spot)、② PyTorch 訓練 → ONNX、③ `slab-nn` 的 `ort` 推論後端(`inference` feature;sm_120 可能需 source-build)、④ **RMSE≤0.5% pot 的 go/no-go 驗收**。
+### `python/`(訓練骨架,非 Rust;不入 cargo build)
+| 檔案 | 說明 |
+|------|------|
+| **python/train_cfvnet.py** | PyTorch 訓練 + ONNX 匯出**骨架**(讀 `.bin`/`.json` → 訓練 river CFVnet → `<out>.pt`/`.onnx`)。MLP(LayerNorm+GELU);**de-standardization bake 進模型** → ONNX 直接輸出 CFV 尺度(`cfv[:1326]`=Y_oop、`[1326:]`=Y_ip);印**相對 RMSE**(÷標籤 std,訓練進度信號);含可選 `zero_sum_project`(§3.1.4 均勻純量,預設不啟用)。**go/no-go 看 Rust 端 TB-2 exploitability,非此 RMSE**。`py_compile` 過(Python 3.9);跑需 `pip install torch numpy`。 |
+
+> 變更同步:本檔在 slab-nn-export 公開 API 異動時更新;對應 changelog 見 [README.md](../../README.md)。多 spot 取樣器 + PyTorch 訓練骨架**皆已建**。**go/no-go 裁決(2026-06-16)= exploitability-based(TB-2,非裸 RMSE)**。**剩餘下一步(跨進 Python/ort 環境,需拍板)**:① 在有環境的機器跑 `train_cfvnet.py`(PyTorch→ONNX)、② `slab-nn` 的 `ort` 推論後端(`inference` feature;sm_120 可能需 source-build)、③ **把推論接回 DDLS 量 TB-2 可剝削度的 go/no-go**;(spot 分佈擴充 pot/stack/bet/turn/flop 為平行可調項)。
