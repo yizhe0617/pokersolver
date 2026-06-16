@@ -26,3 +26,7 @@ gpu = ["dep:slab-equity-cuda"]
 # 啟用 #[cfg(feature="tier-b")] ddls 模組(街道邊界截斷 + CfvNet splice);
 # **絕不修改** solve_recursive/evaluate_terminal/cfvalue_recursive/best_cfv_recursive(locked oracle)。
 tier-b = ["dep:slab-nn"]
+# Tier B + ONNX 推論後端(TB-2 量測:用真 `OnnxCfvNet` 接 river DDLS 邊界)。
+# `cargo test -p slab-cfr --features inference -- --ignored`(需 NN checkpoint;env SLAB_CFVNET_ONNX)。
+# = tier-b(ddls)+ slab-nn 的 inference feature(ort/CPU-EP);仍 opt-in、預設 off → 不傳染 default build。
+inference = ["tier-b", "slab-nn/inference"]

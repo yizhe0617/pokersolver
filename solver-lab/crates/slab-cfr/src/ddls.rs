@@ -636,6 +636,68 @@ pub fn ddls_run_iterations(game: &mut SlabGame, net: &dyn CfvNet, cfg: &DdlsConf
     }
 }
 
+/// (B) TB-2 量測輔助:把所有 **turn 決策節點**(player 節點、`river.is_none()` ⇒ river-root 及其下不含)
+/// 標記為鎖定,mask = 累積策略 per-hand 有觸及(sum>0)的手。**不改 `node.strategy`**:重解時
+/// [`overwrite_locked_columns`] 讀累積的正規化(= 平均策略),恰為 DDLS 解出的 turn 平均策略 σ̄_ddls。
+/// 未觸及手(sum=0)留未鎖(reach≈0、不影響可剝削度)。前提:非壓縮(`debug_assert`)。
+fn lock_turn_decision_nodes(game: &mut SlabGame) {
+    debug_assert!(!game.compression_enabled, "TB-2 鎖定重解僅非壓縮");
+    if game.locked_nodes.len() != game.node_arena.len() {
+        game.locked_nodes = vec![false; game.node_arena.len()];
+    }
+    for idx in 0..game.node_arena.len() {
+        let node = &game.node_arena[idx];
+        // turn 決策節點:非 chance/terminal 且 river 未發(river-root 及更深 river.is_some())。
+        if node.is_terminal() || node.is_chance() || node.river.is_some() {
+            continue;
+        }
+        let player = node.player();
+        let num_actions = node.num_actions;
+        let num_hands = game.private_cards[player].len();
+        let cum = node.strategy();
+        let mut mask = vec![false; num_hands];
+        let mut any = false;
+        for (h, m) in mask.iter_mut().enumerate() {
+            let sum: f32 = (0..num_actions).map(|a| cum[a * num_hands + h]).sum();
+            if sum > 0.0 {
+                *m = true;
+                any = true;
+            }
+        }
+        if any {
+            game.locked_nodes[idx] = true;
+            game.locked_hand_masks.insert(idx, mask);
+        }
+    }
+}
+
+/// 【⑤ TB-2 權威量測】把 DDLS(NN 邊界)解出的 **turn 平均策略鎖定** → **river 子樹精確重解** →
+/// 全樹 [`compute_exploitability`](SlabGame::compute_exploitability)。回 σ̄_ddls(turn)+ 精確(river) 的
+/// **全樹可剝削度**(籌碼;÷ 起始 pot 得尺度無關 go/no-go,設計書 §6 ≤ 2% pot)。
+///
+/// 對齊使用者「對精確解的可剝削度」裁決(2026-06-17):量到的是 **NN 誤差害 turn 策略偏掉、再被精確
+/// best-response 剝削**的真實損失 —— **非**設計書 M11 的 in-arena 必要非充分量(那種把 NN 值當葉、
+/// solver 本就對其最佳化 → 恆低、抓不到 NN 誤差)。
+///
+/// 步驟:① [`ddls_run_iterations`](截斷開、NN 邊界,`ddls_iters`)→ turn 節點累積 σ̄_ddls;
+/// ② 鎖所有 turn 決策節點([`lock_turn_decision_nodes`]);③ [`SlabGame::reset_for_resolve`]
+/// (保留鎖定手累積、歸零 river);④ [`SlabGame::run_iterations`](`resolve_iters`,精確、turn 凍結);
+/// ⑤ [`SlabGame::finalize`] + `compute_exploitability`。**前提**:非壓縮、無預存鎖(全新 turn 樹)。
+pub fn ddls_tb2_locked_resolve_exploitability(
+    game: &mut SlabGame,
+    net: &dyn CfvNet,
+    cfg: &DdlsConfig,
+    ddls_iters: u32,
+    resolve_iters: u32,
+) -> f32 {
+    ddls_run_iterations(game, net, cfg, ddls_iters);
+    lock_turn_decision_nodes(game);
+    game.reset_for_resolve().expect("reset_for_resolve(非壓縮)");
+    game.run_iterations(resolve_iters);
+    game.finalize();
+    game.compute_exploitability()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*; // 含 NUM_COMBOS / Action / PLAYER_* / Street(父模組已匯入)
@@ -953,6 +1015,116 @@ mod tests {
             assert!(s >= 0.0, "邊界 {i} reach-sum 須非負:{s}");
             assert!(s <= range_sum + eps, "邊界 {i} reach-sum {s} 不應超 range-sum {range_sum}");
         }
+    }
+
+    /// **TB-2 鎖定生效 gate(快,ZeroNet 免 NN)**:防「鎖定沒套用 → reset+重解退化成精確解 = 假 GO」。
+    /// 證 [`lock_turn_decision_nodes`] 在 DDLS 解後鎖到 **≥1 turn 決策節點**,且鎖到的**全是** turn 決策
+    /// 節點(`!terminal && !chance && river.is_none()`)—— river-root 及更深(`river.is_some()`)不鎖。
+    #[test]
+    fn tb_b2_lock_turn_nodes_applies() {
+        let mut g = tiny_turn_game();
+        let cfg = DdlsConfig { truncate_at_turn: false, truncate_at_river: true };
+        assert_eq!(g.locked_node_count(), 0, "解前無鎖");
+        ddls_run_iterations(&mut g, &ZeroNet, &cfg, 16);
+        lock_turn_decision_nodes(&mut g);
+        let n_locked = g.locked_node_count();
+        assert!(n_locked > 0, "lock_turn_decision_nodes 須鎖 ≥1 turn 決策節點(否則 TB-2 退化成精確解)");
+        // 鎖到的全是 turn 決策節點;river-root 及更深不可鎖。
+        for idx in 0..g.node_arena.len() {
+            if g.locked_nodes.get(idx).copied().unwrap_or(false) {
+                let n = &g.node_arena[idx];
+                assert!(
+                    !n.is_terminal() && !n.is_chance() && n.river.is_none(),
+                    "鎖定節點 {idx} 須為 turn 決策節點(非 chance/terminal、river 未發)"
+                );
+            }
+        }
+    }
+
+    /// **④ onnx 端到端 smoke(`#[ignore]`,需 NN checkpoint)**:`SLAB_CFVNET_ONNX=<…cfvnet.onnx>` 載真
+    /// `OnnxCfvNet` → 接 river DDLS 邊界跑 `ddls_run_iterations`(turn 樹、`truncate_at_river`)→ finalize,
+    /// 斷言 root 平均策略**全有限**(真 net 穿線無 NaN/inf)。⚠️ 印出的 `compute_exploitability` 是
+    /// **full-arena**(含未解 river 子樹 = 均勻)→ **非 TB-2 指標**;真 TB-2 截斷感知量測見 ⑤。
+    #[cfg(feature = "inference")]
+    #[test]
+    #[ignore = "需 NN checkpoint:設 SLAB_CFVNET_ONNX=<path/cfvnet_1m.onnx> 再 --ignored"]
+    fn tb_b2_onnx_net_runs_through_ddls() {
+        let path = match std::env::var("SLAB_CFVNET_ONNX") {
+            Ok(p) => p,
+            Err(_) => {
+                eprintln!("[TB-B2 smoke] 跳過:未設 SLAB_CFVNET_ONNX");
+                return;
+            }
+        };
+        let net = slab_nn::OnnxCfvNet::from_file(&path).expect("載入 cfvnet onnx");
+        let mut game = tiny_turn_game();
+        let cfg = DdlsConfig { truncate_at_turn: false, truncate_at_river: true };
+        ddls_run_iterations(&mut game, &net, &cfg, 64);
+        game.finalize();
+        let strat = game.root_average_strategy();
+        assert!(!strat.is_empty(), "root 平均策略非空");
+        assert!(strat.iter().all(|x| x.is_finite()), "root 平均策略須全有限(真 net 無 NaN/inf)");
+        let full_arena_expl = game.compute_exploitability();
+        assert!(full_arena_expl.is_finite(), "full-arena exploitability 須有限");
+        eprintln!(
+            "[TB-B2 smoke] onnx={path} root_strat_len={} full-arena-expl(非 TB-2 指標)={full_arena_expl:.4}",
+            strat.len()
+        );
+    }
+
+    /// **⑤ TB-2 權威量測(`#[ignore]`,需 NN checkpoint)**:(B) 鎖 DDLS turn 平均策略 + river 精確重解
+    /// + 全樹可剝削度,對使用者「對精確解的可剝削度」裁決。印 `expl_exact`(精確全解地板)、`expl_ddls`
+    /// (σ̄_ddls(turn)+精確 river)、NN-gap、go/no-go(≤ 2% pot)。⚠️ `tiny_turn_game` 用固定 range,對
+    /// 隨機-range 訓練的 net 屬 **OOD** → 數字反映「NN 品質 + OOD + trunk 迭代數」綜合,非純 NN 上限。
+    #[cfg(feature = "inference")]
+    #[test]
+    #[ignore = "需 NN checkpoint:設 SLAB_CFVNET_ONNX=<path/cfvnet_1m.onnx> 再 --ignored"]
+    fn tb_b2_locked_resolve_exploitability() {
+        let path = match std::env::var("SLAB_CFVNET_ONNX") {
+            Ok(p) => p,
+            Err(_) => {
+                eprintln!("[TB-2] 跳過:未設 SLAB_CFVNET_ONNX");
+                return;
+            }
+        };
+        let net = slab_nn::OnnxCfvNet::from_file(&path).expect("載入 cfvnet onnx");
+        let cfg = DdlsConfig { truncate_at_turn: false, truncate_at_river: true };
+        let pot = 100.0f32; // tiny_turn_game starting_pot
+
+        // 基準:全樹精確解的可剝削度(收斂地板;DDLS 應 ≥ 此)。
+        let mut exact = tiny_turn_game();
+        exact.run_iterations(1500);
+        exact.finalize();
+        let expl_exact = exact.compute_exploitability();
+
+        // DDLS(NN 邊界)→ 鎖 turn → 精確重解 river → 全樹可剝削度。
+        let mut g = tiny_turn_game();
+        let expl_ddls = ddls_tb2_locked_resolve_exploitability(&mut g, &net, &cfg, 300, 1000);
+
+        // 防假 GO:鎖定須生效(否則退化成精確重解)+ 量 σ̄_ddls vs σ̄_exact 差異。
+        // L1≈0 = 可疑(鎖失敗 / NN 完美再現精確解);L1>0 + expl 低 = 真結果(NN 導引 turn 仍近最優)。
+        let locked = g.locked_node_count();
+        assert!(locked > 0, "TB-2 鎖定須生效(locked_node_count>0);否則退化成精確重解 = 假 GO");
+        let (s_ddls, s_exact) = (g.root_average_strategy(), exact.root_average_strategy());
+        let root_l1: f32 = s_ddls.iter().zip(&s_exact).map(|(a, b)| (a - b).abs()).sum::<f32>()
+            / s_ddls.len().max(1) as f32;
+
+        let pct_ddls = 100.0 * expl_ddls / pot;
+        let pct_exact = 100.0 * expl_exact / pot;
+        let pct_gap = 100.0 * (expl_ddls - expl_exact) / pot;
+        eprintln!(
+            "[TB-2] pot={pot} expl_exact={expl_exact:.4}({pct_exact:.3}%) \
+             expl_ddls={expl_ddls:.4}({pct_ddls:.3}%) NN-gap={pct_gap:.3}%"
+        );
+        eprintln!(
+            "[TB-2] locked_turn_nodes={locked} root-strat-L1(σ̄_ddls vs σ̄_exact)={root_l1:.5} \
+             (≈0 ⇒ 鎖失敗或 NN 完美再現;>0 + 低 expl ⇒ 真:NN 導引 turn 仍近最優)"
+        );
+        eprintln!(
+            "[TB-2] go/no-go(≤2% pot):{}",
+            if pct_ddls <= 2.0 { "GO" } else { "NO-GO(NN 誤差過高 / range OOD / trunk 迭代不足)" }
+        );
+        assert!(expl_ddls.is_finite() && expl_ddls >= 0.0, "expl_ddls 須有限非負");
     }
 
     /// 真 turn 樹掃 `is_river_root_boundary`:turn-root(prev=None)非邊界;每個邊界皆「決策 + prev=Chance +
