@@ -407,9 +407,11 @@ fn ddls_walk_node(
 // - **不支援節點鎖定 / int16 壓縮**(DDLS 解為全新解、無 UI 鎖):`debug_assert` 守此前提 →
 //   免依賴 private 的 `overwrite_locked_columns` / 壓縮路徑。oracle 在無鎖無壓縮下本就走相同分支。
 //
-// **forward reach(§M10)**:`r_oop`/`r_ip` = 雙方到本節點的前向到達權重(per-player private_cards 順序);
-// 在邊界餵 NN(見 [`ddls_river_root_splice`])。**本版(②a)沿樹原樣傳遞為佔位**(僅字面 root 正確);
-// 決策節點「× 該玩家策略」的真傳播留 ②b(只影響 TB-2;TB-1 截斷關 → reach 不被讀)。
+// **forward reach(§M10,②b 已實作)**:`r_oop`/`r_ip` = 雙方到本節點的前向到達權重(per-player
+// private_cards 順序),在邊界餵 NN(見 [`ddls_river_root_splice`])。**決策節點**:acting player
+// (`node.player()`)的 reach × 其**純**策略 σ[a] 傳入子,對手 reach 原樣;chance / 單動作節點 reach 不變
+// (σ=1 或不改 belief)。只影響 TB-2(截斷開);TB-1 截斷關 → 邊界不觸發 → reach 永不被讀 →
+// regrets/strategy 逐位元不變(hero 分支 regret-matching 上移亦不改 σ:本節點 regrets 子遞迴期間不變)。
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// river-root 邊界 splice:forward reach → scatter 1326(river 阻擋歸 0)→ CFVnet(×pot 籌碼單位)→
@@ -529,15 +531,27 @@ fn ddls_recursive(
 
     if node.player() == player {
         // 英雄節點(共用 oracle 路徑;無鎖無壓縮)。
+        // ②b §M10:regret-matching **上移到子遞迴前**(本節點 regrets 子遞迴期間不變 → frame.strat
+        // 與「移後計算」逐位元相同;提早取得 σ 僅為 forward-reach 傳播)。
+        regret_matching_into(&mut frame.strat, &mut frame.denom, node.regrets(), num_actions);
+        // forward reach:acting(= 英雄)reach × σ[a] 傳入子,對手 reach 原樣(§M10)。
+        let acting = node.player();
+        let r_acting = if acting == PLAYER_OOP as usize { r_oop } else { r_ip };
         for a in 0..num_actions {
             let (lo, hi) = (a * num_hands, (a + 1) * num_hands);
+            let base = a * num_hands;
+            let child_acting: Vec<f32> =
+                (0..num_hands).map(|h| r_acting[h] * frame.strat[base + h]).collect();
+            let (cro, cri) = if acting == PLAYER_OOP as usize {
+                (child_acting.as_slice(), r_ip)
+            } else {
+                (r_oop, child_acting.as_slice())
+            };
             ddls_recursive(
-                &mut frame.cfv[lo..hi], game, children.start + a, player, cfreach, r_oop, r_ip,
+                &mut frame.cfv[lo..hi], game, children.start + a, player, cfreach, cro, cri,
                 params, d, cfg, net, tail,
             );
         }
-        // 策略 = regret-matching(共用 oracle 常式 → 逐位元同)。
-        regret_matching_into(&mut frame.strat, &mut frame.denom, node.regrets(), num_actions);
         // node CFV = Σ_a σ[a]·cfv[a](共用 oracle SIMD)。
         crate::simd::node_cfv_mac(&mut result[..num_hands], &frame.strat, &frame.cfv, num_actions);
         // DCFR+ 累積更新(f32 路徑,逐字鏡像 oracle solver.rs:765-790)。
@@ -566,6 +580,11 @@ fn ddls_recursive(
         // 對手節點(共用 oracle 路徑;無鎖):策略乘進 reach,遞迴後加總,不更新累積量。
         regret_matching_into(&mut frame.strat, &mut frame.denom, node.regrets(), num_actions);
         let row_size = cfreach.len();
+        // ②b §M10:對手(= acting)forward reach 需 **純** σ → 於 cfreach 乘入前快照。
+        let acting = node.player();
+        let r_acting = if acting == PLAYER_OOP as usize { r_oop } else { r_ip };
+        let pure_sigma = frame.strat.clone();
+        // oracle:σ ← σ × cfreach(= 子 cfreach)—— 原樣不動。
         for a in 0..num_actions {
             let base = a * row_size;
             for h in 0..row_size {
@@ -575,9 +594,17 @@ fn ddls_recursive(
         for a in 0..num_actions {
             let (lo, hi) = (a * num_hands, (a + 1) * num_hands);
             let (rlo, rhi) = (a * row_size, (a + 1) * row_size);
+            // forward reach:對手 reach × 純 σ[a];英雄 reach 原樣。
+            let child_acting: Vec<f32> =
+                (0..num_hands).map(|h| r_acting[h] * pure_sigma[a * row_size + h]).collect();
+            let (cro, cri) = if acting == PLAYER_OOP as usize {
+                (child_acting.as_slice(), r_ip)
+            } else {
+                (r_oop, child_acting.as_slice())
+            };
             ddls_recursive(
                 &mut frame.cfv[lo..hi], game, children.start + a, player, &frame.strat[rlo..rhi],
-                r_oop, r_ip, params, d, cfg, net, tail,
+                cro, cri, params, d, cfg, net, tail,
             );
         }
         crate::simd::node_cfv_sum(&mut result[..num_hands], &frame.cfv, num_actions);
@@ -881,6 +908,51 @@ mod tests {
             checked += 1;
         }
         assert!(checked > 0, "應比對 ≥1 節點");
+    }
+
+    /// **TB-B2 forward-reach 探針**:截斷**開**時,river-root 邊界餵 NN 的 OOP reach 必為 forward reach
+    /// (= range × ∏ 自身策略 σ,river-blocked→0),**非** ②a 佔位的原樣 range。捕捉式 net 抓每個邊界 PBS 的
+    /// reach 區段(`slab-nn` 佈局:OOP reach = `pbs[0..NUM_COMBOS]`,verbatim 無正規化),斷言:
+    /// (a) 至少一邊界 reach-sum **嚴格 < range-sum** → 證 ×σ 已乘入(②a 原樣傳遞 == range → 此斷言失敗 = 判別點);
+    /// (b) 全部邊界 reach-sum **∈ [0, range-sum]** → reach 單調不超 range(σ≤1 + river 阻擋只會縮小)。
+    /// 1 迭代即足:player=0 pass 全節點 regrets=0 → 均勻 σ,turn-root(≥2 動作)的 ∏σ ≤ ½ → 嚴格縮小。
+    #[test]
+    fn tb_b2_forward_reach_multiplied_at_river_boundary() {
+        use std::sync::Mutex;
+        // 捕捉式 net:記錄每次邊界 PBS 的 OOP reach 區段加總(CfvNet: Send+Sync → 用 Mutex,非 RefCell)。
+        struct CaptureNet {
+            oop_sums: Mutex<Vec<f32>>,
+        }
+        impl CfvNet for CaptureNet {
+            fn boundary_cfv(&self, pbs: &[f32]) -> CfvOutput {
+                assert_eq!(pbs.len(), PBS_INPUT_DIM, "PBS 維度");
+                let oop_sum: f32 = pbs[0..NUM_COMBOS].iter().sum();
+                self.oop_sums.lock().unwrap().push(oop_sum);
+                CfvOutput { cfv_oop: vec![0.0; NUM_COMBOS], cfv_ip: vec![0.0; NUM_COMBOS] }
+            }
+        }
+
+        let mut game = tiny_turn_game();
+        let range_sum: f32 = game.initial_weights[PLAYER_OOP as usize].iter().sum();
+        assert!(range_sum > 0.0, "OOP range 非空");
+
+        let net = CaptureNet { oop_sums: Mutex::new(Vec::new()) };
+        let cfg = DdlsConfig { truncate_at_turn: false, truncate_at_river: true };
+        ddls_run_iterations(&mut game, &net, &cfg, 1);
+
+        let sums = net.oop_sums.lock().unwrap().clone();
+        assert!(!sums.is_empty(), "truncate_at_river 的 turn 樹至少命中 1 個 river-root 邊界");
+        let eps = 1e-3 * range_sum.max(1.0);
+        // (a) ×σ 已乘入:至少一邊界嚴格 < range(②a 佔位會 == range → 失敗)。
+        assert!(
+            sums.iter().any(|&s| s < range_sum - eps),
+            "無邊界 reach-sum < range-sum {range_sum} → ×σ 未乘入(疑回退 ②a):{sums:?}"
+        );
+        // (b) reach ∈ [0, range](σ≤1 + 阻擋單調縮小)。
+        for (i, &s) in sums.iter().enumerate() {
+            assert!(s >= 0.0, "邊界 {i} reach-sum 須非負:{s}");
+            assert!(s <= range_sum + eps, "邊界 {i} reach-sum {s} 不應超 range-sum {range_sum}");
+        }
     }
 
     /// 真 turn 樹掃 `is_river_root_boundary`:turn-root(prev=None)非邊界;每個邊界皆「決策 + prev=Chance +
