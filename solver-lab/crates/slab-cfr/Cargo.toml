@@ -15,7 +15,14 @@ slab-bunching.workspace = true   # M2-B:set_bunching_effect(&BunchingData)
 rayon.workspace = true           # M1-X3:chance fanout 平行(best_cfv 唯讀 + solve_recursive)
 # M3 Phase 1:river 全-CFR-on-GPU。feature-gated → 預設 workspace build 不拉 CUDA(無 GPU 機器仍綠)。
 slab-equity-cuda = { workspace = true, optional = true }
+# Tier B(DDLS + CFVnet):僅 tier-b feature 拉入。slab-nn 只依賴 slab-core(無循環);
+# 預設 off → ddls 模組不編入 → oracle 無鎖路徑逐位元不變。
+slab-nn = { workspace = true, optional = true }
 
 [features]
 # 啟用 GPU 後端(M3 Phase 1+)。`cargo test -p slab-cfr --features gpu`。
 gpu = ["dep:slab-equity-cuda"]
+# Tier B(DDLS + CFVnet,opt-in,加性)。`cargo test -p slab-cfr --features tier-b`。
+# 啟用 #[cfg(feature="tier-b")] ddls 模組(街道邊界截斷 + CfvNet splice);
+# **絕不修改** solve_recursive/evaluate_terminal/cfvalue_recursive/best_cfv_recursive(locked oracle)。
+tier-b = ["dep:slab-nn"]

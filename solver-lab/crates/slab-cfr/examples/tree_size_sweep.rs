@@ -10,6 +10,9 @@
 //! 跑法:
 //!   cargo run --release --example tree_size_sweep -p slab-cfr --manifest-path C:/pokersolver/pokersolver/solver-lab/Cargo.toml
 
+// 模組 doc 清單沿用 lib 排版風格;比照 slab-cfr lib crate-level allow。
+#![allow(clippy::doc_lazy_continuation)]
+
 use std::io::Write;
 use std::time::Instant;
 

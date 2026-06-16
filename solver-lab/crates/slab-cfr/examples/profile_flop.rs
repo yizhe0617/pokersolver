@@ -3,6 +3,9 @@
 //! 跑法:
 //!   cargo run --release --example profile_flop -p slab-cfr --manifest-path C:\pokersolver\pokersolver\solver-lab\Cargo.toml
 
+// run() 參數本多(example 量測工具,非引擎熱函式);比照 slab-cfr lib crate-level allow。
+#![allow(clippy::too_many_arguments)]
+
 use std::io::Write;
 use std::time::Instant;
 

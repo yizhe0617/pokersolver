@@ -770,6 +770,7 @@ dependencies = [
  "slab-equity",
  "slab-equity-cuda",
  "slab-eval",
+ "slab-nn",
  "slab-tree",
 ]
 

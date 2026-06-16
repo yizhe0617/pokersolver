@@ -35,6 +35,12 @@ pub mod gpu_export;
 #[cfg(feature = "gpu")]
 pub mod gpu_dense_terminal;
 
+// Tier B(DDLS + CFVnet):opt-in `tier-b` feature。**加性**模組 —— 街道邊界截斷 + CfvNet splice;
+// **絕不修改** solve_recursive/evaluate_terminal/cfvalue_recursive/best_cfv_recursive(locked oracle)。
+// feature off(預設)時不編入 → 既有 20 CPU + 6 GPU oracle gate 路徑逐位元不變。
+#[cfg(feature = "tier-b")]
+pub mod ddls;
+
 pub use node::SlabNode;
 pub use game::{CardConfig, SlabGame};
 pub use storage::STORAGE_MODEL;

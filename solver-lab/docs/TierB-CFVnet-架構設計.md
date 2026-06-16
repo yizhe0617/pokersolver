@@ -471,7 +471,7 @@ pub trait CfvNet: Sync + Send {                 // Sync → rayon chance fanout 
 
 ```
 dataset.h5（每份 10,000 samples）：
-  /X          shape (N, 2917) dtype float32
+  /X          shape (N, 2920) dtype float32   # = PBS_INPUT_DIM(H7 統一)
   /Y_oop      shape (N, 1326) dtype float16  + validity_mask
   /Y_ip       shape (N, 1326) dtype float16  + validity_mask
   /pot_scale  shape (N,)      dtype float32   # 反正規化
