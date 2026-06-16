@@ -48,6 +48,18 @@ pub trait CfvNet: Send + Sync {
     fn input_dim(&self) -> usize {
         PBS_INPUT_DIM
     }
+
+    /// **批次邊界查詢**:`pbs_batch` = `n` 筆連續排列的 PBS(`n × PBS_INPUT_DIM` f32),回 `n` 個
+    /// [`CfvOutput`](序與輸入一致)。**預設逐筆呼叫 [`boundary_cfv`](Self::boundary_cfv)**(語義等價、
+    /// 供 mock / CPU 後端);GPU/ONNX 後端可覆寫為單次 batched run 攤平 per-call overhead
+    /// (DDLS chance fanout 一個 river chance 節點的所有 river-root 邊界批次成一次推論)。
+    /// **數值須與逐筆呼叫逐位元等價**(同模型、同輸入、決定性 EP)→ 批次化不改 TB-1/TB-2 結果。
+    fn boundary_cfv_batch(&self, pbs_batch: &[f32], n: usize) -> Vec<CfvOutput> {
+        debug_assert_eq!(pbs_batch.len(), n * PBS_INPUT_DIM, "批次 PBS 長度須 == n × PBS_INPUT_DIM");
+        (0..n)
+            .map(|i| self.boundary_cfv(&pbs_batch[i * PBS_INPUT_DIM..(i + 1) * PBS_INPUT_DIM]))
+            .collect()
+    }
 }
 
 #[cfg(test)]

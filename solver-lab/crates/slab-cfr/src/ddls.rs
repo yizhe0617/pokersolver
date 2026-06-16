@@ -414,8 +414,52 @@ fn ddls_walk_node(
 // regrets/strategy 逐位元不變(hero 分支 regret-matching 上移亦不改 σ:本節點 regrets 子遞迴期間不變)。
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// river-root 邊界 splice:forward reach → scatter 1326(river 阻擋歸 0)→ CFVnet(×pot 籌碼單位)→
-/// gather 回 `result`(per private_cards[player] 順序;river 阻擋手 = 0)。
+/// river-root pot(籌碼單位 = `starting_pot + 2×node.amount`)。供 ×pot 還原 NN 的 pot-normalised CFV(fork #2)。
+fn river_root_pot(game: &SlabGame, node: &SlabNode) -> f32 {
+    let amt = node.amount.max(0);
+    (game.tree_config.starting_pot + 2 * amt).max(0) as f32
+}
+
+/// river-root 邊界 NN **輸入**:forward reach → scatter 1326(river 阻擋歸 0)→ [`river_root_pbs`]。
+/// 與 NN 呼叫分離,使 chance fanout 可把多 river-root 邊界的 PBS 收集成批次(見 chance 分支)。
+fn boundary_pbs_scattered(
+    game: &SlabGame,
+    node: &SlabNode,
+    r_oop: &[f32],
+    r_ip: &[f32],
+    d: &EvalData,
+) -> Vec<f32> {
+    let river = node.river.expect("river-root river 已發(is_river_root_boundary 保證)");
+    let r_oop_1326 = scatter_reach_river_blocked(r_oop, &d.private_cards[PLAYER_OOP as usize], river);
+    let r_ip_1326 = scatter_reach_river_blocked(r_ip, &d.private_cards[PLAYER_IP as usize], river);
+    river_root_pbs(game, node, &r_oop_1326, &r_ip_1326)
+}
+
+/// NN **原始**(pot-normalised)`CfvOutput` → **×pot 還原籌碼單位 + gather** 回 `dst`
+/// (per private_cards[player] 順序;river 阻擋手 = 0)。單筆 splice 與批次分發共用此後置。
+fn gather_boundary_cfv_into(
+    dst: &mut [f32],
+    out: &CfvOutput,
+    player: usize,
+    node: &SlabNode,
+    pot: f32,
+    d: &EvalData,
+) {
+    let river = node.river.expect("river-root river 已發");
+    let cfv = if player == PLAYER_OOP as usize { &out.cfv_oop } else { &out.cfv_ip };
+    // river 阻擋手 → 0(其 reach=0、上游 river chance 聚合亦不計;與全解該手 CFV→0 一致)。
+    for (h, &(a, b)) in d.private_cards[player].iter().enumerate() {
+        dst[h] = if a == river || b == river {
+            0.0
+        } else {
+            cfv[combo_index(HoleCards::new(a, b).expect("private_cards combo 必相異"))] * pot
+        };
+    }
+}
+
+/// river-root 邊界 splice(**單筆**):PBS → `CfvNet`(原始)→ ×pot + gather 回 `result`。
+/// chance fanout 對多 river-root 邊界改走 [`CfvNet::boundary_cfv_batch`] 批次(見 chance 分支),
+/// 與此單筆**逐位元等價**(同 PBS、同 net、×pot/gather 共用 helper)。
 fn ddls_river_root_splice(
     result: &mut [f32],
     game: &SlabGame,
@@ -426,20 +470,9 @@ fn ddls_river_root_splice(
     d: &EvalData,
     net: &dyn CfvNet,
 ) {
-    let river = node.river.expect("river-root river 已發(is_river_root_boundary 保證)");
-    let r_oop_1326 = scatter_reach_river_blocked(r_oop, &d.private_cards[PLAYER_OOP as usize], river);
-    let r_ip_1326 = scatter_reach_river_blocked(r_ip, &d.private_cards[PLAYER_IP as usize], river);
-    // ×river-root pot 還原籌碼單位(fork #2)。
-    let out = cfvnet_river_boundary(game, node, &r_oop_1326, &r_ip_1326, net);
-    let cfv = if player == PLAYER_OOP as usize { &out.cfv_oop } else { &out.cfv_ip };
-    // gather:river 阻擋手 → 0(其 reach=0、上游 river chance 聚合亦不計;與全解該手 CFV→0 一致)。
-    for (h, &(a, b)) in d.private_cards[player].iter().enumerate() {
-        result[h] = if a == river || b == river {
-            0.0
-        } else {
-            cfv[combo_index(HoleCards::new(a, b).expect("private_cards combo 必相異"))]
-        };
-    }
+    let pbs = boundary_pbs_scattered(game, node, r_oop, r_ip, d);
+    let out = net.boundary_cfv(&pbs);
+    gather_boundary_cfv_into(result, &out, player, node, river_root_pot(game, node), d);
 }
 
 /// forward reach(private_cards 順序)→ 1326 canonical,且**含 `river` 的 combo 歸 0**
@@ -510,20 +543,53 @@ fn ddls_recursive(
     frame.cfv.resize(num_actions * num_hands, 0.0);
 
     if is_chance {
-        // 機會節點:cf 除數(共用 oracle 常式)+ **序列**子遞迴 + chance_sum_with_iso 聚合。
+        // 機會節點:cf 除數(共用 oracle 常式)+ 子遞迴 + chance_sum_with_iso 聚合。
+        // **批次化**:river chance 的子多為 river-root 邊界 → 收集其 PBS 一次 `boundary_cfv_batch`
+        // 取代逐子單筆 NN,攤平 per-call overhead;非邊界子(終端/較深)正常遞迴。與逐筆**逐位元等價**。
         let cf = ((if node.turn.is_none() { 45 } else { 44 }) - d.bunching_dead) as f32;
         frame.strat.clear();
         frame.strat.extend(cfreach.iter().map(|&x| x / cf));
+        let mut batch_pbs: Vec<f32> = Vec::new();
+        let mut batch_actions: Vec<usize> = Vec::new();
         {
             let cfv = &mut frame.cfv; // 與 frame.strat 為不相交欄位 → 同時借用無衝突。
             let strat: &[f32] = &frame.strat;
             for a in 0..num_actions {
+                let child = children.start + a;
+                if is_river_root_boundary(&game.node_arena[child], cfg) {
+                    // 邊界子:收集 PBS,NN 延到批次(此 slot 暫不填,批次後 gather)。
+                    batch_pbs.extend_from_slice(&boundary_pbs_scattered(
+                        game,
+                        &game.node_arena[child],
+                        r_oop,
+                        r_ip,
+                        d,
+                    ));
+                    batch_actions.push(a);
+                } else {
+                    // 非邊界子(終端 / 較深):cfreach = ÷cf 後整條 strat(同 oracle);forward reach 原樣傳下
+                    // (chance 牌不改 belief;river 阻擋於邊界處理)。
+                    let (lo, hi) = (a * num_hands, (a + 1) * num_hands);
+                    ddls_recursive(
+                        &mut cfv[lo..hi], game, child, player, strat, r_oop, r_ip, params, d, cfg,
+                        net, tail,
+                    );
+                }
+            }
+        }
+        // 批次 NN → 分發(×pot + gather)到各邊界子的 cfv slot。
+        if !batch_actions.is_empty() {
+            let outs = net.boundary_cfv_batch(&batch_pbs, batch_actions.len());
+            for (i, &a) in batch_actions.iter().enumerate() {
+                let node_child = &game.node_arena[children.start + a];
                 let (lo, hi) = (a * num_hands, (a + 1) * num_hands);
-                // chance 子的 cfreach = ÷cf 後的整條 strat(同 oracle);forward reach 原樣傳下
-                // (chance 牌不改 belief;river 阻擋於邊界處理)。
-                ddls_recursive(
-                    &mut cfv[lo..hi], game, children.start + a, player, strat, r_oop, r_ip,
-                    params, d, cfg, net, tail,
+                gather_boundary_cfv_into(
+                    &mut frame.cfv[lo..hi],
+                    &outs[i],
+                    player,
+                    node_child,
+                    river_root_pot(game, node_child),
+                    d,
                 );
             }
         }

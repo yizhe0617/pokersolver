@@ -86,6 +86,46 @@ impl CfvNet for OnnxCfvNet {
             cfv_ip: data[NUM_COMBOS..].to_vec(),
         }
     }
+
+    /// 批次覆寫:`n` 筆 PBS 一次 ONNX run([n, PBS_INPUT_DIM] → [n, 2·NUM_COMBOS])→ 攤平 per-call
+    /// overhead(thread-pool 同步 / kernel launch queue)。**與逐筆 `boundary_cfv` 逐位元等價**
+    /// (同模型、同輸入、Level1 + 單執行緒決定性 EP;batched 僅省固定開銷、不改 reduction 序)。
+    fn boundary_cfv_batch(&self, pbs_batch: &[f32], n: usize) -> Vec<CfvOutput> {
+        assert_eq!(pbs_batch.len(), n * PBS_INPUT_DIM, "批次 PBS 長度須 == n × {PBS_INPUT_DIM}");
+        if n == 0 {
+            return Vec::new();
+        }
+        let input = Tensor::from_array((vec![n, PBS_INPUT_DIM], pbs_batch.to_vec()))
+            .expect("build ONNX batch input tensor");
+        let mut session = self.session.lock().unwrap_or_else(|e| e.into_inner());
+        let outputs = session.run(inputs![input]).expect("ONNX batch inference run");
+        let (shape, data) = outputs[0]
+            .try_extract_tensor::<f32>()
+            .expect("extract f32 batch output tensor");
+        assert_eq!(
+            data.len(),
+            n * 2 * NUM_COMBOS,
+            "CFVnet 批次輸出元素數須 {} (= n × 2·NUM_COMBOS),實得 {}",
+            n * 2 * NUM_COMBOS,
+            data.len()
+        );
+        assert_eq!(
+            shape.last().copied(),
+            Some((2 * NUM_COMBOS) as i64),
+            "CFVnet 批次輸出末維須 {}(row-major cfv_oop|cfv_ip)",
+            2 * NUM_COMBOS
+        );
+        // row i:前半 cfv_oop、後半 cfv_ip(與單筆契約一致)。
+        (0..n)
+            .map(|i| {
+                let base = i * 2 * NUM_COMBOS;
+                CfvOutput {
+                    cfv_oop: data[base..base + NUM_COMBOS].to_vec(),
+                    cfv_ip: data[base + NUM_COMBOS..base + 2 * NUM_COMBOS].to_vec(),
+                }
+            })
+            .collect()
+    }
 }
 
 #[cfg(test)]
