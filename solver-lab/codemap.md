@@ -2,6 +2,7 @@
 
 > **隔離鐵律**:solver-lab 與 `pokersolver` / `TexasSolver` 程式碼**不互通**;本 codemap **自成一體、不指向也不被主專案 `codemap.md` 指向**(AGENTS.md §3/§5 的主專案同步規則不套用本資料夾)。
 > 設計層藍圖見 [Phase1-架構設計書.md](./Phase1-架構設計書.md);逐里程碑改造計畫見 [改造計畫/index.md](./改造計畫/index.md);決策/查證/審查見 [決策摘要.md](./決策摘要.md)、[查證結果.md](./查證結果.md)、[審查備忘-R7.md](./審查備忘-R7.md)、[審查備忘-架構.md](./審查備忘-架構.md)。
+> 🧠 **Tier B 研究線(2026-06-16 啟動,平行於 Phase 1、尚未動工程式碼)**:DDLS + CFVnet 架構設計見 [docs/TierB-CFVnet-架構設計.md](./docs/TierB-CFVnet-架構設計.md)(新 crate `slab-nn`/`slab-resolve`/`slab-nn-export`、feature-gate 隔離、自有 TB-1~4 驗收;**絕不修改本 codemap 所列任何 oracle-locked 路徑**)。
 > 本檔為**程式碼導覽**(crate/檔案/職責),反映**實際已實作的碼**(M1 核心 river/turn/flop + M1-X 優化 + M2 精確 bunching + M4 interpreter 全鏈 + M3 GPU 全-CFR);模組細節見 `docs/codemap/<crate>.md`。
 
 ---

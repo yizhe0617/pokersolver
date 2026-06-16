@@ -62,6 +62,8 @@ postflop-solver 是**單一 crate**,內部分:`interface.rs`(Game/GameNode trait
 
 > **L1 優化(int16 壓縮 + 花色同構)**:不在 M1 正確核心內,列為 **M1 之後、M3 之前的明確子步驟**(見 M1.md §M1-X)。
 
+> 🧠 **Tier B 研究線(2026-06-16 啟動,平行於 Phase 1、不屬本改造計畫)**:**DDLS 深度受限求解 + CFVnet 反事實價值網路**(DeepStack/ReBeL 路線),為「多尺寸大樹高擬真」的記憶體解法。里程碑 **M-B0~M-B4**(資料產線補缺 → River CFVnet PoC〔go/no-go〕→ Turn DDLS splice → Flop+bunching → 6-max 研究級),完整設計見 [../docs/TierB-CFVnet-架構設計.md](../docs/TierB-CFVnet-架構設計.md)。**鐵律**:Tier B 是近似路徑,以新 crate(`slab-nn`/`slab-resolve`/`slab-nn-export`)+ feature-gate 隔離,**絕不修改 Phase 1 的 oracle-locked 路徑**(M1–M4 的逐位元 gate 與 `river_cfr.cu` 不動),自有 TB-1~4 驗收體系。
+
 ---
 
 ## 4. 黃金 oracle 準備(M1/M2 共用,先做一次)
@@ -86,4 +88,4 @@ postflop-solver 是**單一 crate**,內部分:`interface.rs`(Game/GameNode trait
 
 - M3 CUDA kernel 細節、M4 Tauri 細節 → 各自文件的 **gate** 標記,屆時讀 CUDA Toolkit 文件 / desktop-postflop 源碼 + 做最小實驗才落定。
 - `compute_exploitability` / `finalize` 在 postflop-solver `utility.rs`(本計畫尚未逐行讀)→ M1 對應步驟標 **gate:實作前先讀 `utility.rs`**。
-- 多人(Tier B)不在 Phase 1。
+- 多人(Tier B)不在 Phase 1;Tier B(DDLS + CFVnet)為平行研究線,架構設計見 [../docs/TierB-CFVnet-架構設計.md](../docs/TierB-CFVnet-架構設計.md)。
