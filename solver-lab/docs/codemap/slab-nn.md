@@ -30,7 +30,7 @@
 
 | 檔案 | 公開 API | 說明 |
 |------|---------|------|
-| **lib.rs** | `CfvNet`(trait:`boundary_cfv`/`input_dim`)、`CfvOutput{cfv_oop,cfv_ip}`、`is_well_formed`;re-export `pbs::*`;`#[cfg(inference)] OnnxCfvNet` | crate 入口。`CfvNet` = 後端無關推論介面;`CfvOutput` = 兩玩家 1326-pad chance-summed CFV。含 2 測試(well-formed、mock `ZeroNet` + `Box<dyn CfvNet>`)。 |
+| **lib.rs** | `CfvNet`(trait:`boundary_cfv`/`input_dim`/**`boundary_cfv_batch`**〔預設逐筆呼叫 boundary_cfv;後端可覆寫批次,DDLS chance fanout 用〕)、`CfvOutput{cfv_oop,cfv_ip}`、`is_well_formed`;re-export `pbs::*`;`#[cfg(inference)] OnnxCfvNet` | crate 入口。`CfvNet` = 後端無關推論介面;`CfvOutput` = 兩玩家 1326-pad chance-summed CFV。`OnnxCfvNet` 覆寫 `boundary_cfv_batch` 為單次 `[n,2920]` ONNX run(與逐筆逐位元等價,TB-2 ~7.3×)。含 2 測試(well-formed、mock `ZeroNet` + `Box<dyn CfvNet>`)。 |
 | **pbs.rs** | `PBS_INPUT_DIM=2920`、`PbsInput<'a>`、`pbs_features(&PbsInput)->Vec<f32>` | **2920 維 PBS 特徵向量器**(硬契約)。layout:r_oop[1326]+r_ip[1326]+board[5×52]+street[3]+position[2]+pot_frac+spr+rake。`const` 偏移 + 編譯期加總 assert。含 5 測試。 |
 | **onnx.rs** 🔌 | `#[cfg(feature="inference")] OnnxCfvNet`、`OnnxCfvNet::from_file` | **ort ONNX 推論後端**(CPU EP)。`from_file`:`Session::builder().with_execution_providers([CPU]).commit_from_file`;`boundary_cfv`:`Tensor::from_array((shape,vec))`→`run(inputs![])`→`outputs[0].try_extract_tensor::<f32>()`→切 oop/ip。API 對齊 ort v2.0.0-rc.10(context7 核實);`cargo build --features inference` 編譯通過 = API 落地。含 env-gated round-trip 測試(`SLAB_CFVNET_ONNX`,無模型則跳過)。 |
 
