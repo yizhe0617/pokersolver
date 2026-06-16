@@ -7,9 +7,9 @@
 
 # Tier B 架構設計書：DDLS 深度受限求解 + CFVnet 反事實價值網路
 
-**版本**：draft-0.3（2026-06-16，Opus 重審 + 結構修正落地）
+**版本**：draft-0.5（2026-06-16，M-B0 grounding gate A/B/C/D/G 完成 —— 讀碼 + 讀論文 + 實機量測 + Haiku 對抗驗證）
 **狀態**：唯讀設計，零程式碼已寫入
-**產出方式**：multi-agent workflow（Sonnet 設計 + Haiku 驗證）產初稿，後經 **Opus ×5 角度重審 + 對抗式覆核**（見下「Opus 重審修正清單」）。9 個核心 file:line 錨點已核對為真；其餘部分錨點與兩個外部論文編號有誤（見重審 H6/M13/M14/L1/L2），本版已更正論文編號並標註其餘待修。
+**產出方式**：multi-agent workflow（Sonnet 設計 + Haiku 驗證）產初稿，後經 **Opus ×5 角度重審 + 對抗式覆核**（見下「Opus 重審修正清單」）。draft-0.4 再經 **4 路 Sonnet 文獻掃描（2021–2026 演算法/優化）+ 11 個 Haiku 懷疑者對抗式核實**，存活引用整入 §1.5/§3/§7，未通過核實者剔除或改正（見下「draft-0.4 文獻核實結果」）。9 個核心 file:line 錨點已核對為真；其餘部分錨點與兩個外部論文編號有誤（見重審 H6/M13/M14/L1/L2），已更正。
 
 ---
 
@@ -58,6 +58,46 @@
 
 ---
 
+## ✅ draft-0.4 文獻核實結果（2021–2026 演算法/優化掃描 + Haiku 對抗式查證，2026-06-16）
+
+> 在 draft-0.3 之上，以 4 路 Sonnet 工人掃描 2021–2026 的子博弈求解 / 價值網路 / CFR 變體 / 工程實務文獻，再以 11 個 Haiku 懷疑者（refute-mode、強制 WebSearch）對每條載重引用查證。**只有通過核實的項目才整入本體**；以下記錄裁決與必要更正（與上方 Opus 重審清單並列，皆為動工前須知）。
+
+### 通過核實、已整入本體（✅ 相符）
+
+| 引用 | 正確標題 / ID | 整入位置 | 範圍註記 |
+|------|---------------|---------|----------|
+| ReBeL 架構 | Combining Deep RL and Search...，arXiv **2007.13544**：value/policy net 各 6×1536、GeLU+LayerNorm、input≈2661 | §3.1.3 / §7 | HUNL 全局；Liar's Dice 用 2×256 |
+| DEVN（預測 EV 非 CFV） | Wołosiuk, Świechowski, Mańdziuk，**AAAI 2023**（37(4):5303）：CFV = opp_reach × EV，網路只學 EV | §3.1.3 / §7 | 9–15% 精度增益**含 card abstraction** |
+| Waugh 同構 + 3-cycle bug | A Fast and Optimal Hand Isomorphism Algorithm（Waugh 2013, CMU；kdub0/hand-isomorphism） | §3.1.5 / §7 | monotone board 的 S3 3-cycle 正/反置換 bug 是 **postflop-solver 已證實真實 bug**（2-cycle forward=inverse 不顯現、3-cycle 會靜默寫錯 combo），強化「加 oracle gate」理由 |
+| 深度受限線性誤差 | Value Functions for Depth-Limited Solving，arXiv **1906.06412**（**Kovařík, Seitz, Lisý et al.**；Artif. Intel. 2023）：exploitability ≈ 與 value-net L2 誤差線性正比 | §1.5 / §7 | ⚠️ **非 Brown & Sandholm**（原調研掛名錯，已更正——H6 同型陷阱） |
+| HS-DCFR | **Faster Game Solving via Hyperparameter Schedules**，arXiv **2404.09097**（AAAI 2026）：免訓練、~15 行改 DCFR | §7 | 「3.1 數量級」是**對 DDCFR（非 DCFR+）、~17 遊戲平均**；僅測 Leduc/Big Leduc + **HUNL endgame**，**無完整 HUNL 驗證**；HS-DCFR(15)=1.6 數量級 |
+| GGSE gadget 精煉 | Equilibrium Refinements Improve Subgame Solving，arXiv **2601.17131**（2026）：以 blueprint 先驗精煉 gadget 均衡 | §3.2.6 / §7 | 「>50% exploitability 下降」屬實，但成本是**溫和的額外迭代**（非「可忽略」）；max-margin 翻轉**僅在有良好 blueprint 時成立**（無先驗時 max-margin 仍勝） |
+| Student of Games / GT-CFR | **Student of Games**（非「Player of Games」），arXiv **2112.03178**（Science Advances 2023, Schmid et al.） | §7（參考方向） | GT-CFR 動態長樹，與固定邊界 DDLS 不可混用 |
+| DDCFR | Dynamic Discounted CFR，ICLR 2024 Spotlight（OpenReview 6PbvbLyqT6；rpSebastian/DDCFR, MIT） | §7 | ⚠️ **剔除「降 42%」數字**（不可追溯、疑為 AI 摘要捏造；唯一實數為 0.22% 時間開銷） |
+
+### 核實否證 / 必須更正（⛔ 不得照原引用寫入）
+
+- **⛔ ort 2.x 確定性「三行 API」被否證**：`.with_tf32(false)` / `.with_conv_algorithm_search(ConvAlgorithmSearch::Default)` / `.with_skip_layer_norm_strict_mode(true)` **在 ort 2.x Rust API 查無**（僅存在於底層 ONNX Runtime C++）。已查得的 ort CUDA builder 方法為 `.with_device_id()` / `.with_cuda_graph()` / `.with_prefer_nhwc()`。→ §3.4.8 決定性方案**不寫那三行**：study 模式走 **CPU EP（`tract` 純 Rust 或 ort CPU EP，確定性 by construction）**；若要 CUDA EP 決定性，實作前須先查實 ort 2.x 真實 API 名稱。
+- **幻覺術語剔除**：arXiv 2506.01242 原文只有「Obscuro」，**無「KLUSS」**（調研捏造）；arXiv 2511.08174 真名為「Deep (Predictive) Discounted CFR」，**非「VR-DeepPDCFR+」**；arXiv 2603.23660 實為 **LLM 撲克推理** benchmark（對打 GTO Wizard AI），非純求解器 benchmark。此三者本就不入本體，僅此記錄勿再誤引。
+
+---
+
+## 🔬 M-B0 Grounding Gate 結果（2026-06-16，讀碼/讀論文/實機量測 + Haiku 對抗驗證）
+
+> M-B0「動工前必做」的 grounding gate A/B/C/D/G 已執行(workflow `wf_a04a4d96`:4 Sonnet 調查 → 4 Haiku 對抗驗證;gate G 主迴圈實機量測)。結論:**沒有任何 gate 否決路線;A/C 把工時下修(現成碼可復用),B/G 完全清掉風險,D 的 zero-sum 公式出現分歧須讀原文定奪。**
+
+| Gate | 問題 | 裁決 | 對抗驗證 | 結果 / 設計決策 |
+|------|------|------|----------|----------------|
+| **A** | 同構 1326→canonical 雙射 pub API 缺口 | **✅ 已落地** | CONFIRMED | **[本輪實作完成]** 核心雙射已上抽至 `slab-core::suit_iso`(`hand_index_perm_from_combos` + `apply_suit_perm_card` + `invert_perm` + `suit_perm_to_canonical` + `perms4`,SlabGame-free、零新依賴、5 單元測試綠);`slab-cli::lib_suitmap` 改 re-export + 薄 wrapper,既有同構 gate(suit_swap_river_translation 等)**逐位元不變**。原雙射只在 binary crate `slab-cli`(需兩個 `SlabGame`)→ 函式庫 crate 無法用,故上抽。**待定**:CFVnet 要的是「靜態 1326-combo→canonical 查表」還是「board-filtered 動態清單」(決定靜態表 vs 動態介面)。見 §3.1.5。 |
+| **B** | chance CFV 截斷語義 / cfvnet_boundary 契約(M4 ~45× 風險) | **RESOLVED** | ✅ CONFIRMED | 逐行確認(`solver.rs:617-619/536-570/637-638`):cf 除數(45/44−dead)**已前置除進 cfreach**、`chance_sum_with_iso` 對所有下一張牌求和(含同構還原)、之後**直接 return 無後補乘除**。→ **NN 輸出 = chance-summed per-hand CFV(reach 已 ÷cf、已加總下一張牌),DDLS 呼叫端直接 memcpy 進 result,禁止再 ×/÷cf 或再求和**。**M4 ~45× 尺度風險清除**。訓練標籤須採自 `cfvalue_recursive(save=true)` 的 chance 節點 result(`:1092` 同語義)。**待定**:`bunching_dead` 影響 cf → 若 NN 要跨 bunching 設定泛化須列為輸入特徵。見 §3.2.2。 |
+| **C** | 任意子博弈節點 CFV 查詢能力(M8) | **✅ 已解(無需新碼)** | CONFIRMED | **訓練標籤取自子博弈根**:`expected_value_per_hand`(`solver.rs:2038`)**已回傳根節點 raw per-hand CFV(籌碼、無偏置,E2 oracle 驗到 6 位小數)** = 標籤所需 → **不需** `expected_values_at_node` 去偏置 wrapper(over-scoped)。`expected_values_detail`(`:2142`,加 `pot/2+node_amount+bias`+reweight,`:2220-2242`)是 **study UI 顯示**用,訓練勿走(逆偏置會踩 M2 量綱坑)。turn-deal 邊界 chance-summed 標籤 = 對各 turn-card 子博弈根 CFV 做 chance-sum(gate B),屬 slab-nn-export 產線一步、非 slab-cfr API。見 §3.3.1。 |
+| **D** | DeepStack/ReBeL PBS 精確 I/O + zero-sum 公式 | **✅ Q3 已定奪** | WebFetch 直讀原文 | **Q1 DeepStack I/O 確認**:輸入 2001 = 1(pot 比例)+ 2×1000(bucket range),輸出 1000-bucket CFV,7×500 PReLU,flop net 1M / turn net 10M situations。**Q2 ReBeL 確認**:6×1536 GeLU+LayerNorm+Adam,baseline 輸入 ≈2660 = 1+1+1+5+2×1326 —— **與我們 §3.1.2 的 2920 是不同的擴充 schema(多 street/position/SPR/rake),兩者不衝突,不需改 2920**。**Q3 zero-sum 公式已定奪(本輪 WebFetch 直讀 DeepStack 補充材料)= 均勻純量版**:「**Half the actual sum is then subtracted from the two players' CFVs**」確認為 `G_p=Σ_h range_p[h]·v_p[h]`、`error=(G_1+G_2)/2`、兩玩家各 `v_p[h] −= error`(同一純量、**非** reach 加權、**非** per-hand),**推翻** draft-0.3/M1 的 reach 加權版。見 §3.1.4(零和單元測試留 M-B1 實作防呆)。 |
+| **G** | DDLS@NextStreet 實際 VRAM(M13 動機數) | **RESOLVED** | — 實機量測 | `slab estimate_gpu`(RTX 5070 Ti,中等寬 range ~167/246 手):**flop 全樹 3-size+allin = 3,822,387 節點 / 14.39 GB**(逼近 16GB,更寬必爆,確認動機並修正 M13 手算「15.2GB」);**單街下注樹(river-initial,零 fanout)= 87 節點 / 0.33 MB**;**turn-initial 2-size = 21,897 / 80 MB**。爆炸 100% 來自 chance fanout(`m *= fanout`,87→3.82M ≈ 44,000×)。**DDLS@NextStreet 每街材料化 ≈ 低 MB → 16GB 餘裕 >150×**。已寫入 §1.5。 |
+
+**M-B0 淨結論**:路線可行性無否決點。**✅ M-B0 收尾完成(2026-06-16)**:① **gate A** slab-core 同構原語已上抽(`slab-core::suit_iso`,5 測試綠、既有同構 gate 逐位元不變);② **gate D Q3** WebFetch 直讀 DeepStack 原文定奪 = **均勻純量版**(零和單元測試留 M-B1);③ **gate C 無需新碼** —— 訓練標籤取自子博弈根、既有 `expected_value_per_hand`(E2 驗證)即足,去偏置 wrapper over-scoped(見上 row C);④ **`cfv_blob` 設計定案** = 每 spot 兩個根 CFV 向量(`expected_value_per_hand(0/1)` ÷pot、pad 1326 + validity_mask),序列化進 .h5(§3.3.4),實作歸 M-B1 的 slab-nn-export。**M-B0 全數收口。** next = **M-B1 River CFVnet PoC**(整條路線 go/no-go,RMSE≤0.5% pot)。
+
+---
+
 ## 0. 前言：什麼是 Tier B、什麼不是
 
 ### Tier B 是什麼
@@ -87,6 +127,32 @@ Tier B 的解法：DDLS 讓 flop-initial 求解只展開 flop 決策節點，每
 > **待實測 gate**：「flop-only + 1 turn-chance 層」的實際 VRAM 佔用需實機量測（考慮 flop 決策樹複雜度 × 雙方手數 × 多 action 維度），不能僅靠 1/44×1/44 的理論估算。
 >
 > **draft-0.3 更正(重審 H3 —— 記憶體收益的來源)**:記憶體要真的從 O(全樹) 降到 O(flop 決策層),**收益必須來自建樹期的街道邊界裁樹**,而非求解期截斷。現有 `build_tree_recursive`(`slab-cfr/game.rs`)在建樹期就把整棵樹(含所有 chance fanout 的每張牌子節點)實體展開進 `node_arena`、`allocate_memory` 再逐節點配 storage;若沿用「建樹路徑不變」,turn/river 子樹仍被建滿配滿 → **記憶體完全沒省**。故 Tier B **必須新增建樹路徑**:在 turn-deal(或 river-deal)chance 邊界**停止展開子模板**(不建截斷以下子樹),且 `ddls_recursive` 走樹時對截斷節點**不索引子節點**(改呼 `cfvnet_boundary`)。§3.2.5 凡「樹建構路徑不變」的措辭僅適用「未啟用截斷」的 Tier A+ 路徑;啟用 DDLS 截斷時建樹路徑必然改變(加性、feature-gate)。`15.2GB` 動機數字屬手算估計(非 `game.rs:544` 常數,見重審 M13),真實 flop-only VRAM 待 grounding gate G 實測。
+
+---
+
+## 1.5 記憶體預算與分層策略（draft-0.4 新增，回應 16GB VRAM 目標）
+
+**核心結論：DDLS 截斷一旦落地，16GB VRAM 不再是綁定瓶頸。** 用真實估算公式（`slab-cli/src/gpu_estimate.rs`）可定位記憶體爆點：
+
+- 兩個主導項（`gpu_estimate.rs:152-153`）：`strategy_regrets = 2·4·strat_total`、`scratch = 2·esz·nodes·max_h`，皆隨節點數線性放大。
+- 爆點在 `walk()` 的 chance 邊（`gpu_estimate.rs:99-105`）：`walk(child, m * fanout, w)` —— turn-deal 邊把乘數 `m` ×~48、river-deal 邊再 ×~48。所以**完整 flop-initial 全樹** ≈ 8.5M 節點（README 量過）正是被 ~48×48 ≈ 2300 倍乘數撐起來的 → scratch+regret 達**數十 GB**（這正是 `gpu_estimate.rs` 的 OOM 守門 + fp16/int16 路徑〔#47–49〕存在的原因）。
+
+**分層策略 = DDLS 在街道邊界截斷，讓 `m *= fanout` 永不在邊界後觸發。** 兩個工作點（由新增旋鈕 `DdlsConfig.depth_limit: Street` 控制）：
+
+| depth_limit | 材料化的樹 | 主導記憶體（**實機量測 gate G**，RTX 5070 Ti，中等寬 range ~167/246 手） | 塞 16GB？ | 需要的 CFVnet |
+|---|---|---|---|---|
+| **NextStreet**（DeepStack 連續重解；**對準 16GB 目標選此**） | 單一街道下注樹（實測 87 節點，零 chance fanout）+ turn 邊界 CFVnet 葉（不展開） | **~0.3–1 MB**（單街下注樹實測 0.33 MB）；最深的單街解 turn-initial 2-size 實測 **80 MB** | ✅ 富餘 >150× | river-net + turn-net |
+| River（精確解兩街、NN 只墊 river 葉） | flop+turn（保留 turn fanout ×49、移除 river fanout ×48） | ≈ 全 flop 樹 ÷ ~48 → 中等寬數百 MB、極寬數 GB（推算未量） | 多半可塞，極寬可能爆 | river-net |
+
+> **與 H3 一致**：此記憶體收益**必須來自建樹期街道邊界裁樹**（見 §1 H3 更正），非求解期截斷；`ddls_recursive` 對截斷節點不索引子節點、改呼 `cfvnet_boundary`。
+>
+> **與連續重解一致**：NextStreet 下，study UI 導覽時**任何時刻只握住單一街道子樹**（§3.2.4/§3.2.6 連續重解），故總樹再大、VRAM 佔用都是平的 —— 這正是 GTO Wizard Fast Mode 的記憶體行為。
+
+**因此瓶頸轉移**：塞不進 VRAM 的問題 → 換成 ① CFVnet 訓練成本 ② 每次導覽 re-solve 延遲（§3.4.4） ③ NN 近似誤差 —— 其對 exploitability 的影響約**線性正比於 value-net L2 誤差**（Kovařík, Seitz, Lisý et al., arXiv 1906.06412，已核實；**非 Brown & Sandholm**）。
+
+**記憶體優化群變選配**：Regret-Based Pruning（Brown & Sandholm 2017, arXiv 1609.03234，~10× 記憶體）、int16 arena、fp16 暫態 buffer 在 **NextStreet 模式下不需要**（單街本就塞得下）；僅 `depth_limit=River` 或要拉訓練吞吐時才啟用。注意 RBP 改「哪些節點更新」雖 additive，但剪枝時序會破壞 bit-identical → 須在「相同 prune mask」下另設 oracle（不可直接疊在鎖定 gate 上，見 §7.3）。
+
+> **待 gate G 實測**：上表「數百 MB / 數 GB」為依 `gpu_estimate.rs` 公式 + 8.5M 節點錨點手算的 order-of-magnitude；NextStreet 截斷的精確 flop-only VRAM 須以代表性寬 range spot 實機量測（歸 §5 grounding gate G）。
 
 ---
 
@@ -169,15 +235,21 @@ X = concat(r_oop[1326], r_ip[1326], board[260], street[3], position[2],
 
 - OOP 輸出頭：`y_oop[1326]`（pad），附 `mask_oop[1326]`
 - IP 輸出頭：`y_ip[1326]`（pad），附 `mask_ip[1326]`
-- 訓練標籤提取：`SlabGame::expected_value_per_hand(player)`（`solver.rs:2038`，grounding gate C 確認是否支援任意子博弈節點查詢）
+- 訓練標籤提取：`SlabGame::expected_value_per_hand(player)`（`solver.rs:2038`）—— **gate C 已確認(無需新 API)**:訓練標籤取自子博弈**根**,此 API 回根節點 raw CFV(E2 驗證);**不**走 `expected_values_detail`(`:2142`,UI 顯示用、含偏置)。見 §3.3.1
 - 正規化：輸出值 = `CFV[h] / starting_pot`
+
+> **draft-0.4 建議（DEVN，Wołosiuk et al., AAAI 2023，已核實）**：可改採 **CFV = opponent_reach × EV** 的分解 —— 網路只輸出 per-hand **EV**，opponent_reach 由輸入（已含 `r_ip`/`r_oop`）解析計算後相乘還原 CFV。好處：移除訓練訊號中的機率加權偏差；原文報 9–15% 相對精度增益（**含 card abstraction**，我們 1326-raw 下增益待 M-B1 ablation 驗）。與 §3.1.4 零和投影、§3.1.6 pot 正規化相容，屬低風險 ablation，不改架構骨幹。
 
 #### 3.1.4 零和投影層（設計草稿）
 
 > **draft-0.3 更正(重審 M1)**:零和投影**不是**「OOP/IP 逐元素取負」。DeepStack 式機制 = 外層網路強制**兩玩家輸出的 reach 加權平均和為零**(per-player reach 加權均值修正,各玩家獨立施作,與兩方 range 是否等長無關)。「兩方手數不同無法逐元素取負」是個不存在的問題。
 
 - 適用條件：`rake_rate == 0.0`(rake > 0 時停用投影,或加 `rake_correction` 偏置,待 grounding gate D 定)
-- 機制:對每個玩家施 reach 加權均值修正,例如 `v_p[h] ← v_p[h] − (Σ_h reach_opp[h]·v_p[h]) / (Σ_h reach_opp[h])`(精確公式待 gate D 讀 DeepStack 1701.01724 §確認)
+- 機制(**draft-0.5 定稿,gate D Q3 已讀 DeepStack 原文確認 = 均勻純量版**):`G_p = Σ_h range_p[h]·v_p[h]`(玩家**自身** range 加權的賽局價值估計)→ `error = (G_1 + G_2) / 2` → **兩玩家各手 `v_p[h] ← v_p[h] − error`**(同一純量、逐手等量扣除)。range 正規化下 `Σ range_1·v_1 + Σ range_2·v_2 = (G_1+G_2) − 2·error = 0` ✓。
+  - **依據(已核實)**:WebFetch 直讀 DeepStack 1701.01724 補充材料「Deep Counterfactual Value Networks」原文 ——「computes a weighted sum using the two players' input ranges... **Half the actual sum is then subtracted from the two players' estimated counterfactual values**」,即**均勻純量**(非 reach 加權、非 per-hand)。**推翻** draft-0.3/M1 的「reach 加權均值」版(與原文不符,作廢)。
+  - **注意**:用玩家**自身** range 加權算 G_p,扣除**同一純量** error;勿誤寫成 opponent-reach 加權或 per-hand 修正。
+
+> **實作 sanity gate(M-B1)**:加一個零和性質單元測試 —— 對隨機 v̂ + 正規化 range,套上式後斷言 `|Σ range_1·v_1 + Σ range_2·v_2| < ε`。公式已由原文定稿,此測試僅為實作防呆。
 - (附:OOP/IP `private_cards` 長度確可不同,`solver.rs:1548-1549` 各自取 len —— 此事實為真,但與零和投影無關)
 
 #### 3.1.5 花色同構縮維（目前為 grounding gate，尚不可實作）
@@ -306,6 +378,8 @@ pub trait CfvNet: Sync + Send {                 // Sync → rayon chance fanout 
 - **若不做 gadget**:必須誠實將 Tier B 重解定位為「**近似查詢**」(用於 study 視覺化、非對局決策),不可宣稱是「安全重解」;否則實戰 EV 可能因 unsafe re-solving 靜默變差。
 - grounding gate(歸 §5):讀 DeepStack(1701.01724)/ReBeL(2007.13544)的 gadget 構造,確認與本引擎 per-node arena + DCFR+ 的整合形式。
 
+> **draft-0.4 補充（GGSE，Kubíček, Lisý, Sandholm, arXiv 2601.17131，2026，已核實但宣稱經修正）**：gadget 博弈有無數等價 Nash 均衡，選錯會讓全局 exploitability 差逾 50%。GGSE（Gadget Game Sequential Equilibrium）**以 blueprint 當先驗**做均衡精煉，可大幅降低 exploitability。對我們**特別有利**：我們本就有 blueprint（翻前 chart / 粗解），正落在「有良好先驗」的有利區間。**但須誠實標注**：① 成本是「**溫和的額外迭代**」而非原調研所稱「可忽略」；② 「max-margin 翻轉（resolving 勝 max-margin）」**只在有良好 blueprint 時成立**，無先驗時 max-margin 仍勝。→ gadget 設計採 **resolving + blueprint 先驗 + GGSE 均衡選擇**，並把 GGSE 的迭代開銷計入 §3.4.4 延遲預算。
+
 #### 3.2.7 節點鎖定 × DDLS(重審 M5,已上線功能會靜默失效)
 
 節點鎖定(`solver.rs:660-687` / `best_cfv_recursive:925-951`,已隨 study UI 出貨)的價值=把「對手在某節點被鎖成偏離 GTO」的假設傳遞到子樹深處供剝削分析。但 **CFVnet 是以雙方完美 GTO 訓練的**,NN 輸出不知道也無法反映任何鎖定。一旦鎖定節點落在 NN 邊界**之下**(被截斷的 turn/river 子樹),鎖定假設被 NN 直接抹除 → study 工具回報的剝削/EV 與「鎖定意圖」不符,且 UI 無警示 = 靜默誤導。
@@ -328,11 +402,13 @@ pub trait CfvNet: Sync + Send {                 // Sync → rayon chance fanout 
 | X_spr | `stack/pot` | 1 | `SpotConfig.pot/stack` |
 | X_oop_range | OOP reach 向量 | 1326 | `Range::raw_data()`（`range.rs:644`） |
 | X_ip_range | IP reach 向量 | 1326 | `Range::raw_data()` |
-| **合計輸入** | | **2917 f32** | |
+| X_position | position one-hot（求解視角 OOP/IP） | 2 | 求解視角 |
+| X_rake_rate | rake 比例（無 rake=0） | 1 | `SpotConfig` |
+| **合計輸入** | | **2920 f32**（與 §3.1.2 統一;補 H7 缺的 position+rake） | |
 | Y_oop | 根節點 OOP per-hand CFV（pot-normalised） | ≤1326 f32 | `game.expected_value_per_hand(0)` → ÷pot |
 | Y_ip | 根節點 IP per-hand CFV（pot-normalised） | ≤1326 f32 | `game.expected_value_per_hand(1)` → ÷pot |
 
-> **grounding gate C（must_fix）**：`expected_value_per_hand` 目前只能從根節點取 CFV（`solver.rs:2038`）。Tier B 訓練若需要「任意子博弈根節點的 per-hand CFV」，需新增 `expected_values_at_node(node_idx, player)` API。
+> **✅ grounding gate C 已解(M-B0,2026-06-16)—— 不需新 API**:Tier B 訓練樣本來自**子博弈根**(每個訓練 spot = `build_game` 重建並求解的子博弈,root 即該 PBS),`expected_value_per_hand(player)`(`solver.rs:2038`)**已回傳根節點 raw per-hand CFV(籌碼、無偏置,E2 oracle 驗到 6 位小數)** = 標籤所需。**毋需** `expected_values_at_node`:`expected_values_detail`(`:2142`)加 `pot/2+node_amount+bias`+reweight 是 **study UI 顯示**用,訓練逆偏置會踩 M2 量綱坑。turn-deal 邊界的 chance-summed 標籤 = 對各 turn-card 子博弈根 CFV 做 chance-sum(cf 除數+同構,gate B / §3.2.2),為 slab-nn-export 產線一步。
 
 **CFV 提取路徑**（事後 CPU 側，純加性 opt-in）：
 
@@ -486,7 +562,7 @@ Y 向量以 float16 存（精度 ~1e-3）；大動態範圍 spot 加存 pot_scal
 
 - **非決定性來源**:ONNX Runtime **CUDA EP** 的 cuDNN 演算法選擇、TF32、原子加總,會讓「相同輸入」在不同次執行 / 不同 GPU 上產生不同 CFV → DDLS 重解結果跟著飄 → **study UI reload 同一手會看到不同策略/EV**;TB-2/TB-3 這類容差 gate 也會 **flaky**(同 checkpoint 不同次跑落在容差兩側)。
 - **規定(must_fix,M-B1 驗收項)**:
-  1. **study 模式強制決定性推論** —— 鎖 CPU EP,或 CUDA EP 鎖 deterministic cuDNN algorithm + 關 TF32(`ORT` session option);
+  1. **study 模式強制決定性推論** —— **首選鎖 CPU EP**(`tract` 純 Rust 或 ort CPU EP,確定性 by construction);CUDA EP 路徑的「鎖 deterministic cuDNN + 關 TF32」**API 名稱未經核實**(draft-0.4 Haiku 查證:`.with_tf32` / `.with_conv_algorithm_search` / `.with_skip_layer_norm_strict_mode` 在 ort 2.x Rust 查無,僅存於底層 C++)→ 走 CUDA EP 決定性前須先查實 ort 2.x 真實 API,否則一律退回 CPU EP;
   2. 對同一 `(spot, model_hash)` **快取 DDLS 解**,UI reload 走快取不重算;
   3. **TB-2/TB-3 gate 綁定固定 EP + 固定 seed + 固定 model checkpoint**,並把「可重現性」本身列為 M-B1 驗收項(非事後實作細節)。
 - **caveat**:決定性 CPU EP 比 CUDA EP 慢,study 互動延遲與 §3.4.4 的延遲預算需一併量(grounding gate B2/C2)。
@@ -687,7 +763,7 @@ grounding gate M-B3：需讀 `slab-bunching` crate 全 API，確認被淨化分�
 
 ### Tier B 是獨立 opt-in，不是現有路徑的分支
 
-- Tier B 功能在三個新 crate（`slab-nn`、`slab-resolve`、`slab-nn-export`）中實作
+- Tier B 功能在**兩個新 crate（`slab-nn`、`slab-nn-export`）+ `slab-cfr` 內 `ddls` feature 模組**中實作（draft-0.3 H1 已移除 `slab-resolve`：DDLS 求解器無法跨 crate 呼叫 slab-cfr 私有項，故置於 slab-cfr 內 feature-gate 模組；見 §3.5.1）
 - `slab-cfr` 不引入任何 NN 依賴、不修改任何現有函式簽名
 - 整合測試：`DdlsConfig { truncate_at_turn: false, truncate_at_river: false }` 時，`solve_recursive_ddls` 輸出與 `solve_recursive` 輸出 `to_bits()` **位元相等**
 
@@ -709,7 +785,7 @@ grounding gate M-B3：需讀 `slab-bunching` crate 全 API，確認被淨化分�
 |---------|---------|--------------|---------|
 | **A** | 讀 `game.rs:114-239` 全部 `isomorphism_swap_internal` 邏輯，確認 `1326 → canonical_id` bijection 的 pub API 是否需要新建；量測代表性 spot 的 canonical combo 數量分佈 | NN 實際輸入維度（pad 到 1326 vs 動態）| M-B0 前 |
 | **B** | 讀 `solver.rs:1195-1197`（`save_cfvalues_ip`），確認 chance 節點截斷後 `cfvalues_ip` 語義是否仍正確，需否額外處理 | `cfvalue_recursive_ddls` 截斷分支設計 | M-B0 前 |
-| **C** | 讀 `solver.rs:2038`（`expected_value_per_hand`），確認是否只能從根節點取，是否需新增 `expected_values_at_node(node_idx, player)` API | CFVnet 訓練標籤的 layout | M-B0 前 |
+| **C** | ✅ **已解**:訓練標籤取自子博弈根,`expected_value_per_hand`(`:2038`)回根 raw CFV(E2 驗證)即足 → **不需** `expected_values_at_node`;`expected_values_detail`(`:2142`)含偏置僅 UI 用 | 標籤 = 根 CFV ÷pot,毋需新 API | ✅ 完成 |
 | **D** | 讀 arXiv 1701.01724 §3.1（DeepStack PBS 精確 I/O 維度、zero-sum 投影確切形式）與 arXiv 2007.13544 §2（ReBeL reach-weight 採樣分佈）| PBS 向量格式、zero-sum 投影公式、rake>0 修正方案 | M-B0 前 |
 | **E** | 對既有解庫計算 `expected_value_per_hand / pot` 的 P5/P25/P50/P75/P95/max，確認值域假設 | 輸出層激活函式（tanh vs 線性）| M-B1 前 |
 | **F** | 對具體 spot（BTN vs BB 對稱、非對稱、多花色混合）跑 `CardConfig::isomorphism`，統計 canonical turn/river 牌數分佈 | board 輸入 padding 策略 | M-B0 前 |
@@ -743,7 +819,7 @@ grounding gate M-B3：需讀 `slab-bunching` crate 全 API，確認被淨化分�
 | rayon × CFVnet FFI 線程安全 | `Arc<dyn CfvNet>` 的 Rust 型別保證不足以覆蓋 GPU FFI 全局狀態；需 grounding gate C2 實驗確認 ONNX Runtime 在 `par_chunks_mut` 下的行為 |
 | 記憶體節省實際值 | 「O(全樹) → O(flop 層)」的估算忽略 flop 層本身複雜度（flop 下注樹分支因素大、雙方各 1326 手）；需 grounding gate G 實測 flop-only VRAM 佔用 |
 | `new_batched_spots` 同結構限制 | 異質批次（不同 board）的訓練資料生成目前標記為 P3 未實作；若不可行，逐 spot 串列解算的吞吐損失未量化 |
-| ort crate API 穩定性 | `ort` 仍 0.x，可能有 breaking change；鎖定版本 pin 後需長期維護 |
+| ort crate API 穩定性 | `ort` 為 **2.x（rc 階段）**，可能有 breaking change；且確定性/精度控制方法名**未經核實**（見 §3.4.8、上方 draft-0.4 文獻核實）→ 鎖定版本 pin + 實作前查實 API + 以 CPU EP 為決定性 fallback |
 
 ### 工程量誠實聲明
 
@@ -752,6 +828,44 @@ grounding gate M-B3：需讀 `slab-bunching` crate 全 API，確認被淨化分�
 - 若 M-B1 失敗（RMSE > 0.5% pot），設計書整體需重新評估，不應強行推進 M-B2
 - 多人擴張（M-B4）在收斂保證未確認前，定性為研究級問題，時程不可預測
 - 所有標有「待實測 gate」的數字（延遲、吞吐、記憶體節省）在 grounding gate 完成前屬推算，不得作為計畫依據
+
+---
+
+## 7. 優點整合矩陣（draft-0.4 新增：哪些可疊、哪些須二選一）
+
+回應「能否集優點於一身」：可以 —— 但只對「不改 CFR 數值」的那半邊。下表把通過核實的優化分成**可疊加**與**強迫選擇**。
+
+### 7.1 可疊加（互不衝突，建議全收）
+
+| 優化 | 出處（已核實） | 整入 | 風險 |
+|------|----------------|------|------|
+| DDLS 街道邊界截斷 | DeepStack 1701.01724 | §1.5 / §3.2 核心 | 記憶體主收益 |
+| 逐街 bootstrapped CFVnet 訓練 | Supremus 2007.10442 / SoG 2112.03178 | §3.3 | 訓練半邊 |
+| DEVN：預測 EV 非 CFV | Wołosiuk et al. AAAI 2023 | §3.1.3 | 低，改 loss target |
+| ReBeL 網路體 6×1536 GeLU+LayerNorm | 2007.13544 | §3.1（網路體定型） | 低 |
+| 零和投影層 | DeepStack 1701.01724 | §3.1.4（已在） | 低 |
+| 花色同構 + S3 3-cycle gate | Waugh 2013 / postflop-solver bug | §3.1.5 + 新 gate | 低，純防呆 |
+| GGSE gadget 精煉 | 2601.17131（成本/條件已修正） | §3.2.6 | 中，額外迭代 |
+| 決定性推論（CPU EP 優先） | §3.4.8（ort CUDA API 待查實） | §3.4.8 | 低 |
+
+### 7.2 強迫選擇（逐軸挑一，不能全要）
+
+| 軸 | 選項 A | 選項 B | 建議 | 為何不能兼得 |
+|---|---|---|---|---|
+| net 拓樸 | 逐街 net | 單一街道條件 net | **逐街（river+turn）** | bootstrapping 次序清晰 vs 單模型避免跨街干擾，二者擇一 |
+| 深度限制 | **NextStreet** | River | **NextStreet**（對準 16GB） | §1.5 兩工作點，記憶體/精度取捨相反 |
+| 折扣排程 | DCFR+ 靜態（oracle 鎖定） | HS-DCFR/DDCFR 學習式 | 視需要**另開 feature 路徑** | 學習式改 CFR 數值 → 破 bit-identical，**不可 additive 疊在鎖定 oracle 上** |
+| 樹管理 | 固定邊界 DDLS | GT-CFR 動態長樹（SoG） | **DDLS** | GT-CFR 是樹管理重寫，與固定截斷不相容 |
+| 取樣 | full-tree DCFR+ | MCCFR 外取樣 | **full-tree** | MCCFR 破 oracle 且收斂更差 |
+| net 輸出 | 預測 EV（DEVN） | 預測 CFV | **預測 EV** | 二擇一的輸出參數化 |
+
+### 7.3 鐵律：改數值的優化不能疊在鎖定 oracle 上
+
+任何會改變 CFR 累積/更新數值的優化（HS-DCFR、PDCFR+、DDCFR、RBP 的剪枝時序、MCCFR）**都不能 additive 疊在 bit-identical oracle 路徑上**。它們只能以「**另開 `tier-b` 內的版本化 feature 路徑 + 自己的等價性測試**」並存，絕不修改 20 CPU + 6 GPU 鎖定 gate 所保護的 no-lock 路徑。這條與 §4「絕對禁止」一致。
+
+### 7.4 建議的統一設計（一句話）
+
+**DDLS@NextStreet + 逐街 bootstrapped CFVnet（river→turn）+ DEVN 預測-EV 輸出 + ReBeL 網路體 + 零和投影 + GGSE（resolving+blueprint 先驗）gadget + CPU-EP 決定性推論**；記憶體優化群（RBP/int16/fp16）保留給未來 `depth_limit=River` 模式。此組合下 16GB 富餘，且把 §7.1 可疊項全收。HS-DCFR/DDCFR 若要採，另開版本化路徑驗證，不動鎖定 oracle。
 
 ---
 

@@ -11,6 +11,7 @@ pub mod hand;
 pub mod quant;
 pub mod range;
 pub mod spot;
+pub mod suit_iso;
 
 pub use action::Action;
 pub use board::{Board, Street};
@@ -23,6 +24,9 @@ pub use hand::HoleCards;
 pub use quant::QuantScale;
 pub use range::{combo_index, Range, NUM_COMBOS};
 pub use spot::{Bunching, Spot};
+pub use suit_iso::{
+    apply_suit_perm_card, hand_index_perm_from_combos, invert_perm, perms4, suit_perm_to_canonical,
+};
 
 #[cfg(test)]
 mod tests {

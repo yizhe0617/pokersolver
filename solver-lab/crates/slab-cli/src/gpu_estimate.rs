@@ -29,12 +29,12 @@ fn class_fanout(board: &[Card]) -> u64 {
     let mut fanout = 0u64;
     for r in 0..13 {
         let mut seen: Vec<u16> = Vec::with_capacity(4);
-        for s in 0..4 {
-            if sig[s] & (1 << r) != 0 {
+        for &sig_s in &sig {
+            if sig_s & (1 << r) != 0 {
                 continue; // 該牌已在板上(類內花色 sig 相同 → 一致跳過)
             }
-            if !seen.contains(&sig[s]) {
-                seen.push(sig[s]);
+            if !seen.contains(&sig_s) {
+                seen.push(sig_s);
                 fanout += 1;
             }
         }

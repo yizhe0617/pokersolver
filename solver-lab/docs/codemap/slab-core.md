@@ -31,5 +31,6 @@
 | **quant.rs** | `QuantScale(pub f32)`、`to_i16/to_f32` | int16 量化的數學工具。**注意(R7-ALGO-2)**:僅 encode/decode 工具,**非** per-node scale 儲存;M1-X1 壓縮須在節點加 per-node `scale`。 |
 | **board.rs** | `Street`、`Board`、`new/street/cards` | 公共牌(flop/turn/river);依牌數判街道。 |
 | **spot.rs** | `Bunching`(`fold_ranges`,≤4 家)、`new/is_active`;`Spot{board,oop_range,ip_range,starting_pot,effective_stack,bunching}` | 一個待解 HU 後翻局面;`bunching: Option`(M1 無、M2 有)。 |
+| **suit_iso.rs** | `apply_suit_perm_card`、`invert_perm`、`perms4`、`suit_perm_to_canonical`、`hand_index_perm_from_combos` | **花色同構純函式**(只依賴 `Card`,**SlabGame-free**)。**Tier B M-B0 gate A**:原散在 `slab-cli::lib_suitmap`(binary crate + 需 `SlabGame`),上抽至此供函式庫 crate(slab-nn)復用。`hand_index_perm_from_combos(actual_combos, canonical_combos, σ)` = actual→canonical 手索引雙射(只吃 combo 清單)。`slab-cli::lib_suitmap` 改 re-export + 薄 `SlabGame` wrapper,既有同構 gate 逐位元不變。5 單元測試。 |
 
 > 變更同步:本檔在 slab-core 公開 API 異動時更新「模塊」表與「架構」要點;對應 changelog 見 [README.md §11](../../README.md)(decisions log)。

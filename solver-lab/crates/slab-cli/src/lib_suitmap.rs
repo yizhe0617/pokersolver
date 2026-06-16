@@ -15,81 +15,34 @@
 //!   翻譯注入 actual-board game。flop/turn-initial 因同構縮減逐節點可能不對應 → 逐節點翻譯不適用
 //!   (留待後續 board-frame 翻譯;查表仍可用 grid-不變性呈現)。
 
-use crate::lib_build::{open_library, perms4, LibEntry, LibIndex};
+use crate::lib_build::{open_library, LibEntry, LibIndex};
 use crate::protocol::{build_game, parse_card};
 use crate::solution_store::deserialize_solution;
 use slab_cfr::game::SlabGame;
 use slab_core::Card;
 use std::path::Path;
 
-/// 套花色置換 σ 於單張牌(rank 不動,suit s → σ[s])。
-#[inline]
-pub fn apply_suit_perm_card(c: Card, sigma: &[u8; 4]) -> Card {
-    let idx = c.index();
-    Card::from_index((idx / 4) * 4 + sigma[(idx % 4) as usize]).expect("perm 後 idx < 52")
-}
-
-/// σ⁻¹(canonical 幀 → actual 幀)。
-#[inline]
-pub fn invert_perm(sigma: &[u8; 4]) -> [u8; 4] {
-    let mut inv = [0u8; 4];
-    for (s, &t) in sigma.iter().enumerate() {
-        inv[t as usize] = s as u8;
-    }
-    inv
-}
-
-/// 找把 `flop` 重貼標到其 canonical 代表的花色置換 σ + canonical flop。
-/// 與 [`canonical_flop`] 一致(試 24 排列、取 lex-min sorted card-index 三元組);多個 σ 達 min 時
-/// 取 **σ 本身字典序最小**(決定性)。回 `(σ, canonical_flop)`;σ[s] = actual 花色 s 在 canonical 幀的花色。
-pub fn suit_perm_to_canonical(flop: [Card; 3]) -> ([u8; 4], [Card; 3]) {
-    let mut best_triple = [u8::MAX; 3];
-    let mut best_perm = [0u8, 1, 2, 3];
-    for p in perms4() {
-        let mut t = [0u8; 3];
-        for (i, c) in flop.iter().enumerate() {
-            let idx = c.index();
-            t[i] = (idx / 4) * 4 + p[(idx % 4) as usize];
-        }
-        t.sort_unstable();
-        if t < best_triple || (t == best_triple && p < best_perm) {
-            best_triple = t;
-            best_perm = p;
-        }
-    }
-    let canon = best_triple.map(|i| Card::from_index(i).expect("canonical idx < 52"));
-    (best_perm, canon)
-}
+// **M-B0 gate A**:花色同構純函式(apply_suit_perm_card / invert_perm / suit_perm_to_canonical)已上抽至
+// `slab-core::suit_iso`(SlabGame-free,供 Tier B 函式庫 crate 如 slab-nn 復用);此處 re-export 維持既有
+// 呼叫點(`crate::lib_suitmap::...`)不變、行為逐位元相同。
+pub use slab_core::{apply_suit_perm_card, invert_perm, suit_perm_to_canonical};
 
 /// 手索引置換 π:**本(actual)game** player p 第 h 手 → 經 σ 後在 **canonical game** 的對應手索引。
 /// 前提:範圍花色對稱 ⇒ σ 後手牌仍在 canonical range(雙射)。回 `[Vec<usize>; 2]`(player→map),
 /// 供 `SlabGame::load_translated_strategy_blob`(`dst[a][h] = src[a][π[player][h]]`)。
 /// 任一手 σ 後不在 canonical range → `Err`(範圍非花色對稱,或 σ 與板不一致)。
+///
+/// **M-B0 gate A**:核心雙射已上抽至 [`slab_core::hand_index_perm_from_combos`](只吃 combo 清單、
+/// 不依賴 `SlabGame`);此 wrapper 僅逐玩家抽出兩 game 的 `private_cards[p]` 轉發,行為不變。
 pub fn hand_index_perm(
     actual: &SlabGame,
     canonical: &SlabGame,
     sigma: &[u8; 4],
 ) -> Result<[Vec<usize>; 2], String> {
-    let mut maps: [Vec<usize>; 2] = [Vec::new(), Vec::new()];
-    for (p, m_out) in maps.iter_mut().enumerate() {
-        // canonical 手 (lo_idx, hi_idx) → 索引。
-        let mut lut = std::collections::HashMap::with_capacity(canonical.private_cards[p].len());
-        for (i, &(c1, c2)) in canonical.private_cards[p].iter().enumerate() {
-            lut.insert((c1.index(), c2.index()), i);
-        }
-        let mut m = Vec::with_capacity(actual.private_cards[p].len());
-        for &(c1, c2) in &actual.private_cards[p] {
-            let a = apply_suit_perm_card(c1, sigma).index();
-            let b = apply_suit_perm_card(c2, sigma).index();
-            let key = if a <= b { (a, b) } else { (b, a) }; // private_cards 以 lo<hi 存
-            let idx = *lut.get(&key).ok_or_else(|| {
-                format!("σ 後手牌 ({},{}) 不在 canonical range(範圍非花色對稱?)", key.0, key.1)
-            })?;
-            m.push(idx);
-        }
-        *m_out = m;
-    }
-    Ok(maps)
+    Ok([
+        slab_core::hand_index_perm_from_combos(&actual.private_cards[0], &canonical.private_cards[0], sigma)?,
+        slab_core::hand_index_perm_from_combos(&actual.private_cards[1], &canonical.private_cards[1], sigma)?,
+    ])
 }
 
 /// **全樹 board-frame 翻譯(flop/turn-initial)**:把 actual-frame 導覽歷史導覽 `gc`(canonical 解 game)

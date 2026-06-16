@@ -315,11 +315,12 @@ pub(crate) fn node_info(game: &SlabGame) -> NodeInfo {
 // spot → 引擎
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// `spot_tree` 回傳:(下注樹, flop, turn?, river?)。
+pub(crate) type SpotTree = (ActionTree, [Card; 3], Option<Card>, Option<Card>);
+
 /// spot → 牌面 + ActionTree(純下注樹,毫秒級;**不**建 SlabGame)。
 /// `build_game` 與 GPU 記憶體預估(`gpu_estimate`,免 34s 建樹)共用,確保兩者同一棵樹。
-pub(crate) fn spot_tree(
-    spot: &SpotConfig,
-) -> Result<(ActionTree, [Card; 3], Option<Card>, Option<Card>), String> {
+pub(crate) fn spot_tree(spot: &SpotConfig) -> Result<SpotTree, String> {
     let flop = parse_flop(&spot.flop)?;
     let parse_opt = |o: &Option<String>| -> Result<Option<Card>, String> {
         match o {
