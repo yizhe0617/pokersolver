@@ -21,9 +21,10 @@ use std::io::{self, Write};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
-use slab_cfr::SlabGame;
-use slab_core::{combo_index, Card, HoleCards, Street, NUM_COMBOS, PLAYER_MASK};
+use slab_cfr::{CardConfig, SlabGame};
+use slab_core::{combo_index, Card, HoleCards, Range, Street, NUM_COMBOS, PLAYER_MASK};
 use slab_nn::{pbs_features, PbsInput, PBS_INPUT_DIM};
+use slab_tree::action_tree::{ActionTree, TreeConfig};
 
 /// 每筆樣本的 f32 數量:`x[2920] ++ y_oop[1326] ++ y_ip[1326]`。
 pub const RECORD_FLOATS: usize = PBS_INPUT_DIM + 2 * NUM_COMBOS;
@@ -184,6 +185,95 @@ pub fn write_manifest_file(path: &Path, m: &Manifest) -> io::Result<()> {
     std::fs::write(path, json)
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// 取樣器 —— DeepStack 式隨機子博弈訓練樣本生成
+//
+// **方法學**:CFVnet 在**隨機 PBS**(隨機 board × 隨機 range)上訓練 → 學會泛化、非過擬合
+// 單一 spot(對齊 DeepStack 的 random-range 子博弈訓練)。**spot 分佈是研究槓桿** —— 此為
+// 可調基線:bet 樹 / pot / stack 由呼叫端 `TreeConfig` 固定(本 river PoC 變異來自 board×range);
+// pot/stack/bet 多樣化、range 結構化(依手強度而非均勻)為後續旋鈕。
+// PRNG 自帶(SplitMix64,無外部依賴)→ 守最小依賴紀律 + seed 固定 → 資料集可重現。
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// 決定性 SplitMix64 PRNG(無外部依賴;同 seed → 同序列 → 資料集可重現)。
+pub struct SplitMix64 {
+    state: u64,
+}
+
+impl SplitMix64 {
+    /// 以 seed 起始。
+    pub fn new(seed: u64) -> Self {
+        Self { state: seed }
+    }
+
+    /// 下一個 u64(標準 SplitMix64 finalizer)。
+    pub fn next_u64(&mut self) -> u64 {
+        self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    /// `[0, 1)` 的 f32(取高 24 bit 當尾數)。
+    pub fn next_f32(&mut self) -> f32 {
+        ((self.next_u64() >> 40) as f32) / ((1u64 << 24) as f32)
+    }
+
+    /// `[0, n)` 的 u64(n > 0)。
+    pub fn below(&mut self, n: u64) -> u64 {
+        self.next_u64() % n
+    }
+}
+
+/// 取樣一個隨機 range:每 combo 以 `keep_prob` 機率納入,權重 ∈ (0, 1]。
+pub fn sample_range(rng: &mut SplitMix64, keep_prob: f32) -> Range {
+    let mut r = Range::new();
+    for i in 0..52u8 {
+        for j in (i + 1)..52u8 {
+            if rng.next_f32() < keep_prob {
+                let h = HoleCards::new(
+                    Card::from_index(i).unwrap(),
+                    Card::from_index(j).unwrap(),
+                )
+                .unwrap();
+                r.set(h, rng.next_f32() * 0.999 + 0.001);
+            }
+        }
+    }
+    r
+}
+
+/// 取樣一個隨機 **river** spot(隨機 5 牌 board + 兩個隨機 range,共用呼叫端 `tree_config`)。
+/// range 衝突致 `num_combinations == 0`(或建樹失敗)時回 `None` → 呼叫端重抽。
+pub fn sample_river_game(rng: &mut SplitMix64, tree_config: &TreeConfig) -> Option<SlabGame> {
+    // 5 張相異公共牌(rejection sampling)。
+    let mut board = [0u8; 5];
+    let mut k = 0usize;
+    while k < 5 {
+        let c = rng.below(52) as u8;
+        if !board[..k].contains(&c) {
+            board[k] = c;
+            k += 1;
+        }
+    }
+    // 每側 range 寬度隨機 ∈ [0.15, 0.50](控制手數 → 解算成本)。
+    let kp0 = 0.15 + rng.next_f32() * 0.35;
+    let kp1 = 0.15 + rng.next_f32() * 0.35;
+    let card_config = CardConfig {
+        range: [sample_range(rng, kp0), sample_range(rng, kp1)],
+        flop: [
+            Card::from_index(board[0]).unwrap(),
+            Card::from_index(board[1]).unwrap(),
+            Card::from_index(board[2]).unwrap(),
+        ],
+        turn: Some(Card::from_index(board[3]).unwrap()),
+        river: Some(Card::from_index(board[4]).unwrap()),
+    };
+    let tree = ActionTree::new(tree_config.clone()).ok()?;
+    SlabGame::new(card_config, tree).ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -315,5 +405,77 @@ mod tests {
         assert_eq!(back.output_dim, NUM_COMBOS);
         assert_eq!(back.record_floats, RECORD_FLOATS);
         assert!(back.pot_normalized);
+    }
+
+    // ── 取樣器 ──
+    fn sampler_tree_config() -> TreeConfig {
+        let bet = BetSizeOptions::try_from(("60%, a", "2.5x")).unwrap();
+        TreeConfig {
+            initial_state: BoardState::River,
+            starting_pot: 100,
+            effective_stack: 200,
+            rake_rate: 0.0,
+            rake_cap: 0.0,
+            flop_bet_sizes: Default::default(),
+            turn_bet_sizes: [bet.clone(), bet.clone()],
+            river_bet_sizes: [bet.clone(), bet.clone()],
+            turn_donk_sizes: None,
+            river_donk_sizes: None,
+            add_allin_threshold: 1.5,
+            force_allin_threshold: 0.15,
+            merging_threshold: 0.1,
+        }
+    }
+
+    fn first_sampled_game(seed: u64, tc: &TreeConfig) -> SlabGame {
+        let mut rng = SplitMix64::new(seed);
+        for _ in 0..200 {
+            if let Some(g) = sample_river_game(&mut rng, tc) {
+                return g;
+            }
+        }
+        panic!("200 次抽樣都建樹失敗(seed={seed})");
+    }
+
+    #[test]
+    fn splitmix_deterministic() {
+        let mut a = SplitMix64::new(12345);
+        let mut b = SplitMix64::new(12345);
+        let mut c = SplitMix64::new(99999);
+        let xa: Vec<u64> = (0..8).map(|_| a.next_u64()).collect();
+        let xb: Vec<u64> = (0..8).map(|_| b.next_u64()).collect();
+        let xc: Vec<u64> = (0..8).map(|_| c.next_u64()).collect();
+        assert_eq!(xa, xb, "同 seed → 同序");
+        assert_ne!(xa, xc, "不同 seed → 不同序");
+        let mut r = SplitMix64::new(7);
+        for _ in 0..1000 {
+            let f = r.next_f32();
+            assert!((0.0..1.0).contains(&f), "next_f32 須 ∈ [0,1):{f}");
+        }
+    }
+
+    #[test]
+    fn sampled_river_game_extracts_well_formed_pair() {
+        let tc = sampler_tree_config();
+        let mut game = first_sampled_game(2026, &tc);
+        game.solve(16, 0.0);
+        let pair = extract_training_pair(&mut game);
+        assert_eq!(pair.x.len(), PBS_INPUT_DIM);
+        assert_eq!(pair.y_oop.len(), NUM_COMBOS);
+        assert_eq!(pair.y_ip.len(), NUM_COMBOS);
+    }
+
+    #[test]
+    fn sampler_is_seed_deterministic_end_to_end() {
+        let tc = sampler_tree_config();
+        let mut g1 = first_sampled_game(555, &tc);
+        let mut g2 = first_sampled_game(555, &tc);
+        g1.solve(24, 0.0);
+        g2.solve(24, 0.0);
+        let p1 = extract_training_pair(&mut g1);
+        let p2 = extract_training_pair(&mut g2);
+        assert!(bits_eq(&p1.x, &p2.x), "同 seed X 應逐位元相同");
+        assert!(bits_eq(&p1.y_oop, &p2.y_oop), "同 seed Y_oop 應逐位元相同");
+        assert!(bits_eq(&p1.y_ip, &p2.y_ip), "同 seed Y_ip 應逐位元相同");
     }
 }
