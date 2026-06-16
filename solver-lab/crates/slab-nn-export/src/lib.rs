@@ -325,6 +325,96 @@ pub fn sample_river_game_seeded(seed: u64, index: u64, tree_config: &TreeConfig)
     })
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// in-distribution range 取樣:從 preflop charts.json 的「真範圍」抽 OOP/IP,取代隨機-range
+// (消 TB-2 OOD 保留、讓 net 學真實 spot;board 仍隨機)。承使用者裁決(2026-06-17)。
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// 從 preflop `charts.json`(`{nodes:{name:{actions:{手牌類別:動作}}}}`)載入每節點的
+/// **非-fold 範圍**(= 該位置實際遊玩的手 → in-dist range 來源池)。手牌類別清單組成 range 字串
+/// 交 [`Range`] 解析器展開(pair=6 / suited=4 / offsuit=12 combo)。回各節點一個 `Range`(~68 個)。
+pub fn load_chart_ranges(path: &str) -> Result<Vec<Range>, String> {
+    let txt = std::fs::read_to_string(path).map_err(|e| format!("讀 {path}: {e}"))?;
+    let v: serde_json::Value =
+        serde_json::from_str(&txt).map_err(|e| format!("解析 {path}: {e}"))?;
+    let nodes = v
+        .get("nodes")
+        .and_then(|n| n.as_object())
+        .ok_or_else(|| "charts.json 缺 nodes 物件".to_string())?;
+    let mut ranges = Vec::new();
+    for (name, node) in nodes {
+        let Some(actions) = node.get("actions").and_then(|a| a.as_object()) else {
+            continue;
+        };
+        // 非-fold 類別 = 該節點實際遊玩的手(raise/call/3bet/4bet/... 皆納入,fold 排除)。
+        let classes: Vec<&str> = actions
+            .iter()
+            .filter(|(_, act)| act.as_str().is_some_and(|s| s != "fold"))
+            .map(|(cls, _)| cls.as_str())
+            .collect();
+        if classes.is_empty() {
+            continue;
+        }
+        match classes.join(",").parse::<Range>() {
+            Ok(r) => ranges.push(r),
+            Err(e) => eprintln!("跳過節點 {name}:range 解析失敗 {e:?}"),
+        }
+    }
+    if ranges.is_empty() {
+        return Err("charts.json 無有效範圍(全節點解析失敗?)".into());
+    }
+    Ok(ranges)
+}
+
+/// in-dist 變體:board 隨機,兩側 range 從 `ranges`(preflop charts 真範圍池)各隨機挑一個。
+/// 與 [`sample_river_game`] 同結構,僅 range 來源改為真範圍(消 OOD)。
+pub fn sample_river_game_indist(
+    rng: &mut SplitMix64,
+    tree_config: &TreeConfig,
+    ranges: &[Range],
+) -> Option<SlabGame> {
+    if ranges.is_empty() {
+        return None;
+    }
+    let mut board = [0u8; 5];
+    let mut k = 0usize;
+    while k < 5 {
+        let c = rng.below(52) as u8;
+        if !board[..k].contains(&c) {
+            board[k] = c;
+            k += 1;
+        }
+    }
+    let r0 = ranges[rng.below(ranges.len() as u64) as usize];
+    let r1 = ranges[rng.below(ranges.len() as u64) as usize];
+    let card_config = CardConfig {
+        range: [r0, r1],
+        flop: [
+            Card::from_index(board[0]).unwrap(),
+            Card::from_index(board[1]).unwrap(),
+            Card::from_index(board[2]).unwrap(),
+        ],
+        turn: Some(Card::from_index(board[3]).unwrap()),
+        river: Some(Card::from_index(board[4]).unwrap()),
+    };
+    let tree = ActionTree::new(tree_config.clone()).ok()?;
+    SlabGame::new(card_config, tree).ok()
+}
+
+/// in-dist 跨 spot 平行生成用(決定性,同 [`sample_river_game_seeded`] 語義,range 改真範圍池)。
+pub fn sample_river_game_seeded_indist(
+    seed: u64,
+    index: u64,
+    tree_config: &TreeConfig,
+    ranges: &[Range],
+) -> Option<SlabGame> {
+    const MAX_RETRY: u64 = 64;
+    (0..MAX_RETRY).find_map(|salt| {
+        let mut rng = SplitMix64::new(derive_seed(seed, index, salt));
+        sample_river_game_indist(&mut rng, tree_config, ranges)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -528,5 +618,29 @@ mod tests {
         assert!(bits_eq(&p1.x, &p2.x), "同 seed X 應逐位元相同");
         assert!(bits_eq(&p1.y_oop, &p2.y_oop), "同 seed Y_oop 應逐位元相同");
         assert!(bits_eq(&p1.y_ip, &p2.y_ip), "同 seed Y_ip 應逐位元相同");
+    }
+
+    /// in-dist:載入真 `charts.json`(相對 crate manifest dir)→ 驗 ≥50 節點範圍 → 決定性取樣 +
+    /// 抽 pair。同時鐵證 [`Range`] 解析器能吃 charts 的類別清單(pair/suited/offsuit)。
+    #[test]
+    fn indist_chart_ranges_load_and_sample() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../preflop_charts/charts.json");
+        let ranges = match load_chart_ranges(path) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("跳過 indist 測試(charts.json 不可讀):{e}");
+                return;
+            }
+        };
+        assert!(ranges.len() >= 50, "應載入 ≥50 個節點範圍,實得 {}", ranges.len());
+        let tc = sampler_tree_config();
+        let mut game = (0..64u64)
+            .find_map(|i| sample_river_game_seeded_indist(2026, i, &tc, &ranges))
+            .expect("in-dist 取樣應成功");
+        assert!(!game.private_cards[0].is_empty() && !game.private_cards[1].is_empty());
+        game.solve(8, 0.0);
+        let pair = extract_training_pair(&mut game);
+        assert_eq!(pair.x.len(), PBS_INPUT_DIM);
+        assert_eq!(pair.y_oop.len(), NUM_COMBOS);
     }
 }

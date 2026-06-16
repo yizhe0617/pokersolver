@@ -18,8 +18,8 @@ use slab_cfr::{CardConfig, SlabGame};
 use slab_core::{Card, Range, Rank, Suit};
 use rayon::prelude::*;
 use slab_nn_export::{
-    append_pair, extract_training_pair, sample_river_game_seeded, solve_for_export,
-    write_manifest_file, Manifest, TrainingPair,
+    append_pair, extract_training_pair, load_chart_ranges, sample_river_game_seeded,
+    sample_river_game_seeded_indist, solve_for_export, write_manifest_file, Manifest, TrainingPair,
 };
 use slab_tree::action_tree::{ActionTree, BoardState, TreeConfig};
 use slab_tree::bet_size::{BetSizeOptions, DonkSizeOptions};
@@ -71,15 +71,30 @@ fn canonical_e2_river() -> SlabGame {
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
-        eprintln!("用法: slab-nn-export <out_prefix> [iters] [spots] [seed]");
+        eprintln!("用法: slab-nn-export <out_prefix> [iters] [spots] [seed] [charts.json]");
         eprintln!("  省略 spots → 單一 canonical E2 river spot");
         eprintln!("  spots≥1   → 隨機取樣 spots 個 river spot(seed 預設 0)");
+        eprintln!("  charts.json → in-dist range:兩側 range 從 preflop charts 真範圍抽(消 OOD)");
         return ExitCode::from(2);
     }
     let out_prefix = &args[1];
     let iters: u32 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(800);
     let spots_arg: Option<usize> = args.get(3).and_then(|s| s.parse().ok());
     let seed: u64 = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(0);
+    // [charts.json] 在場 → in-dist range(preflop charts 真範圍池);否則隨機 range。
+    let chart_ranges: Option<Vec<Range>> = match args.get(5) {
+        Some(p) => match load_chart_ranges(p) {
+            Ok(r) => {
+                println!("CHART_RANGES {} (in-dist range 來源:{p})", r.len());
+                Some(r)
+            }
+            Err(e) => {
+                eprintln!("載入 charts {p} 失敗: {e}");
+                return ExitCode::FAILURE;
+            }
+        },
+        None => None,
+    };
 
     let bin_path = format!("{out_prefix}.bin");
     let json_path = format!("{out_prefix}.json");
@@ -107,7 +122,10 @@ fn main() -> ExitCode {
             let pairs: Vec<TrainingPair> = (0..want as u64)
                 .into_par_iter()
                 .filter_map(|j| {
-                    let mut game = sample_river_game_seeded(seed, index_base + j, &tc)?;
+                    let mut game = match &chart_ranges {
+                        Some(rs) => sample_river_game_seeded_indist(seed, index_base + j, &tc, rs)?,
+                        None => sample_river_game_seeded(seed, index_base + j, &tc)?,
+                    };
                     solve_for_export(&mut game, iters); // CPU solve / GPU(由 `gpu` feature 決定)
                     Some(extract_training_pair(&mut game))
                 })
