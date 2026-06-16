@@ -122,6 +122,32 @@ pub fn extract_training_pair(game: &mut SlabGame) -> TrainingPair {
     TrainingPair { x, y_oop, y_ip }
 }
 
+/// 解一個 spot 供匯出 —— 解算後端的**單一進入點**(CPU / GPU 由 `gpu` feature 決定);解完即可
+/// [`extract_training_pair`]。兩後端皆收斂到同一 GTO 平均策略(GPU oracle gate 已驗 L2 一致 → 訓練標籤等價)。
+///
+/// - **預設(無 `gpu`)**:CPU [`SlabGame::solve`](slab_cfr::SlabGame::solve)(DCFR+ in-place),回 exploitability。
+/// - **`gpu` feature**:[`solve_gpu_blob`](slab_cfr::SlabGame::solve_gpu_blob)(GPU wave 解)→
+///   [`load_strategy_blob`](slab_cfr::SlabGame::load_strategy_blob)(注回 `node.strategy`;其 doc 保證注後
+///   `expected_values` 與原解**逐位元相同** → `extract_training_pair` 的 `expected_value_per_hand` 即正確)→
+///   回 `f32::NAN`(GPU wave 不算 exploitability)。river 樹小、VRAM 不緊 → 用 **f32(`fp16=false`)保標籤精度**。
+#[cfg(not(feature = "gpu"))]
+pub fn solve_for_export(game: &mut SlabGame, iters: u32) -> f32 {
+    game.solve(iters, 0.0)
+}
+
+/// GPU 後端;見無 `gpu` 版 `solve_for_export` 的完整說明。
+#[cfg(feature = "gpu")]
+pub fn solve_for_export(game: &mut SlabGame, iters: u32) -> f32 {
+    // f32(fp16=false):river 樹小、VRAM 不緊 → 標籤精度優先。失敗(rc<0=此 build 無 CUDA;rc>0=cudaError_t)
+    // → panic(gpu build 明示要 GPU,靜默退化到錯誤標籤更糟)。
+    let blob = game
+        .solve_gpu_blob(iters, false)
+        .unwrap_or_else(|rc| panic!("GPU solve 失敗 rc={rc}(rc<0=此 build 無 CUDA;rc>0=cudaError_t)"));
+    // 注回 node.strategy:doc 保證注後 expected_values 與原解逐位元相同(GPU 累積策略 blob = strategy_blob 佈局)。
+    game.load_strategy_blob(&blob);
+    f32::NAN
+}
+
 /// 把一筆樣本以 flat little-endian f32 附加到 writer(`x ++ y_oop ++ y_ip`)。
 /// 呼叫端應以 `BufWriter` 包裝以攤平 syscall。
 pub fn append_pair<W: Write>(w: &mut W, pair: &TrainingPair) -> io::Result<()> {
@@ -272,6 +298,31 @@ pub fn sample_river_game(rng: &mut SplitMix64, tree_config: &TreeConfig) -> Opti
     };
     let tree = ActionTree::new(tree_config.clone()).ok()?;
     SlabGame::new(card_config, tree).ok()
+}
+
+/// 把 `(seed, index, salt)` 混成獨立 u64 子 seed(SplitMix64 finalizer;供跨 spot 平行的決定性獨立 RNG)。
+#[inline]
+fn derive_seed(seed: u64, index: u64, salt: u64) -> u64 {
+    let mut z = seed
+        ^ index.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ salt.wrapping_mul(0xD1B5_4A32_D192_ED03);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// **跨 spot 平行生成用**:以 `(seed, index)` **決定性**取樣第 `index` 個 river spot —— 每 index 自帶獨立 RNG,
+/// 故可 `rayon` 平行且**與執行緒數/序無關**(輸出可重現)。range 衝突致 `None` 時換 salt 內部重試至多 64 次;
+/// 全失敗回 `None`(隨機 board 下極罕見)。
+///
+/// ⚠️ 與 [`sample_river_game`](self::sample_river_game)(單一序列 RNG)是**不同取樣序列** → 同 seed 下兩者
+/// 產出的資料集**不可互相比較**;平行產線一律走本函式。
+pub fn sample_river_game_seeded(seed: u64, index: u64, tree_config: &TreeConfig) -> Option<SlabGame> {
+    const MAX_RETRY: u64 = 64;
+    (0..MAX_RETRY).find_map(|salt| {
+        let mut rng = SplitMix64::new(derive_seed(seed, index, salt));
+        sample_river_game(&mut rng, tree_config)
+    })
 }
 
 #[cfg(test)]

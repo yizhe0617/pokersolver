@@ -16,9 +16,10 @@ use std::process::ExitCode;
 
 use slab_cfr::{CardConfig, SlabGame};
 use slab_core::{Card, Range, Rank, Suit};
+use rayon::prelude::*;
 use slab_nn_export::{
-    append_pair, extract_training_pair, sample_river_game, write_manifest_file, Manifest,
-    SplitMix64,
+    append_pair, extract_training_pair, sample_river_game_seeded, solve_for_export,
+    write_manifest_file, Manifest, TrainingPair,
 };
 use slab_tree::action_tree::{ActionTree, BoardState, TreeConfig};
 use slab_tree::bet_size::{BetSizeOptions, DonkSizeOptions};
@@ -92,36 +93,43 @@ fn main() -> ExitCode {
     let mut w = BufWriter::new(file);
 
     let written = if let Some(spots) = spots_arg {
-        // ── 多 spot 隨機取樣(流式:邊解邊寫,不全駐記憶體)──
+        // ── 多 spot 隨機取樣(rayon 跨 spot 平行;分塊限記憶體 + 循序寫保決定性順序)──
+        // 每 spot 以 (seed, 全域 index) 決定性取樣(獨立 RNG → 與緒數/序無關,可重現);
+        // river solve 內部不平行 → 外層 rayon 乾淨 ~N核×。分塊 ≤CHUNK pair 駐記憶體(~CHUNK×22KB)。
+        const CHUNK: usize = 4096;
         let tc = river_tree_config();
-        let mut rng = SplitMix64::new(seed);
         let mut written = 0usize;
-        let mut attempts = 0usize;
-        let max_attempts = spots.saturating_mul(100).max(100);
-        while written < spots && attempts < max_attempts {
-            attempts += 1;
-            let Some(mut game) = sample_river_game(&mut rng, &tc) else {
-                continue;
-            };
-            game.solve(iters, 0.0);
-            let pair = extract_training_pair(&mut game);
-            if let Err(e) = append_pair(&mut w, &pair) {
-                eprintln!("寫入 {bin_path} 失敗: {e}");
-                return ExitCode::FAILURE;
+        let mut index_base = 0u64; // 全域 spot index(決定性 seed 來源,每塊推進整塊寬度)
+        // 防呆:即使大量 range 衝突(罕見)也終止;index 預算 = spots×4。
+        let index_budget = (spots as u64).saturating_mul(4).max(64);
+        while written < spots && index_base < index_budget {
+            let want = (spots - written).min(CHUNK);
+            let pairs: Vec<TrainingPair> = (0..want as u64)
+                .into_par_iter()
+                .filter_map(|j| {
+                    let mut game = sample_river_game_seeded(seed, index_base + j, &tc)?;
+                    solve_for_export(&mut game, iters); // CPU solve / GPU(由 `gpu` feature 決定)
+                    Some(extract_training_pair(&mut game))
+                })
+                .collect(); // rayon 保序:輸出 = index 序(略過罕見 None)
+            for p in &pairs {
+                if let Err(e) = append_pair(&mut w, p) {
+                    eprintln!("寫入 {bin_path} 失敗: {e}");
+                    return ExitCode::FAILURE;
+                }
             }
-            written += 1;
-            if written.is_multiple_of(8) || written == spots {
-                println!("PROGRESS {written}/{spots} (attempts {attempts})");
-            }
+            written += pairs.len();
+            index_base += want as u64;
+            println!("PROGRESS {written}/{spots} (indices→{index_base})");
         }
         if written < spots {
-            eprintln!("警告:{max_attempts} 次嘗試只成功 {written}/{spots}(range 衝突過多 → 提高 keep_prob 或換 seed)");
+            eprintln!("警告:index 預算 {index_budget} 內只成功 {written}/{spots}(range 衝突過多 → 提高 keep_prob 或換 seed)");
         }
         written
     } else {
         // ── 單一 canonical E2(煙霧測試,與 oracle gate 同盤)──
         let mut game = canonical_e2_river();
-        let exploitability = game.solve(iters, 0.0);
+        let exploitability = solve_for_export(&mut game, iters); // GPU 時回 NaN(wave 不算 exploitability)
         let pair = extract_training_pair(&mut game);
         if let Err(e) = append_pair(&mut w, &pair) {
             eprintln!("寫入 {bin_path} 失敗: {e}");
