@@ -229,6 +229,8 @@ X = concat(r_oop[1326], r_ip[1326], board[260], street[3], position[2],
 
 **PBS reach 的精確定義(重審 M10,動工前定死)**:`r_oop`/`r_ip` 是 **board-conditioned 正規化 reach**(長度 = `private_cards[player].len()`,flop≈1081 / turn≈1035 / river≈990,逐 board 變動),**非** `Range::raw_data()` 的靜態 1326(含被 board 擋掉的組合)。統一規約:一律以 combo_index **pad 到 1326** + `validity_mask[1326]`,X 與 Y 用**同一套 hand indexing**。`validity_mask`(bool)只對 mask=true 位置計 loss。
 
+> **⏳ M10 仍為 M-B2 整合 gating 開放項(2026-06-16,`slab-cfr::ddls` option (b) 審查 `wf_dc3b4d6f` 再確認)**:M-B2 已採 **option (b) river-root 截斷**(邊界=河牌發牌後 river-root 決策節點,對齊 M-B1 exporter;邊界機制 `is_river_root_boundary`/`river_root_pbs`/`cfvnet_river_boundary` + mock-net 走樹 `ddls_walk_eval` 已落地、tier-b off 逐位元非回歸)。但**餵 NN 的 reach 究竟是「river-root 玩家 range(belief,= exporter `initial_weights` 語意)」抑或 chance 節點 ÷44 後的 cfreach**,仍未定死 —— 兩者量級可差 10–100×,傳錯即 OOD。**整合完整 `ddls_recursive` 前必須定案**:正解須是把 range 逐層**傳播/更新**到 river-root(非 cfreach),且與 exporter 訓練側同源。骨架 `ddls_walk_eval` 原樣傳 root reach 僅為**佔位**(字面 root 才正確)。fork #1(邊界位置)/#2(×pot 單位)已定,此 reach 語意是**獨立的第 3 項**。
+
 **待實測 gate**:mask 造成的樣本不均衡(某些範圍有效手數可能僅 20 手 vs 1200 手),訓練採樣策略尚未設計。
 
 #### 3.1.3 輸出向量設計

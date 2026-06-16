@@ -5,35 +5,60 @@
 //! feature off(預設)→ 不編入 → 20 CPU + 6 GPU oracle gate 路徑逐位元不變。
 //!
 //! ## 本模組提供的「邊界機制」(M-B2 骨架,已可單測)
+//! **主路徑 option (b) — river-root 截斷(用戶 2026-06-16 拍板,對齊 M-B1 exporter):**
 //! - [`DdlsConfig`]:截斷設定(turn / river 邊界)。
-//! - [`is_truncation_boundary`]:**正確判別**策略性發牌 chance 邊界(設計書 §3.2.1):
-//!   含 **`prev_player` 守衛**排除 all-in 跨街自動發牌鏈(H4 —— 否則會對 all-in 線注入 NN 近似、破壞 EV)。
-//! - [`boundary_pbs`]:在邊界節點以節點自帶 board/pot + 傳入 reach 組 2920 維 PBS(復用 `slab_nn::pbs_features`)。
-//! - [`cfvnet_boundary`]:邊界 splice —— PBS → `CfvNet::boundary_cfv`(**gate B 契約**:NN 輸出 =
-//!   chance-summed per-hand CFV〔已含 cf 除數 + 下一張牌期望〕→ 呼叫端**直接寫入、不再乘除 cf 或求和**)。
+//! - [`is_river_root_boundary`]:判別 **river-root 決策節點**邊界(prev_action=`Chance`、`river.is_some()`、
+//!   非 chance/terminal);終端排除順帶處理 H4 all-in showdown(免 `prev_player` 守衛)。
+//! - [`river_root_pbs`]:river-root(5 牌、`Street::River`)組 2920 維 PBS(復用 `slab_nn::pbs_features`)。
+//! - [`cfvnet_river_boundary`]:邊界 splice —— PBS → `CfvNet::boundary_cfv` → **×pot 還原籌碼單位**
+//!   (gate B + fork #2 定案);per-hand 直接對映,免再乘除 cf / 免對子節點求和。
+//! - [`ddls_walk_eval`]:**mock-net 走樹評估骨架** —— 證截斷在 river-root 命中、river 下注子樹完全不進入
+//!   ([`DdlsWalkStats::river_subtree_entries`] 恆 0)、splice 良構。**只驗 plumbing,非 DCFR+**(見下)。
+//!
+//! **參考實作 option (a) — chance 節點邊界(設計 §3.2.2,未採為主路徑):**
+//! [`is_truncation_boundary`](含 H4 `prev_player` 守衛)/ [`boundary_pbs`] / [`cfvnet_boundary`] 保留供對照;
+//! 其 NN 須輸出 chance-summed-over-next-card CFV(M-B1 未訓此標籤)→ 故未採用。
 //!
 //! ## 待整合(M-B2 核心,非本骨架範圍)
-//! 完整 `ddls_recursive`(設計書 §3.2.2):與 `solve_recursive` **並存**的**完整自我遞迴** DCFR+ 走樹,
+//! 完整 `ddls_recursive`(option (b)):與 `solve_recursive` **並存**的**完整自我遞迴** DCFR+ 走樹,
 //! 每處遞迴呼叫 `ddls_recursive` 自己(非 `solve_recursive`,否則截斷不傳播 → H2),只共用**無遞迴輔助**:
-//! `evaluate_terminal`、regret-matching、chance 除數(45/44−dead)、`simd::node_cfv_mac`(mul-then-add 非 FMA)、
-//! `chance_sum_with_iso`(f64 暫和 + 同構 swap 還原);在 [`is_truncation_boundary`] 為真的節點以
-//! [`cfvnet_boundary`] 取代整條子樹遞迴。`truncate_*` 全 false 時須與 `solve_recursive` **逐位元相等(TB-1)**
-//! —— 即每一處共用輔助的運算元/序/捨入皆須對齊,缺一即破位元。需訓練好的 `CfvNet` 才驗得了 TB-2 → 留待產出 `.onnx` 後做。
+//! `evaluate_terminal`、regret-matching、chance 除數(44−dead,river chance 正常聚合)、
+//! `simd::node_cfv_mac`(mul-then-add 非 FMA)、`chance_sum_with_iso`(f64 暫和 + 同構 swap 還原);
+//! 在 [`is_river_root_boundary`] 為真的 river-root 以 [`cfvnet_river_boundary`] 取代整條 river 下注子樹遞迴。
+//! [`ddls_walk_eval`] 已先行驗證「截斷命中位置 + 不進入 river 子樹 + splice 單位/良構」三項契約;
+//! 待補的是 reach 逐層更新、regret/strategy 更新與 terminal/chance 的**正確**聚合(本骨架以佔位計數取代)。
+//! `truncate_*` 全 false 時須與 `solve_recursive` **逐位元相等(TB-1)**;需訓練好的 `CfvNet` 才驗得了 TB-2
+//! → 留待產出 `.onnx` 後做。
 //!
-//! ## ⚠️ 開放設計決策(`ddls_recursive` 整合前**必須定案**;對抗審查 `wf_abdea105` 揭露)
-//! 本骨架忠實實作**設計書 §3.2.2 的「chance 節點邊界 + chance-summed NN」**(一次查詢取代整條子樹),
-//! 但與 **M-B1 已建 exporter** 存在兩項須先消解的不一致:
-//! 1. **NN 角色 / 邊界位置**:`is_truncation_boundary` 偵測的是**發牌前 chance 節點**(設計 §3.2.2,NN 須輸出
-//!    chance-summed-over-next-card CFV);而 `slab-nn-export` 目前訓練的是 **river-root spot**(5 牌、`Street::River`、
-//!    river-root CFV),角色不同。**二擇一**:(a) exporter 改產 chance-summed 標籤(訓練 chance-node NN);或
-//!    (b) 截斷改於 **river-root**(5 牌)查 M-B1 的 river CFVnet —— 則 `is_truncation_boundary`/[`boundary_pbs`]
-//!    須改偵測 river-root(`river.is_some()`、`Street::River`、board 5 牌)。**未定案前,`boundary_pbs` 的 street/board
-//!    與 NN 訓練側會 mismatch。**
-//! 2. **CfvOutput 單位**:`slab_nn::CfvOutput` 與訓練標籤為 **pot-normalised**(÷pot);但 oracle `result` 為**籌碼單位**。
-//!    `ddls_recursive` 寫入前**必須 ×pot 還原**(或全線改 chip-unit)→ 否則 ~`starting_pot`× 系統性尺度偏差。
-//!    gate B「直接寫入」指的是 per-hand 對映直接(免再乘除 cf / 免對子節點求和),**不**代表免單位換算。
+//! ## ✅ 設計決策定案(2026-06-16,**用戶拍板 option (b) river-root 截斷**)
+//! 對抗審查 `wf_abdea105` 曾揭兩項與 M-B1 exporter 的不一致;用戶選 option (b),兩項皆已消解:
+//! 1. **NN 角色 / 邊界位置 → 採 option (b) river-root**(對齊 M-B1 exporter):
+//!    截斷邊界**不**設在發牌前 chance 節點,而設在**河牌發牌後的 river-root 決策節點**
+//!    (5 牌、`Street::River`、prev_action=`Chance`)—— 正是 `slab-nn-export` 訓練的 spot。
+//!    主路徑機制:[`is_river_root_boundary`] / [`river_root_pbs`] / [`cfvnet_river_boundary`] / [`ddls_walk_eval`]。
+//!    chance-summing-over-river 交由**外層 river chance 節點**正常聚合(復用 oracle 44-divisor + 同構)→
+//!    NN 只需輸出**單一 river-root CFV**(M-B1 已訓的),無需 chance-summed 標籤。
+//!    > 設計 §3.2.2 的 option (a)「chance 節點邊界 + chance-summed NN」對應的
+//!    > [`is_truncation_boundary`] / [`boundary_pbs`] / [`cfvnet_boundary`] **保留作參考實作**(未採為主路徑)。
+//! 2. **CfvOutput 單位 → 已定案於 option (b) 邊界內換算**:`CfvOutput` 為 pot-normalised(訓練 ÷pot),
+//!    [`cfvnet_river_boundary`] 內 **×river-root pot 還原為籌碼單位**後回傳 → `ddls_recursive` 可直接逐手寫入
+//!    `result`(gate B:免再乘除 cf、免對子節點求和;單位已對齊)。「直接寫入」指對映直接,單位換算在邊界函式內完成。
+//!
+//! **H4(all-in 自動發牌)在 option (b) 免 prev_player 守衛**:all-in 線的 river-root 是**終端 showdown**
+//! (無 river 下注)→ 由 [`is_river_root_boundary`] 的**終端排除**自動濾除;僅策略性 turn 行動後的 river-root
+//! (決策節點)命中 NN,all-in 鏈仍走到終端由 locked `evaluate_terminal` 精確評估(符合 H4 設計意圖)。
+//!
+//! ## ⏳ 仍未定案(對抗審查 `wf_dc3b4d6f` 揭;fork #1/#2 已定但這項獨立、未解)
+//! 3. **PBS reach 語意(§M10「PBS reach 定義未定」)**:餵 [`river_root_pbs`] / [`cfvnet_river_boundary`] 的
+//!    `r_oop`/`r_ip` **必須是 river-root 的玩家 range(belief)**——對齊 exporter 的 `initial_weights` 語意;
+//!    **不可**傳 chance 節點 ÷44 後的 cfreach(整合 `ddls_recursive` 時 cfreach 自然在手 → 易誤傳 → OOD 系統性錯估)。
+//!    真 `ddls_recursive` 須把 range 逐層傳播到 river-root 再餵入([`ddls_walk_eval`] 原樣傳 root reach 為**佔位**,
+//!    僅字面 root 正確)。fork #2「直接寫入/單位已對齊」**只**解後置聚合與單位,**不**涵蓋此前置 reach 契約。
 
-use slab_core::{Street, PLAYER_CHANCE_FLAG, PLAYER_IP, PLAYER_MASK, PLAYER_OOP};
+use slab_core::{
+    Action, Street, NUM_COMBOS, PLAYER_CHANCE_FLAG, PLAYER_IP, PLAYER_MASK, PLAYER_OOP,
+    PLAYER_TERMINAL_FLAG,
+};
 use slab_nn::{pbs_features, CfvNet, CfvOutput, PbsInput};
 
 use crate::game::SlabGame;
@@ -146,11 +171,213 @@ pub fn cfvnet_boundary(
     net.boundary_cfv(&pbs)
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// option (b) 主路徑 —— river-root 截斷(用戶 2026-06-16 拍板,對齊 M-B1 exporter)
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// 【M-B2 主路徑】判別 **river-root 截斷邊界**(option (b))。
+///
+/// 邊界 = 河牌發牌後的 **river-root 決策節點**(5 牌、`Street::River`),直接對應 M-B1 exporter 訓練的
+/// river-root spot;chance-summing-over-river 交由外層 river chance 節點正常聚合(復用 oracle 44-divisor + 同構)。
+///
+/// 條件:① **決策節點**(非 chance、非 terminal);② `prev_action == Chance(_)`(街道根標記,
+/// 排除 river 內較深決策節點);③ `river.is_some()`(排除 turn-root)。
+///
+/// **H4(all-in 自動發牌)免守衛**:all-in 線的 river-root 是**終端 showdown**(無 river 下注)→ 由 ①
+/// 終端排除自動濾除;僅策略性 turn 行動後的 river-root(決策節點)命中。`truncate_at_river == false` → 恆 false。
+#[inline]
+pub fn is_river_root_boundary(node: &SlabNode, cfg: &DdlsConfig) -> bool {
+    if !cfg.truncate_at_river {
+        return false;
+    }
+    // ① 決策節點:排除 chance 與 terminal(後者順帶濾掉 H4 all-in showdown river-root)。
+    if node.player & (PLAYER_CHANCE_FLAG | PLAYER_TERMINAL_FLAG) != 0 {
+        return false;
+    }
+    // ②③ river-root:剛由河牌發牌進入(prev_action==Chance)且 river 已發(排除 turn-root)。
+    matches!(node.prev_action, Action::Chance(_)) && node.river.is_some()
+}
+
+/// river-root(5 牌)PBS 向量(option (b))。board = flop(3)+turn+river,`street = Street::River`。
+///
+/// turn/river 取**節點自帶**(`build_tree_recursive` 在 river-deal 子設 `turn=parent_turn`、`river=Some(card)`);
+/// pot/stack 由 `tree_config` + `node.amount`(每方累積下注差額)推導。
+///
+/// **acting_position 鏡像 exporter**:取 `node.player & PLAYER_MASK`(= `slab-nn-export` 在 root 的同式),
+/// 而非寫死 OOP —— 保證**訓練側與推論側逐欄位同源**。river-root 由 `action_tree`(river chance 後第一決策節點)
+/// 保證恒為 OOP(故 `debug_assert` 守此不變量,兼防未來樹變體漂移)。
+///
+/// ⚠️ **reach 前置條件(呼叫端必守;§M10 仍未定案)**:`r_oop`/`r_ip` 須為 **river-root 的玩家 range(belief)**
+/// —— 即 exporter 訓練時所用的 `initial_weights` 語意(該 river 子博弈的雙方範圍)。
+/// **不可**直接傳 turn-root range,也**不可**傳 chance 節點 ÷44 後的 cfreach(兩者皆非 NN 訓練分佈 → OOD、系統性錯估)。
+/// 真 `ddls_recursive` 須把 range 逐層**傳播/更新**到 river-root 再餵入;本骨架 [`ddls_walk_eval`] 原樣傳 root reach
+/// 為**佔位**(僅在字面 root 正確)。PBS reach 究竟是 range 抑或正規化 cfreach,屬設計書 §M10「PBS reach 定義未定」,
+/// 與 fork #1/#2 不同、**尚未定案**。
+pub fn river_root_pbs(game: &SlabGame, node: &SlabNode, r_oop: &[f32], r_ip: &[f32]) -> Vec<f32> {
+    debug_assert!(
+        node.turn.is_some() && node.river.is_some(),
+        "river_root_pbs 僅限 river-root(turn/river 皆已發);誤用於未發 river 節點會少推一張牌 → street 靜默編錯"
+    );
+    let cc = &game.card_config;
+    let board = vec![
+        cc.flop[0],
+        cc.flop[1],
+        cc.flop[2],
+        node.turn.expect("river-root turn 已發"),
+        node.river.expect("river-root river 已發"),
+    ];
+    // acting_position:鏡像 exporter 的 `node.player & PLAYER_MASK`(訓練/推論同源);river-root 恒 OOP。
+    let acting_position = (node.player & PLAYER_MASK) as usize;
+    debug_assert_eq!(
+        acting_position, PLAYER_OOP as usize,
+        "river-root 應恒為 OOP 先行(action_tree 保證);非 OOP ⇒ 樹結構或誤用"
+    );
+    // node.amount = 自初始籌碼計的每方累積下注差額(由 action_tree 界定 ≤ effective_stack → 無溢位)→ pot 加 2×、stack 減 1×。
+    // .max(0):防禦性(amount 恒 ≥ 0;river_root_pbs 與 cfvnet_river_boundary 同式 → pot 一致)。
+    let amt = node.amount.max(0);
+    let pot = (game.tree_config.starting_pot + 2 * amt).max(0) as u32;
+    let stack = (game.tree_config.effective_stack - amt).max(0) as u32;
+    pbs_features(&PbsInput {
+        r_oop,
+        r_ip,
+        board: &board,
+        street: Street::River,
+        acting_position,
+        pot,
+        stack,
+        rake_rate: game.tree_config.rake_rate as f32,
+    })
+}
+
+/// river-root 邊界 splice(option (b)):PBS → `CfvNet` → **×river-root pot 還原為籌碼單位** CFV。
+///
+/// **gate B + fork #2 定案(僅後置)**:`CfvOutput` 訓練側為 pot-normalised(÷pot);此處 **×river-root pot 還原**
+/// 為 oracle 籌碼單位 → 回傳值可由 `ddls_recursive` **逐手直接寫入 `result`**(免再乘除 cf、免對子節點求和;
+/// 單位已對齊)。「直接寫入/單位已對齊」**只**解後置聚合與單位契約。
+///
+/// ⚠️ **前置 reach 契約另需呼叫端自負(§M10,尚未定案)**:`r_oop`/`r_ip` 須為 river-root 玩家 range
+/// (見 [`river_root_pbs`])——**非** ÷44 後的 cfreach。gate B 不涵蓋此前置;傳錯 reach → PBS OOD、靜默錯估。
+///
+/// ⚠️ **pot 慣例前提**:`pot = starting_pot + 2×node.amount` 是 deployment river-root 的實際 pot;**×pot 還原僅在
+/// NN 訓練於「`starting_pot` = 該值的 river(子)博弈」時成立**(exporter ÷ `starting_pot`,見 `slab-nn-export`)。
+/// 訓練取樣須涵蓋 deployment 會遇到的 river-root pot 分佈,否則尺度系統性偏差(目前無 runtime 斷言可驗,屬訓練分佈責任)。
+pub fn cfvnet_river_boundary(
+    game: &SlabGame,
+    node: &SlabNode,
+    r_oop: &[f32],
+    r_ip: &[f32],
+    net: &dyn CfvNet,
+) -> CfvOutput {
+    let pbs = river_root_pbs(game, node, r_oop, r_ip);
+    // 快速失敗:PBS 維度須與 NN input_dim 一致(否則延遲到 ort 推論才 shape-mismatch panic,難定位)。
+    debug_assert_eq!(
+        pbs.len(),
+        slab_nn::PBS_INPUT_DIM,
+        "PBS 維度({})須 == NN input_dim {}",
+        pbs.len(),
+        slab_nn::PBS_INPUT_DIM
+    );
+    let mut out = net.boundary_cfv(&pbs);
+    // ×pot 還原(fork #2):pot-normalised → chip-unit。pot 與 river_root_pbs 同式(同一 river-root)。
+    let amt = node.amount.max(0);
+    let pot = (game.tree_config.starting_pot + 2 * amt).max(0) as f32;
+    for v in out.cfv_oop.iter_mut() {
+        *v *= pot;
+    }
+    for v in out.cfv_ip.iter_mut() {
+        *v *= pot;
+    }
+    out
+}
+
+/// [`ddls_walk_eval`] 的走樹統計(供斷言 plumbing 與截斷不變量)。
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct DdlsWalkStats {
+    /// river-root 邊界命中次數(option (b);`truncate_at_river=true` 的 turn 樹應 ≥1)。
+    pub river_boundaries: usize,
+    /// 終端節點訪數(含 all-in showdown river-root)。
+    pub terminals: usize,
+    /// chance 節點訪數(含 river chance 節點本身,其 `river.is_none()`)。
+    pub chance_nodes: usize,
+    /// 決策節點訪數(不含被截斷的 river-root)。
+    pub decision_nodes: usize,
+    /// **截斷不變量**:走樹中**穿越**(即將遞迴其子)的 `river.is_some()` 節點**個數**
+    /// (per-node 計數,非 per-child;N 個動作的 river-root 仍只 +1)。
+    /// `truncate_at_river=true` 時應**恆 0**(= 任何 river 下注節點都未被穿越 → river 子樹完全未進入);> 0 = 截斷失效。
+    pub river_subtree_entries: usize,
+}
+
+/// **DDLS 走樹評估骨架(option (b),mock-net)** —— M-B2 核心 `ddls_recursive` 的結構前置。
+///
+/// 本骨架**只證 plumbing 與截斷不變量,不做競賽級 DCFR+**:
+/// - ✅ 截斷在 **river-root** 命中、river 下注子樹**完全不進入**([`DdlsWalkStats::river_subtree_entries`] 恆 0)。
+/// - ✅ 邊界 splice 產**良構 + 籌碼單位**(×pot)CFV(`debug_assert` 良構)。
+/// - ⏳ **非本骨架**:terminal showdown(locked `evaluate_terminal`)、regret-matching、chance `chance_sum_with_iso`
+///   的**正確**聚合 —— 全留待 `.onnx` 產出後整合(TB-1 逐位元 / TB-2)。故本走樹**不**計算/回傳 CFV 數值。
+///
+/// reach(`r_oop`/`r_ip`)沿樹**原樣傳遞**(骨架佔位;真 `ddls_recursive` 須以策略 / cf-除數逐層更新 reach)。
+/// 呼叫端通常傳 root reach(`game.initial_weights[0/1]`)。
+pub fn ddls_walk_eval(
+    game: &SlabGame,
+    net: &dyn CfvNet,
+    cfg: &DdlsConfig,
+    r_oop: &[f32],
+    r_ip: &[f32],
+) -> DdlsWalkStats {
+    let mut stats = DdlsWalkStats::default();
+    ddls_walk_node(game, net, cfg, game.root_index, r_oop, r_ip, &mut stats);
+    stats
+}
+
+/// [`ddls_walk_eval`] 的內部遞迴。
+fn ddls_walk_node(
+    game: &SlabGame,
+    net: &dyn CfvNet,
+    cfg: &DdlsConfig,
+    node_idx: usize,
+    r_oop: &[f32],
+    r_ip: &[f32],
+    stats: &mut DdlsWalkStats,
+) {
+    let node = &game.node_arena[node_idx];
+
+    // 截斷:river-root 邊界 → NN splice(驗良構)→ **不再遞迴**(整條 river 下注子樹被截掉)。
+    if is_river_root_boundary(node, cfg) {
+        stats.river_boundaries += 1;
+        let out = cfvnet_river_boundary(game, node, r_oop, r_ip, net);
+        debug_assert!(out.is_well_formed(), "river-root splice 須 oop/ip 各 {NUM_COMBOS} 長");
+        return;
+    }
+
+    // 終端(佔位:真值需 locked evaluate_terminal)。all-in showdown river-root 走此分支(非邊界)。
+    if node.player & PLAYER_TERMINAL_FLAG != 0 {
+        stats.terminals += 1;
+        return;
+    }
+
+    // 走到這 = 要遞迴此節點的子。**截斷不變量**:river 必未發(strategic river-root 已在上面截斷)。
+    //   river.is_some() 還能走到這 ⇒ 截斷失效(進入了 river 下注子樹)→ 計數(應恆 0)。
+    if node.river.is_some() {
+        stats.river_subtree_entries += 1;
+    }
+
+    if node.player & PLAYER_CHANCE_FLAG != 0 {
+        stats.chance_nodes += 1;
+    } else {
+        stats.decision_nodes += 1;
+    }
+
+    // chance / decision 子遞迴。骨架佔位:不做策略/cf 聚合(真 ddls_recursive 補)。
+    for c in node.children.clone() {
+        ddls_walk_node(game, net, cfg, c, r_oop, r_ip, stats);
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::*; // 含 NUM_COMBOS / Action / PLAYER_* / Street(父模組已匯入)
     use crate::{CardConfig, SlabGame};
-    use slab_core::{Card, Range, Rank, Suit, NUM_COMBOS};
+    use slab_core::{Card, Range, Rank, Suit};
     use slab_nn::PBS_INPUT_DIM;
     use slab_tree::action_tree::{ActionTree, BoardState, TreeConfig};
     use slab_tree::bet_size::BetSizeOptions;
@@ -270,5 +497,153 @@ mod tests {
             assert!(!is_truncation_boundary(node, &none));
         }
         assert!(n_river > 0, "turn-initial 樹應有 ≥1 river-deal 邊界");
+    }
+
+    // ── option (b) river-root 截斷主路徑 ──────────────────────────────────────
+
+    /// mock CfvNet:回 pot-normalised 常數 `c`(供驗 ×pot 換算)。
+    struct ConstNet(f32);
+    impl CfvNet for ConstNet {
+        fn boundary_cfv(&self, pbs: &[f32]) -> CfvOutput {
+            assert_eq!(pbs.len(), PBS_INPUT_DIM, "mock 驗 PBS 維度");
+            CfvOutput { cfv_oop: vec![self.0; NUM_COMBOS], cfv_ip: vec![self.0; NUM_COMBOS] }
+        }
+    }
+
+    /// 合成 river-root 節點(turn=Qc、river=Ah,與 tiny_turn_game flop Td9d6h 不衝突)。
+    fn river_root_node(player: u8, prev: Action, amount: i32) -> SlabNode {
+        let mut n = SlabNode { player, ..Default::default() };
+        n.prev_action = prev;
+        n.turn = Some(Card::new(Rank::Queen, Suit::Clubs));
+        n.river = Some(Card::new(Rank::Ace, Suit::Hearts));
+        n.amount = amount;
+        n
+    }
+
+    #[test]
+    fn river_root_boundary_detection() {
+        let river = Card::new(Rank::Ace, Suit::Hearts);
+        let turn = Card::new(Rank::Queen, Suit::Clubs);
+        let on = DdlsConfig { truncate_at_turn: false, truncate_at_river: true };
+        let off = DdlsConfig::default();
+
+        // 策略性 river-root(決策、prev=Chance(river)、river 已發)→ 邊界。
+        let rr = river_root_node(PLAYER_OOP, Action::Chance(river), 0);
+        assert!(is_river_root_boundary(&rr, &on));
+        assert!(!is_river_root_boundary(&rr, &off), "truncate 關 → 非邊界");
+
+        // truncate_at_turn-only 不啟用 river 截斷(option (b) 只看 truncate_at_river)。
+        let turn_only = DdlsConfig { truncate_at_turn: true, truncate_at_river: false };
+        assert!(!is_river_root_boundary(&rr, &turn_only));
+
+        // turn-root(prev=Chance(turn)、river 未發)→ 非 river-root 邊界。
+        let mut tr = river_root_node(PLAYER_OOP, Action::Chance(turn), 0);
+        tr.river = None;
+        assert!(!is_river_root_boundary(&tr, &on));
+
+        // all-in showdown river-root(終端)→ 終端排除(H4 免守衛)。
+        let term = river_root_node(slab_core::PLAYER_TERMINAL_FLAG | PLAYER_OOP, Action::Chance(river), 0);
+        assert!(!is_river_root_boundary(&term, &on), "all-in showdown river-root 非邊界(H4)");
+
+        // river chance 節點(chance、river 未發)→ 非邊界(chance 排除)。
+        let mut rc = river_root_node(PLAYER_CHANCE_FLAG | PLAYER_OOP, Action::Chance(turn), 0);
+        rc.river = None;
+        assert!(!is_river_root_boundary(&rc, &on));
+
+        // river 內較深決策(prev≠Chance)→ 非街道根 → 非邊界。
+        let deep = river_root_node(PLAYER_IP, Action::Bet(60), 60);
+        assert!(!is_river_root_boundary(&deep, &on), "river 內較深決策非 river-root");
+
+        // 病態:chance 旗標 + prev=Chance + river 已發(架構上不存在 → river chance 節點 river 必未發;
+        //   但驗 chance 守衛優先短路,即使 prev/river 同時成立也排除)。
+        let chance_with_river = river_root_node(PLAYER_CHANCE_FLAG | PLAYER_OOP, Action::Chance(river), 0);
+        assert!(
+            !is_river_root_boundary(&chance_with_river, &on),
+            "chance 旗標優先排除(即使 prev=Chance、river 已發)"
+        );
+    }
+
+    #[test]
+    fn cfvnet_river_boundary_applies_pot() {
+        let game = tiny_turn_game(); // starting_pot=100
+        let r = vec![0.25f32; NUM_COMBOS];
+        // amount=30 → river-root pot = 100 + 2×30 = 160。ConstNet(0.01) pot-norm → ×160 = 1.6 chip-unit。
+        let node = river_root_node(PLAYER_OOP, Action::Chance(Card::new(Rank::Ace, Suit::Hearts)), 30);
+
+        let pbs = river_root_pbs(&game, &node, &r, &r);
+        assert_eq!(pbs.len(), PBS_INPUT_DIM, "river-root PBS 須 {PBS_INPUT_DIM} 維(5 牌 river)");
+
+        let out = cfvnet_river_boundary(&game, &node, &r, &r, &ConstNet(0.01));
+        assert!(out.is_well_formed());
+        let expect = 0.01f32 * 160.0; // ×pot 還原
+        // 驗**全 1326 欄**皆 ×pot(ConstNet 均勻 → 每欄應 == expect;防未來只縮一段 index 的退化)。
+        assert!(
+            out.cfv_oop.iter().all(|&v| (v - expect).abs() < 1e-4),
+            "OOP 全欄應 ×pot={expect};首欄={}",
+            out.cfv_oop[0]
+        );
+        assert!(
+            out.cfv_ip.iter().all(|&v| (v - expect).abs() < 1e-4),
+            "IP 全欄應 ×pot={expect};首欄={}",
+            out.cfv_ip[0]
+        );
+    }
+
+    /// 走樹評估骨架:truncate_at_river=true → river-root 命中且 **river 下注子樹完全不進入**(截斷不變量);
+    /// truncate 關 → 0 邊界、走完整 river 子樹(invariant 計數 > 0)。
+    #[test]
+    fn ddls_walk_truncates_at_river_root() {
+        let game = tiny_turn_game();
+        let r = vec![0.25f32; NUM_COMBOS];
+
+        let on = DdlsConfig { truncate_at_turn: false, truncate_at_river: true };
+        let s = ddls_walk_eval(&game, &ZeroNet, &on, &r, &r);
+        assert!(s.river_boundaries > 0, "turn 樹應 ≥1 river-root 截斷");
+        assert_eq!(s.river_subtree_entries, 0, "截斷不變量:river 下注子樹完全不進入");
+        assert!(s.chance_nodes > 0, "turn 樹含 ≥1 river chance 節點");
+        assert!(s.decision_nodes > 0, "turn 街決策節點 > 0");
+
+        let off = DdlsConfig::default();
+        let s2 = ddls_walk_eval(&game, &ZeroNet, &off, &r, &r);
+        assert_eq!(s2.river_boundaries, 0, "不截 → 0 邊界");
+        assert!(s2.terminals > 0, "不截 → 走到終端 showdown");
+        // 結構性下界(抗樹生成變動):on-config 每個 river-root 邊界都是非終端決策節點 →
+        //   off-config 必被穿越並計數,且 off 另含 river 內較深決策節點 → entries ≥ boundaries > 0。
+        assert!(
+            s2.river_subtree_entries >= s.river_boundaries && s.river_boundaries > 0,
+            "不截 → river 穿越數({})應 ≥ 截斷邊界數({})",
+            s2.river_subtree_entries,
+            s.river_boundaries
+        );
+    }
+
+    /// 真 turn 樹掃 `is_river_root_boundary`:turn-root(prev=None)非邊界;每個邊界皆「決策 + prev=Chance +
+    /// 5 牌 river」;掃描計數與走樹命中數**交叉核對**(走樹會訪每個 river-root 邊界恰一次)。
+    #[test]
+    fn river_root_boundary_scan_on_real_turn_tree() {
+        let game = tiny_turn_game();
+        let on = DdlsConfig { truncate_at_turn: false, truncate_at_river: true };
+
+        // turn-root(prev_action=None)永不為 river-root 邊界(防條件誤放寬到 Action::None)。
+        assert!(
+            !is_river_root_boundary(&game.node_arena[game.root_index], &on),
+            "turn-root(prev=None)非 river-root 邊界"
+        );
+
+        let mut n = 0usize;
+        for node in &game.node_arena {
+            if is_river_root_boundary(node, &on) {
+                n += 1;
+                assert!(node.player & (PLAYER_CHANCE_FLAG | PLAYER_TERMINAL_FLAG) == 0, "邊界須決策節點");
+                assert!(matches!(node.prev_action, Action::Chance(_)), "邊界須街道根(prev=Chance)");
+                assert!(node.turn.is_some() && node.river.is_some(), "邊界須 5 牌 river-root");
+            }
+        }
+        assert!(n > 0, "turn 樹應有 ≥1 river-root 邊界");
+
+        // 交叉核對:走樹訪每個 river-root 邊界恰一次(較深 river 節點 prev≠Chance、river 後無 chance → 無漏無重)。
+        let r = vec![0.25f32; NUM_COMBOS];
+        let s = ddls_walk_eval(&game, &ZeroNet, &on, &r, &r);
+        assert_eq!(s.river_boundaries, n, "走樹命中數({})應 == 掃描計數({n})", s.river_boundaries);
     }
 }
