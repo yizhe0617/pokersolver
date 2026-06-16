@@ -39,6 +39,15 @@ go/no-go 裁決(2026-06-16,使用者):**主關卡是 TB-2 exploitability,不是�
 import argparse
 import json
 import math
+import sys
+
+# Windows console 預設 cp950 → 中文與 '«' 等字元 print 會 UnicodeEncodeError(訓練跑完最後一行崩潰、
+# 中文輸出亂碼)。強制 stdout/stderr 走 utf-8(Py3.7+;失敗則略過)。
+try:
+    sys.stdout.reconfigure(encoding="utf-8")
+    sys.stderr.reconfigure(encoding="utf-8")
+except Exception:
+    pass
 
 import numpy as np
 
