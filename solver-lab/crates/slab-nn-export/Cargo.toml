@@ -1,0 +1,23 @@
+[package]
+name = "slab-nn-export"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish = false
+description = "Tier B CFVnet 訓練資料產線:solved subgame root → (X=2920 PBS, Y=root CFV÷pot) → flat f32 .bin + JSON manifest(僅 CPU;不在 default-members)"
+
+[lib]
+name = "slab_nn_export"
+path = "src/lib.rs"
+
+[[bin]]
+name = "slab-nn-export"
+path = "src/main.rs"
+
+[dependencies]
+slab-core = { workspace = true }
+slab-cfr = { workspace = true }
+slab-nn = { workspace = true }
+slab-tree = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }

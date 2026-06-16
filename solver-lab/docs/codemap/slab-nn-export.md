@@ -1,0 +1,39 @@
+# slab-nn-export — Tier B CFVnet 訓練資料產線
+
+> 上層導覽:[../../codemap.md](../../codemap.md) | 設計層:[TierB-CFVnet-架構設計.md](../TierB-CFVnet-架構設計.md)(draft-0.5)
+> 狀態:🟢 **M-B1**。把**已解子博弈**的 root 轉成 NN 訓練樣本並落盤(純 Rust / CPU)。
+> 🔒 **隔離**:依賴 `slab-core`/`slab-cfr`/`slab-nn`/`slab-tree`;**不在 workspace `default-members`** → bare `cargo build` / `cargo test` 不編此 crate(僅 `-p slab-nn-export` 或 `--workspace`)。
+
+---
+
+## 架構
+
+**職責**:Tier B(DDLS + CFVnet)的離線資料產線 —— 把一個 solved subgame 的 root,轉成一筆 `(X=PBS, Y=雙方 root CFV)` 訓練樣本,並以**自描述 flat 二進位 + JSON manifest** 落盤供 PyTorch/numpy 讀取。**不含** NN 訓練(PyTorch,離線)、不含推論後端(`ort`/ONNX,slab-nn 的後續 feature)、不含多 spot 取樣分佈(= 研究決策,待定)。
+
+**設計要點(對齊設計書 draft-0.5 的兩個 grounding 結論)**:
+- **gate C(訓練標籤來源)**:標籤取自子博弈 **root**;`expected_value_per_hand`(`slab-cfr/solver.rs:2038`)回傳的就是 root 的 **raw per-hand CFV**(籌碼、無偏置、E2 oracle 驗到 6 位小數)→ **直接當 Y、無需 de-bias wrapper**。`expected_values_detail`(`:2142`,含 `pot/2+node_amount+bias+reweight`)是 study UI 顯示用,**禁止**當訓練標籤(M2 量綱坑)。
+- **索引對齊(private_cards ↔ 1326 canonical)**:`expected_value_per_hand` / `initial_weights` 皆以 **private_cards 順序**(`num_hands`,board 篩過)定址;PBS reach 與 NN 輸出皆為 **1326 canonical 佈局**。以 [`slab_core::combo_index`] 把兩者 scatter 到 1326(board 阻擋的 combo 自然留 0)。
+- **Y 正規化用真除法**:`Y = expected_value_per_hand ÷ starting_pot`(非乘倒數)→ 與 go/no-go 的「RMSE ≤ 0.5% pot」逐位元同單位(`scatter_div`)。
+- **落盤免 HDF5**:守最小依賴紀律 → 自有 flat LE-f32 `.bin` + serde JSON manifest,避開 `hdf5` crate 的 libhdf5 系統依賴(Windows 痛點);numpy/torch `np.fromfile('<f4').reshape(-1, RECORD_FLOATS)` 即讀。
+
+**資料流**:
+```
+canonical river spot → SlabGame::new → solve(iters)
+   ├─ X: initial_weights/board/pot/stack → scatter→1326 + pbs_features → x[2920]
+   └─ Y: expected_value_per_hand(0/1) ÷pot → scatter→1326 → y_oop[1326] / y_ip[1326]
+        → append_pair（flat LE-f32, x++y_oop++y_ip = RECORD_FLOATS）→ <prefix>.bin
+        → write_manifest_file（Manifest serde JSON）        → <prefix>.json
+```
+
+---
+
+## 模塊(`crates/slab-nn-export/src/`)
+
+| 檔案 | 公開 API | 說明 |
+|------|---------|------|
+| **lib.rs** | `TrainingPair{x,y_oop,y_ip}`、`extract_training_pair(&mut SlabGame)->TrainingPair`、`append_pair<W:Write>`、`Manifest`(serde)+ `Manifest::new`、`write_manifest_file`、`RECORD_FLOATS` | 可測試核心。`extract_training_pair`:phase 1 不可變讀 → X(`pbs_features`),phase 2 `&mut` 讀 → Y(`expected_value_per_hand`,`save=false` 不改解狀態);street/board 由 `card_config` 自適應 flop/turn/river。含 **6 測試**(維度 / **Y 逐位元==evph÷pot** / X reach 段==scatter initial_weights+質量守恆 / 決定性 / byte 長度+roundtrip / manifest roundtrip)。 |
+| **main.rs** | `bin: slab-nn-export <out_prefix> [iters]` | CLI 驅動:建 canonical **E2 river spot**(flop Td9d6h / turn Qc / river 2c,與 slab-cfr e2_river / oracle gate 同盤)→ `solve` → `extract_training_pair` → 寫 `<prefix>.bin`(1 樣本)+ `<prefix>.json`。印 exploitability / 手數 / 維度 / 落盤路徑。 |
+
+**常數**:`RECORD_FLOATS = PBS_INPUT_DIM + 2·NUM_COMBOS = 2920 + 2·1326 = 5572`(編譯期 assert 自證)。每筆 `.bin` = `5572 × 4 = 22288` bytes。
+
+> 變更同步:本檔在 slab-nn-export 公開 API 異動時更新;對應 changelog 見 [README.md](../../README.md)。**下一步(M-B1,部分需環境決策)**:多 spot 取樣器(**spot 分佈 = 研究決策**)、PyTorch 訓練 → ONNX、`slab-nn` 的 `ort` 推論後端(`inference` feature;sm_120 可能需 source-build)、**RMSE≤0.5% pot 的 go/no-go 驗收**。

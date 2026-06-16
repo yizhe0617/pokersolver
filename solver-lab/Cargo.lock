@@ -240,6 +240,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "slab-nn-export"
+version = "0.0.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "slab-cfr",
+ "slab-core",
+ "slab-nn",
+ "slab-tree",
+]
+
+[[package]]
 name = "slab-tree"
 version = "0.0.0"
 dependencies = [

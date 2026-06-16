@@ -579,7 +579,7 @@ Y 向量以 float16 存（精度 ~1e-3）；大動態範圍 spot 加存 pot_scal
 |-------|------|------|
 | `slab-nn`(新 crate) | `CfvNet` trait + `MockCfvNet` + `PbsFeature`/`DdlsConfig` 型別 | 新 crate,**僅依賴 `slab-core`**(純型別/trait,無 CUDA、無 slab-cfr) |
 | `slab-cfr::ddls`(新模組) | DDLS 求解器(`ddls_recursive`/`cfvnet_boundary`/`is_truncation_boundary`)+ `cfv_blob()` | **slab-cfr 內 `#[cfg(feature="tier-b")]` 模組**;feature `tier-b = ["dep:slab-nn"]`;可存取私有遞迴輔助 → H1 解決 |
-| `slab-nn-export`(新 crate) | 訓練資料產線:讀 `.slabsol` → CFV 提取 + PBS 向量化 + `.h5` 匯出 | 新 crate,**只依賴 `slab-cli`(讀庫)+ `slab-nn`**;**不連結 GPU/`solve_gpu_blob`**(走既有 `build-library` 二進位產出的 `.slabsol`)→ 不把 CUDA 拉進 Tier B 子樹(M9 解決) |
+| `slab-nn-export`(新 crate) | 訓練資料產線:solved subgame root → CFV 提取 + PBS 向量化 → 落盤 | **✅ 已建(M-B1)**。**實作較設計初稿更省**:依賴 `slab-core`/`slab-cfr`/`slab-nn`/`slab-tree`,**CPU in-process solve**(非讀 `.slabsol`;核心 `extract_training_pair(&mut SlabGame)`)、輸出 **flat LE-f32 `.bin` + JSON manifest**(非 `.h5`,避 libhdf5 系統依賴)。**仍不連結 GPU**(不開 `gpu` feature → `slab-equity-cuda`/`solve_gpu_blob` 不編入 → **M9 CUDA 傳染仍解決**);**不在 default-members**。 |
 
 **依賴圖增量**(既有 9 crate 與其 oracle 路徑全不變):
 
@@ -588,7 +588,7 @@ slab-core（不變）
   ├── [既有 9 crate,全不變;oracle-locked]
   ├── slab-cfr  ── 新增 #[cfg(feature="tier-b")] mod ddls(依賴 slab-nn)
   ├── [NEW crate] slab-nn         （只依賴 slab-core;純 trait/型別）
-  └── [NEW crate] slab-nn-export  （依賴 slab-cli 讀 .slabsol + slab-nn;無 GPU 連結）
+  └── [NEW crate] slab-nn-export  （已建 M-B1:依賴 slab-core/slab-cfr〔CPU solve〕/slab-nn/slab-tree;無 GPU 連結）
 ```
 
 **鐵律**:`slab-equity`、`slab-equity-cuda`、以及 slab-cfr 的**既有(非 `ddls`)模組** **不依賴**任何 Tier B 元件;`tier-b` feature off 時 `ddls` 不編入。CUDA 只在訓練資料產線的**離線 GPU 解庫階段**(既有 `build-flop-lib --gpu`)出現,`slab-nn-export` 本身只讀產出的 `.slabsol`。
