@@ -69,13 +69,19 @@
 //! (真傳播在 `ddls_recursive` 補)。
 
 use slab_core::{
-    Action, Street, NUM_COMBOS, PLAYER_CHANCE_FLAG, PLAYER_IP, PLAYER_MASK, PLAYER_OOP,
-    PLAYER_TERMINAL_FLAG,
+    combo_index, Action, Card, HoleCards, Street, NUM_COMBOS, PLAYER_CHANCE_FLAG, PLAYER_IP,
+    PLAYER_MASK, PLAYER_OOP, PLAYER_TERMINAL_FLAG,
 };
+use slab_core::game::GameNode; // is_terminal/is_chance/player/regrets 等 trait 方法(ddls_recursive 用)
 use slab_nn::{pbs_features, CfvNet, CfvOutput, PbsInput};
 
 use crate::game::SlabGame;
 use crate::node::SlabNode;
+// tier-b `ddls_recursive` 共用的 oracle 無遞迴輔助(pub(crate);邏輯與 oracle 完全相同 → 無鎖無壓縮下逐位元一致)。
+// DDLS 解採非壓縮、無鎖路徑 → 不需 `regret_matching_compressed_into` / `overwrite_locked_columns`。
+use crate::solver::{
+    chance_sum_with_iso, evaluate_terminal, regret_matching_into, DiscountParams, EvalData, Scratch,
+};
 
 /// DDLS 截斷設定。`truncate_*` 皆 false ⇒ 無邊界 ⇒ 退化為完整求解(TB-1 逐位元前提)。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -386,6 +392,223 @@ fn ddls_walk_node(
     }
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// ddls_recursive —— M-B2 核心:與 `solve_recursive` 並存的**完整自我遞迴 DCFR+**,
+// 在 river-root 邊界以 CFVnet splice 取代整條 river 下注子樹。
+//
+// 🔒 **與 oracle 的關係**:本函式**不呼叫** `solve_recursive`(否則截斷不傳播),而是**鏡像**其
+// 非鎖、非壓縮路徑,並**共用** oracle 的無遞迴輔助(`evaluate_terminal` / `regret_matching_into` /
+// `chance_sum_with_iso` / `simd::node_cfv_*`,皆 pub(crate),邏輯與 oracle 完全相同)。
+// → `cfg` 全 false 時與 `solve_recursive` **逐位元相等(TB-1)**。
+//
+// **與 oracle 的刻意差異(皆不影響無截斷逐位元性)**:
+// - **chance 子遞迴走序列**(非 rayon par_chunks_mut):`chance_sum_with_iso` 以固定序 f64 聚合 →
+//   序列/平行**逐位元相同**;序列免 CellVec 跨緒 + local-scratch,結構更簡。
+// - **不支援節點鎖定 / int16 壓縮**(DDLS 解為全新解、無 UI 鎖):`debug_assert` 守此前提 →
+//   免依賴 private 的 `overwrite_locked_columns` / 壓縮路徑。oracle 在無鎖無壓縮下本就走相同分支。
+//
+// **forward reach(§M10)**:`r_oop`/`r_ip` = 雙方到本節點的前向到達權重(per-player private_cards 順序);
+// 在邊界餵 NN(見 [`ddls_river_root_splice`])。**本版(②a)沿樹原樣傳遞為佔位**(僅字面 root 正確);
+// 決策節點「× 該玩家策略」的真傳播留 ②b(只影響 TB-2;TB-1 截斷關 → reach 不被讀)。
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// river-root 邊界 splice:forward reach → scatter 1326(river 阻擋歸 0)→ CFVnet(×pot 籌碼單位)→
+/// gather 回 `result`(per private_cards[player] 順序;river 阻擋手 = 0)。
+fn ddls_river_root_splice(
+    result: &mut [f32],
+    game: &SlabGame,
+    node: &SlabNode,
+    player: usize,
+    r_oop: &[f32],
+    r_ip: &[f32],
+    d: &EvalData,
+    net: &dyn CfvNet,
+) {
+    let river = node.river.expect("river-root river 已發(is_river_root_boundary 保證)");
+    let r_oop_1326 = scatter_reach_river_blocked(r_oop, &d.private_cards[PLAYER_OOP as usize], river);
+    let r_ip_1326 = scatter_reach_river_blocked(r_ip, &d.private_cards[PLAYER_IP as usize], river);
+    // ×river-root pot 還原籌碼單位(fork #2)。
+    let out = cfvnet_river_boundary(game, node, &r_oop_1326, &r_ip_1326, net);
+    let cfv = if player == PLAYER_OOP as usize { &out.cfv_oop } else { &out.cfv_ip };
+    // gather:river 阻擋手 → 0(其 reach=0、上游 river chance 聚合亦不計;與全解該手 CFV→0 一致)。
+    for (h, &(a, b)) in d.private_cards[player].iter().enumerate() {
+        result[h] = if a == river || b == river {
+            0.0
+        } else {
+            cfv[combo_index(HoleCards::new(a, b).expect("private_cards combo 必相異"))]
+        };
+    }
+}
+
+/// forward reach(private_cards 順序)→ 1326 canonical,且**含 `river` 的 combo 歸 0**
+/// (對齊 exporter 5-board 過濾:訓練時 river 子博弈的 private_cards 已排除 river 阻擋手)。
+fn scatter_reach_river_blocked(reach: &[f32], cards: &[(Card, Card)], river: Card) -> Vec<f32> {
+    let mut out = vec![0.0f32; NUM_COMBOS];
+    for (&w, &(a, b)) in reach.iter().zip(cards.iter()) {
+        if a != river && b != river {
+            out[combo_index(HoleCards::new(a, b).expect("private_cards combo 必相異"))] = w;
+        }
+    }
+    out
+}
+
+/// 【M-B2 主路徑】DDLS 自我遞迴 DCFR+ 一次走樹(見模組區段註)。
+#[allow(clippy::too_many_arguments)]
+fn ddls_recursive(
+    result: &mut [f32],
+    game: &SlabGame,
+    node_idx: usize,
+    player: usize,
+    cfreach: &[f32],
+    r_oop: &[f32],
+    r_ip: &[f32],
+    params: &DiscountParams,
+    d: &EvalData,
+    cfg: &DdlsConfig,
+    net: &dyn CfvNet,
+    scratch: &mut [Scratch],
+) {
+    let node = &game.node_arena[node_idx];
+
+    // 截斷:river-root 邊界 → NN splice → **不遞迴**(整條 river 下注子樹被截掉)。
+    if is_river_root_boundary(node, cfg) {
+        ddls_river_root_splice(result, game, node, player, r_oop, r_ip, d, net);
+        return;
+    }
+
+    // 終端(共用 locked oracle `evaluate_terminal`)。all-in showdown river-root 走此分支(非邊界)。
+    if node.is_terminal() {
+        evaluate_terminal(result, node, player, cfreach, d);
+        return;
+    }
+
+    // DDLS 解前提:無鎖、無壓縮(否則需 oracle 的鎖定/壓縮分支)。
+    debug_assert!(d.locked.is_empty(), "ddls_recursive 不支援節點鎖定");
+    debug_assert!(!d.compression, "ddls_recursive 不支援 int16 壓縮");
+
+    let is_chance = node.is_chance();
+    let num_actions = node.num_actions;
+    let children = node.children.clone();
+    let num_hands = result.len();
+
+    // 單動作直接遞迴(σ=1 → forward reach 不變)。
+    if num_actions == 1 && !is_chance {
+        ddls_recursive(
+            result, game, children.start, player, cfreach, r_oop, r_ip, params, d, cfg, net,
+            scratch,
+        );
+        return;
+    }
+
+    let (head, tail) = scratch.split_at_mut(1);
+    let frame = &mut head[0];
+    frame.cfv.clear();
+    frame.cfv.resize(num_actions * num_hands, 0.0);
+
+    if is_chance {
+        // 機會節點:cf 除數(共用 oracle 常式)+ **序列**子遞迴 + chance_sum_with_iso 聚合。
+        let cf = ((if node.turn.is_none() { 45 } else { 44 }) - d.bunching_dead) as f32;
+        frame.strat.clear();
+        frame.strat.extend(cfreach.iter().map(|&x| x / cf));
+        {
+            let cfv = &mut frame.cfv; // 與 frame.strat 為不相交欄位 → 同時借用無衝突。
+            let strat: &[f32] = &frame.strat;
+            for a in 0..num_actions {
+                let (lo, hi) = (a * num_hands, (a + 1) * num_hands);
+                // chance 子的 cfreach = ÷cf 後的整條 strat(同 oracle);forward reach 原樣傳下
+                // (chance 牌不改 belief;river 阻擋於邊界處理)。
+                ddls_recursive(
+                    &mut cfv[lo..hi], game, children.start + a, player, strat, r_oop, r_ip,
+                    params, d, cfg, net, tail,
+                );
+            }
+        }
+        chance_sum_with_iso(result, frame, node, player, num_hands, num_actions, d);
+        return;
+    }
+
+    if node.player() == player {
+        // 英雄節點(共用 oracle 路徑;無鎖無壓縮)。
+        for a in 0..num_actions {
+            let (lo, hi) = (a * num_hands, (a + 1) * num_hands);
+            ddls_recursive(
+                &mut frame.cfv[lo..hi], game, children.start + a, player, cfreach, r_oop, r_ip,
+                params, d, cfg, net, tail,
+            );
+        }
+        // 策略 = regret-matching(共用 oracle 常式 → 逐位元同)。
+        regret_matching_into(&mut frame.strat, &mut frame.denom, node.regrets(), num_actions);
+        // node CFV = Σ_a σ[a]·cfv[a](共用 oracle SIMD)。
+        crate::simd::node_cfv_mac(&mut result[..num_hands], &frame.strat, &frame.cfv, num_actions);
+        // DCFR+ 累積更新(f32 路徑,逐字鏡像 oracle solver.rs:765-790)。
+        let gamma = params.gamma_t;
+        {
+            let cum = node.strategy.as_mut_slice();
+            for i in 0..cum.len() {
+                cum[i] = cum[i] * gamma + frame.strat[i];
+            }
+        }
+        let (alpha, beta) = (params.alpha_t, params.beta_t);
+        {
+            let cum = node.regrets.as_mut_slice();
+            for i in 0..cum.len() {
+                let coef = if cum[i] >= 0.0 { alpha } else { beta };
+                cum[i] = cum[i] * coef + frame.cfv[i];
+            }
+            for a in 0..num_actions {
+                let base = a * num_hands;
+                for h in 0..num_hands {
+                    cum[base + h] -= result[h];
+                }
+            }
+        }
+    } else {
+        // 對手節點(共用 oracle 路徑;無鎖):策略乘進 reach,遞迴後加總,不更新累積量。
+        regret_matching_into(&mut frame.strat, &mut frame.denom, node.regrets(), num_actions);
+        let row_size = cfreach.len();
+        for a in 0..num_actions {
+            let base = a * row_size;
+            for h in 0..row_size {
+                frame.strat[base + h] *= cfreach[h];
+            }
+        }
+        for a in 0..num_actions {
+            let (lo, hi) = (a * num_hands, (a + 1) * num_hands);
+            let (rlo, rhi) = (a * row_size, (a + 1) * row_size);
+            ddls_recursive(
+                &mut frame.cfv[lo..hi], game, children.start + a, player, &frame.strat[rlo..rhi],
+                r_oop, r_ip, params, d, cfg, net, tail,
+            );
+        }
+        crate::simd::node_cfv_sum(&mut result[..num_hands], &frame.cfv, num_actions);
+    }
+}
+
+/// DDLS 固定迭代求解(與 [`SlabGame::run_iterations`] 對應,但走 [`ddls_recursive`] + CFVnet 邊界)。
+///
+/// `cfg` 全 false ⇒ 無截斷 ⇒ 與 `run_iterations` **逐位元相等(TB-1)**。副作用 = 樹上累積策略/遺憾更新;
+/// 收尾平均策略仍用既有 [`SlabGame::finalize`]。**前提**:非壓縮、無鎖(`debug_assert` 於 `ddls_recursive`)。
+pub fn ddls_run_iterations(game: &mut SlabGame, net: &dyn CfvNet, cfg: &DdlsConfig, num_iterations: u32) {
+    let mut pool = vec![Scratch::default(); game.max_solve_depth + 1];
+    for t in 0..num_iterations {
+        let params = DiscountParams::new(t);
+        for player in 0..2usize {
+            let num_hands = game.private_cards[player].len();
+            let d = game.eval_data();
+            let cfreach = &game.initial_weights[player ^ 1];
+            // 根 forward reach = 雙方 range(initial_weights);沿樹傳播見 ddls_recursive(②b)。
+            let r_oop = &game.initial_weights[PLAYER_OOP as usize];
+            let r_ip = &game.initial_weights[PLAYER_IP as usize];
+            let root = game.root_index;
+            let mut result = vec![0.0f32; num_hands];
+            ddls_recursive(
+                &mut result, game, root, player, cfreach, r_oop, r_ip, &params, &d, cfg, net,
+                &mut pool,
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*; // 含 NUM_COMBOS / Action / PLAYER_* / Street(父模組已匯入)
@@ -628,6 +851,36 @@ mod tests {
             s2.river_subtree_entries,
             s.river_boundaries
         );
+    }
+
+    /// **TB-1 逐位元 gate**:`ddls_run_iterations`(截斷**關**)必須與 oracle `run_iterations` 對**所有節點**的
+    /// 累積 regrets/strategy **逐位元相等** —— 證 `ddls_recursive` 是 `solve_recursive` 的忠實鏡像
+    /// (序列 chance、無鎖無壓縮路徑、forward-reach 側計算皆不擾動數值)。
+    #[test]
+    fn tb1_ddls_bit_identical_to_oracle_when_no_truncation() {
+        let n_iters = 32u32;
+        let mut g_oracle = tiny_turn_game();
+        let mut g_ddls = tiny_turn_game();
+
+        g_oracle.run_iterations(n_iters);
+        ddls_run_iterations(&mut g_ddls, &ZeroNet, &DdlsConfig::default(), n_iters);
+
+        assert_eq!(g_oracle.node_arena.len(), g_ddls.node_arena.len(), "節點數須相同");
+        let mut checked = 0usize;
+        for (i, (no, nd)) in g_oracle.node_arena.iter().zip(g_ddls.node_arena.iter()).enumerate() {
+            let (ro, rd) = (no.regrets(), nd.regrets());
+            assert_eq!(ro.len(), rd.len(), "節點 {i} regrets 長度不符");
+            for (h, (a, b)) in ro.iter().zip(rd.iter()).enumerate() {
+                assert_eq!(a.to_bits(), b.to_bits(), "節點 {i} regrets[{h}] 非逐位元相等:{a} vs {b}");
+            }
+            let (so, sd) = (no.strategy(), nd.strategy());
+            assert_eq!(so.len(), sd.len(), "節點 {i} strategy 長度不符");
+            for (h, (a, b)) in so.iter().zip(sd.iter()).enumerate() {
+                assert_eq!(a.to_bits(), b.to_bits(), "節點 {i} strategy[{h}] 非逐位元相等:{a} vs {b}");
+            }
+            checked += 1;
+        }
+        assert!(checked > 0, "應比對 ≥1 節點");
     }
 
     /// 真 turn 樹掃 `is_river_root_boundary`:turn-root(prev=None)非邊界;每個邊界皆「決策 + prev=Chance +

@@ -137,12 +137,13 @@ fn normalized_strategy(strategy: &[f32], num_actions: usize) -> Vec<f32> {
 
 /// 單一遞迴層的重用緩衝(`cfv`=各動作 CFV、`strat`=策略/reach、`denom`=正規化分母、
 /// `acc`=chance 節點 f64 加總緩衝〔代表子 + 同構還原〕)。
+// pub(crate):tier-b `ddls.rs` 的 `ddls_recursive` 共用此重用緩衝(僅可見性;結構/欄位/邏輯零變動 → oracle 逐位元不變)。
 #[derive(Default, Clone)]
-struct Scratch {
-    cfv: Vec<f32>,
-    strat: Vec<f32>,
-    denom: Vec<f32>,
-    acc: Vec<f64>,
+pub(crate) struct Scratch {
+    pub(crate) cfv: Vec<f32>,
+    pub(crate) strat: Vec<f32>,
+    pub(crate) denom: Vec<f32>,
+    pub(crate) acc: Vec<f64>,
 }
 
 /// 樹最大遞迴深度(scratch pool 長度 = 此值 + 1;一次性 arena 掃描,單動作 passthrough 略過用)。
@@ -162,7 +163,8 @@ pub(crate) fn tree_depth(arena: &[SlabNode], idx: usize) -> usize {
 }
 
 /// regret-matching 寫入重用 buffer(語義同 [`regret_matching`],輸出位元一致)。
-fn regret_matching_into(out: &mut Vec<f32>, denom: &mut Vec<f32>, regret: &[f32], num_actions: usize) {
+/// pub(crate):tier-b `ddls_recursive` 共用(僅可見性;邏輯零變動 → oracle 逐位元不變)。
+pub(crate) fn regret_matching_into(out: &mut Vec<f32>, denom: &mut Vec<f32>, regret: &[f32], num_actions: usize) {
     out.clear();
     out.extend(regret.iter().map(|&r| if r > 0.0 { r } else { 0.0 }));
     let row_size = regret.len() / num_actions;
@@ -188,7 +190,8 @@ fn regret_matching_into(out: &mut Vec<f32>, denom: &mut Vec<f32>, regret: &[f32]
 /// 📌 來源 oracle solver.rs:429-444(`regret_matching_compressed`)。
 /// scale 為**per-node(per-slice)共同因子**,在每手正規化中抵銷(denom 與分子同乘 scale/32767)→ **無需 decode**。
 /// 語義同 [`regret_matching_into`],僅輸入型別 i16、負值以 i16 比較濾零。
-fn regret_matching_compressed_into(
+/// pub(crate):tier-b `ddls_recursive` 共用(僅可見性;邏輯零變動 → oracle 逐位元不變)。
+pub(crate) fn regret_matching_compressed_into(
     out: &mut Vec<f32>,
     denom: &mut Vec<f32>,
     regret: &[i16],
@@ -533,7 +536,8 @@ fn chance_iso<'a>(
 /// chance 節點收尾:把已填入 `frame.cfv` 的代表子 CFV 以 **f64** 加總,並加上被消去同構牌
 /// (從其代表子 CFV 經 swap 還原)後寫入 `result`。📌 對齊 oracle solver.rs:198-223。
 /// 無同構(refs 空)時 = 純代表加總,與無同構**逐位元一致**(回歸 gate 依賴此)。
-fn chance_sum_with_iso(
+// pub(crate):tier-b `ddls_recursive` 共用此 chance 聚合(代表子 f64 加總 + 同構還原;僅可見性,邏輯零變動 → oracle 逐位元不變)。
+pub(crate) fn chance_sum_with_iso(
     result: &mut [f32],
     frame: &mut Scratch,
     node: &SlabNode,
@@ -2098,7 +2102,8 @@ impl crate::game::SlabGame {
 
     /// 建構終端評估所需的 `EvalData`(不相交 `&self` 全表欄位借用)。
     /// **M4-2**:供 interpreter 終端查詢重用(既有 4 處 inline literal 維持原樣,零回歸)。
-    fn eval_data(&self) -> EvalData<'_> {
+    /// pub(crate)(2026-06-17):tier-b `ddls_run_iterations` driver 共用(僅可見性,零邏輯變動)。
+    pub(crate) fn eval_data(&self) -> EvalData<'_> {
         EvalData {
             private_cards: &self.private_cards,
             valid_indices_flop: &self.valid_indices_flop,
