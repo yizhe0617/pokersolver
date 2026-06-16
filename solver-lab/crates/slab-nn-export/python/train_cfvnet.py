@@ -200,6 +200,20 @@ def main():
         dynamic_axes={"pbs": {0: "batch"}, "cfv": {0: "batch"}},
         opset_version=17,
     )
+    # 匯出後數值 sanity check:確認 .onnx 與 PyTorch 輸出一致 → de-standardization 確實 bake、
+    # 且 torch.onnx.export 追蹤的是 forward(raw=False) 路徑(避免 signature 歧義靜默匯出標準化空間模型)。
+    try:
+        import onnxruntime as ort_rt
+
+        sess = ort_rt.InferenceSession(args.out + ".onnx", providers=["CPUExecutionProvider"])
+        onnx_out = sess.run(None, {sess.get_inputs()[0].name: dummy.detach().cpu().numpy()})[0]
+        with torch.no_grad():
+            torch_out = model(dummy).cpu().numpy()
+        max_diff = float(np.abs(onnx_out - torch_out).max())
+        print(f"ONNX vs PyTorch max abs diff = {max_diff:.2e}(應 « 1e-3 → de-standardization 正確 bake)")
+        assert max_diff < 1e-3, f"ONNX/PyTorch 輸出不符(max diff {max_diff:.2e})→ 匯出 bake 失效?"
+    except ImportError:
+        print("(未裝 onnxruntime → 跳過 ONNX/PyTorch 數值對比;建議 pip install onnxruntime 以驗 bake)")
     print(f"已寫 {args.out}.pt 與 {args.out}.onnx(輸出 [batch, {out_dim}] = cfv_oop|cfv_ip)")
     print("Rust 端:cfv[:1326]=Y_oop、cfv[1326:]=Y_ip(均 ÷pot 尺度);study 推論用 CPU EP。")
 

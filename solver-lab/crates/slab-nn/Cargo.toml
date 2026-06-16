@@ -4,7 +4,15 @@ edition.workspace = true
 version.workspace = true
 license.workspace = true
 publish = false
-description = "Tier B CFVnet 推論介面 + PBS 特徵向量化(僅依賴 slab-core;ort 推論為後續 feature)"
+description = "Tier B CFVnet 推論介面 + PBS 特徵向量化(僅依賴 slab-core;ort ONNX 後端為 opt-in inference feature)"
+
+[features]
+default = []
+# ONNX Runtime 推論後端(CPU EP 先行)。opt-in:預設 off → slab-nn 仍只依賴 slab-core(純 trait/型別)。
+inference = ["dep:ort"]
 
 [dependencies]
 slab-core = { workspace = true }
+# ort 僅在 inference feature 下拉入(預設 download-binary = 抓預編譯 CPU ONNX Runtime;
+# CUDA EP / sm_120 source-build 為後續)。API 對齊 v2.0.0-rc.10(context7 核實)。
+ort = { version = "=2.0.0-rc.10", optional = true }

@@ -9,6 +9,12 @@
 
 pub mod pbs;
 
+// ONNX/`ort` 推論後端:opt-in `inference` feature(預設 off → 本 crate 仍只依賴 slab-core)。
+#[cfg(feature = "inference")]
+pub mod onnx;
+#[cfg(feature = "inference")]
+pub use onnx::OnnxCfvNet;
+
 pub use pbs::{pbs_features, PbsInput, PBS_INPUT_DIM};
 use slab_core::NUM_COMBOS;
 

@@ -105,6 +105,9 @@ mod tests {
     }
 
     #[test]
+    // board 斷言刻意用 `OFF_BOARD + slot*52 + card` 形式表達 one-hot 佈局;
+    // slot 0/1 的 `0*52`/`1*52` 為可讀性(非真要計算)→ 允許 identity_op/erasing_op。
+    #[allow(clippy::identity_op, clippy::erasing_op)]
     fn flop_layout_is_correct() {
         let r_oop = reach(0.3);
         let r_ip = reach(0.7);
