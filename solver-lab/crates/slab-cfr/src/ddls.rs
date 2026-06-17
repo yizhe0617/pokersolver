@@ -591,6 +591,13 @@ fn ddls_recursive(
                     river_root_pot(game, node_child),
                     d,
                 );
+                // ⚠️ cf 尺度修正(2026-06-17,E0b 揪出):NN 邊界值 = **全 reach** 河根 CFV;非邊界子經
+                // `cfreach/cf` 回傳已 ÷cf,邊界須同除 cf 才同尺度供 chance_sum(否則 ~cf× 過大)。
+                // 對策略 scale-invariant(regret-matching 對 per-node 均勻尺度不變)故 TB-2 隱形;但值錯。
+                // **不影響截斷關(TB-1):邊界不觸發 → 此迴圈不執行 → 逐位元不變。**
+                for v in frame.cfv[lo..hi].iter_mut() {
+                    *v /= cf;
+                }
             }
         }
         chance_sum_with_iso(result, frame, node, player, num_hands, num_actions, d);
@@ -709,6 +716,210 @@ pub fn ddls_run_iterations(game: &mut SlabGame, net: &dyn CfvNet, cfg: &DdlsConf
             );
         }
     }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// M-B2c 起手:bootstrap value pass —— 以**平均策略**(非 regret-matching)+ NN river 邊界算
+// root per-hand CFV。即「方案 B」的 turn-root 標籤(用 river-net 當 river 邊界解出的 turn 值)。
+// 結構鏡像 `ddls_recursive` 但 ① 決策節點用 σ̄(平均策略)取代 regret-matching;② **不**累積
+// regret/strategy(純讀值、不改 `node.strategy`)。forward reach / chance / terminal / splice 與
+// `ddls_recursive` 共用同邏輯 → 餵 NN 的 reach 一致。**不碰 oracle。**
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// 平均策略正規化(就地,逐字鏡像 solver.rs 私有 `normalized_strategy`:per-hand denom、denom=0 → 均勻)。
+/// solver.rs 的 `normalized_strategy_into` 為 module-private → 此處於 ddls 模組內等價重寫供 value pass。
+fn avg_strategy_local_into(out: &mut Vec<f32>, node: &SlabNode, num_actions: usize) {
+    let strategy = node.strategy();
+    let row_size = strategy.len() / num_actions;
+    out.clear();
+    out.resize(strategy.len(), 0.0);
+    let mut denom = vec![0.0f32; row_size];
+    for a in 0..num_actions {
+        let base = a * row_size;
+        for h in 0..row_size {
+            denom[h] += strategy[base + h];
+        }
+    }
+    let default = 1.0 / num_actions as f32;
+    for a in 0..num_actions {
+        let base = a * row_size;
+        for h in 0..row_size {
+            let de = denom[h];
+            out[base + h] = if de > 0.0 { strategy[base + h] / de } else { default };
+        }
+    }
+}
+
+/// bootstrap value pass 遞迴(見區段註)。`ddls_recursive` 的 value-only + 平均策略變體;**不改 game**。
+#[allow(clippy::too_many_arguments)]
+fn ddls_avg_cfv_recursive(
+    result: &mut [f32],
+    game: &SlabGame,
+    node_idx: usize,
+    player: usize,
+    cfreach: &[f32],
+    r_oop: &[f32],
+    r_ip: &[f32],
+    d: &EvalData,
+    cfg: &DdlsConfig,
+    net: &dyn CfvNet,
+    scratch: &mut [Scratch],
+) {
+    let node = &game.node_arena[node_idx];
+
+    if is_river_root_boundary(node, cfg) {
+        ddls_river_root_splice(result, game, node, player, r_oop, r_ip, d, net);
+        return;
+    }
+    if node.is_terminal() {
+        evaluate_terminal(result, node, player, cfreach, d);
+        return;
+    }
+    debug_assert!(d.locked.is_empty(), "ddls_avg_cfv_recursive 不支援節點鎖定");
+    debug_assert!(!d.compression, "ddls_avg_cfv_recursive 不支援 int16 壓縮");
+
+    let is_chance = node.is_chance();
+    let num_actions = node.num_actions;
+    let children = node.children.clone();
+    let num_hands = result.len();
+
+    if num_actions == 1 && !is_chance {
+        ddls_avg_cfv_recursive(
+            result, game, children.start, player, cfreach, r_oop, r_ip, d, cfg, net, scratch,
+        );
+        return;
+    }
+
+    let (head, tail) = scratch.split_at_mut(1);
+    let frame = &mut head[0];
+    frame.cfv.clear();
+    frame.cfv.resize(num_actions * num_hands, 0.0);
+
+    if is_chance {
+        // 與 ddls_recursive chance 分支同邏輯(value-only;含 river-root 批次 NN splice)。
+        let cf = ((if node.turn.is_none() { 45 } else { 44 }) - d.bunching_dead) as f32;
+        frame.strat.clear();
+        frame.strat.extend(cfreach.iter().map(|&x| x / cf));
+        let mut batch_pbs: Vec<f32> = Vec::new();
+        let mut batch_actions: Vec<usize> = Vec::new();
+        {
+            let cfv = &mut frame.cfv;
+            let strat: &[f32] = &frame.strat;
+            for a in 0..num_actions {
+                let child = children.start + a;
+                if is_river_root_boundary(&game.node_arena[child], cfg) {
+                    batch_pbs.extend_from_slice(&boundary_pbs_scattered(
+                        game,
+                        &game.node_arena[child],
+                        r_oop,
+                        r_ip,
+                        d,
+                    ));
+                    batch_actions.push(a);
+                } else {
+                    let (lo, hi) = (a * num_hands, (a + 1) * num_hands);
+                    ddls_avg_cfv_recursive(
+                        &mut cfv[lo..hi], game, child, player, strat, r_oop, r_ip, d, cfg, net, tail,
+                    );
+                }
+            }
+        }
+        if !batch_actions.is_empty() {
+            let outs = net.boundary_cfv_batch(&batch_pbs, batch_actions.len());
+            for (i, &a) in batch_actions.iter().enumerate() {
+                let node_child = &game.node_arena[children.start + a];
+                let (lo, hi) = (a * num_hands, (a + 1) * num_hands);
+                gather_boundary_cfv_into(
+                    &mut frame.cfv[lo..hi],
+                    &outs[i],
+                    player,
+                    node_child,
+                    river_root_pot(game, node_child),
+                    d,
+                );
+                // ⚠️ cf 尺度修正:NN 邊界值 = **全 reach** 河根 CFV;非邊界子經 `cfreach/cf` 回傳已 ÷cf,
+                // 邊界須同除 cf 才與之同尺度供 chance_sum(否則 ~cf× 過大;對策略 scale-invariant 故 TB-2 隱形)。
+                for v in frame.cfv[lo..hi].iter_mut() {
+                    *v /= cf;
+                }
+            }
+        }
+        chance_sum_with_iso(result, frame, node, player, num_hands, num_actions, d);
+        return;
+    }
+
+    if node.player() == player {
+        // 英雄節點:平均策略 σ̄(取代 regret-matching);node CFV = Σ σ̄[a]·cfv[a];**不**累積。
+        avg_strategy_local_into(&mut frame.strat, node, num_actions);
+        let acting = node.player();
+        let r_acting = if acting == PLAYER_OOP as usize { r_oop } else { r_ip };
+        for a in 0..num_actions {
+            let (lo, hi) = (a * num_hands, (a + 1) * num_hands);
+            let base = a * num_hands;
+            let child_acting: Vec<f32> =
+                (0..num_hands).map(|h| r_acting[h] * frame.strat[base + h]).collect();
+            let (cro, cri) = if acting == PLAYER_OOP as usize {
+                (child_acting.as_slice(), r_ip)
+            } else {
+                (r_oop, child_acting.as_slice())
+            };
+            ddls_avg_cfv_recursive(
+                &mut frame.cfv[lo..hi], game, children.start + a, player, cfreach, cro, cri, d, cfg,
+                net, tail,
+            );
+        }
+        crate::simd::node_cfv_mac(&mut result[..num_hands], &frame.strat, &frame.cfv, num_actions);
+    } else {
+        // 對手節點:σ̄ 乘進 cfreach(子 cfreach);forward reach × 純 σ̄;node CFV = Σ cfv[a];**不**累積。
+        avg_strategy_local_into(&mut frame.strat, node, num_actions);
+        let row_size = cfreach.len();
+        let acting = node.player();
+        let r_acting = if acting == PLAYER_OOP as usize { r_oop } else { r_ip };
+        let pure_sigma = frame.strat.clone();
+        for a in 0..num_actions {
+            let base = a * row_size;
+            for h in 0..row_size {
+                frame.strat[base + h] *= cfreach[h];
+            }
+        }
+        for a in 0..num_actions {
+            let (lo, hi) = (a * num_hands, (a + 1) * num_hands);
+            let (rlo, rhi) = (a * row_size, (a + 1) * row_size);
+            let child_acting: Vec<f32> =
+                (0..row_size).map(|h| r_acting[h] * pure_sigma[a * row_size + h]).collect();
+            let (cro, cri) = if acting == PLAYER_OOP as usize {
+                (child_acting.as_slice(), r_ip)
+            } else {
+                (r_oop, child_acting.as_slice())
+            };
+            ddls_avg_cfv_recursive(
+                &mut frame.cfv[lo..hi], game, children.start + a, player, &frame.strat[rlo..rhi],
+                cro, cri, d, cfg, net, tail,
+            );
+        }
+        crate::simd::node_cfv_sum(&mut result[..num_hands], &frame.cfv, num_actions);
+    }
+}
+
+/// **bootstrap turn-root 標籤(方案 B)**:`ddls_run_iterations` 解後,以平均策略 + NN river 邊界算
+/// root per-hand CFV。純讀(不改 game);呼叫前須先跑 `ddls_run_iterations` 累積 σ̄_ddls。
+pub fn ddls_bootstrap_root_cfv(
+    game: &SlabGame,
+    net: &dyn CfvNet,
+    cfg: &DdlsConfig,
+    player: usize,
+) -> Vec<f32> {
+    let num_hands = game.private_cards[player].len();
+    let d = game.eval_data();
+    let cfreach = &game.initial_weights[player ^ 1];
+    let r_oop = &game.initial_weights[PLAYER_OOP as usize];
+    let r_ip = &game.initial_weights[PLAYER_IP as usize];
+    let mut pool = vec![Scratch::default(); game.max_solve_depth + 1];
+    let mut result = vec![0.0f32; num_hands];
+    ddls_avg_cfv_recursive(
+        &mut result, game, game.root_index, player, cfreach, r_oop, r_ip, &d, cfg, net, &mut pool,
+    );
+    result
 }
 
 /// (B) TB-2 量測輔助:把所有 **turn 決策節點**(player 節點、`river.is_none()` ⇒ river-root 及其下不含)
@@ -1385,6 +1596,201 @@ mod tests {
         eprintln!(
             "[TB-3] 判讀:跨 net(0.68 vs 0.107)比 gap/L1 — 隨品質下降⇒深樹解飽和、TB-4 有鑑別力;\
              所有 spot 兩 net 都貼地板⇒turn-initial 深度不足、需 flop-initial(M-B2)"
+        );
+    }
+
+    /// 相對 RMSE(value 空間):RMSE(pred,truth) / std(truth)。尺度無關,與 NN 訓練的相對 RMSE 同義。
+    #[cfg(feature = "inference")]
+    fn rel_rmse_value(pred: &[f32], truth: &[f32]) -> f32 {
+        let n = truth.len().max(1) as f32;
+        let mean = truth.iter().sum::<f32>() / n;
+        let std = (truth.iter().map(|x| (x - mean) * (x - mean)).sum::<f32>() / n).sqrt();
+        let mse = pred.iter().zip(truth).map(|(p, t)| (p - t) * (p - t)).sum::<f32>() / n;
+        mse.sqrt() / std.max(1e-12)
+    }
+
+    /// **reach-weighted** 相對 RMSE:以 per-hand 權重 w(= forward reach / range)加權。零 reach / 範圍外
+    /// 手牌 w≈0 → 不污染(其 CFV 無意義、NN 未受約束會亂輸出)。這才是 CFV 誤差的正確比較基準。
+    #[cfg(feature = "inference")]
+    fn rel_rmse_weighted(pred: &[f32], truth: &[f32], w: &[f32]) -> f32 {
+        let sw: f32 = w.iter().sum::<f32>().max(1e-12);
+        let wmean = truth.iter().zip(w).map(|(t, &wi)| wi * t).sum::<f32>() / sw;
+        let wvar = truth.iter().zip(w).map(|(t, &wi)| wi * (t - wmean) * (t - wmean)).sum::<f32>() / sw;
+        let wmse = pred
+            .iter()
+            .zip(truth)
+            .zip(w)
+            .map(|((p, t), &wi)| wi * (p - t) * (p - t))
+            .sum::<f32>()
+            / sw;
+        wmse.sqrt() / wvar.sqrt().max(1e-12)
+    }
+
+    /// **E0 value-space de-risk 探針(M-B2 scoping spike §6 的修正版)**:設計書字面 E0(把 4 牌 turn-PBS
+    /// 直接餵 river-net)是 **OOD-by-construction**(river-net 只見過 5 牌 board / street=River)→ 必給假
+    /// NO-GO。改量 **TB-2 可剝削度的 value 對偶**:DDLS(NN river 邊界)解 turn → 鎖 turn 平均策略 → 精確
+    /// 重解 river → 取 root per-hand CFV,對全樹精確解 root CFV 算 rel-RMSE。讀的都是**完全解出**的賽局
+    /// (無未解 river 子樹、無 §M10 reach 歧義)。跨 in-dist(0.107)vs random(0.68)兩 net 跑:
+    /// value rel-RMSE 隨 net 品質**分離** ⇒ NN 品質確實傳進 turn root value(M-B2 正訊號);
+    /// 兩 net 都貼地板 ⇒ turn-initial 連 value 空間也飽和 ⇒ 無便宜 turn-initial 捷徑、真 de-risk 需 flop-initial。
+    #[cfg(feature = "inference")]
+    #[test]
+    #[ignore = "E0 value de-risk:設 SLAB_CFVNET_ONNX=<path/cfvnet.onnx> 再 --ignored --nocapture"]
+    fn e0_turn_root_value_rmse_probe() {
+        let path = match std::env::var("SLAB_CFVNET_ONNX") {
+            Ok(p) => p,
+            Err(_) => {
+                eprintln!("[E0] 跳過:未設 SLAB_CFVNET_ONNX");
+                return;
+            }
+        };
+        let net = slab_nn::OnnxCfvNet::from_file(&path).expect("載入 cfvnet onnx");
+        let cfg = DdlsConfig { truncate_at_turn: false, truncate_at_river: true };
+        eprintln!("[E0] net={path}");
+        eprintln!(
+            "[E0] 量:DDLS(NN river 邊界)turn 解→鎖 turn+精確重解 river 的 root per-hand CFV \
+             vs 全樹精確解 root CFV 的 rel-RMSE(value 空間;TB-2 可剝削度的 value 對偶)"
+        );
+        for (label, _) in deep_turn_spots() {
+            // exact 基線(全樹精確解)。
+            let mut exact = deep_turn_spots().into_iter().find(|(l, _)| *l == label).unwrap().1;
+            exact.run_iterations(1500);
+            exact.finalize();
+            let ev_exact: Vec<Vec<f32>> = (0..2).map(|p| exact.expected_value_per_hand(p)).collect();
+
+            // DDLS(NN 邊界)→ 鎖 turn → 精確重解 river → root CFV(完全解出 → expected_value_per_hand 有效)。
+            let mut g = deep_turn_spots().into_iter().find(|(l, _)| *l == label).unwrap().1;
+            ddls_run_iterations(&mut g, &net, &cfg, 300);
+            lock_turn_decision_nodes(&mut g);
+            assert!(g.locked_node_count() > 0, "E0 鎖定須生效(否則退化成精確解 → 假地板)");
+            g.reset_for_resolve().expect("reset_for_resolve(非壓縮)");
+            g.run_iterations(1000);
+            g.finalize();
+            let ev_ddls: Vec<Vec<f32>> = (0..2).map(|p| g.expected_value_per_hand(p)).collect();
+
+            let r_oop = rel_rmse_value(&ev_ddls[0], &ev_exact[0]);
+            let r_ip = rel_rmse_value(&ev_ddls[1], &ev_exact[1]);
+            eprintln!(
+                "[E0] spot={label} rel-RMSE(value): OOP={r_oop:.4} IP={r_ip:.4} avg={:.4}",
+                0.5 * (r_oop + r_ip)
+            );
+        }
+        eprintln!(
+            "[E0] 判讀:跨 in-dist(0.107)vs random(0.68)兩 net 比 avg — 隨品質分離⇒NN 品質傳進 turn value、\
+             M-B2 正訊號;兩 net 都貼地板⇒turn-initial value 空間亦飽和、無便宜捷徑、真 de-risk 須 flop-initial"
+        );
+    }
+
+    /// **value pass 正確性 gate(M-B2c)**:`ddls_bootstrap_root_cfv` 在 **truncate 全關**(ZeroNet 永不
+    /// 觸發)下,須等同 oracle `expected_value_per_hand`(同 = 平均策略全樹 root CFV)。隔離「value pass
+    /// 寫對沒」與「邊界/metric 假象」。容差(非逐位元:chance 分支 oracle 走 rayon、本 pass 走序列,皆
+    /// `chance_sum_with_iso` 固定序 f64 聚合 → 數值極近,允許 fp 末位差)。
+    #[test]
+    fn bootstrap_value_pass_untruncated_matches_oracle() {
+        let mut g = tiny_turn_game();
+        g.run_iterations(500);
+        g.finalize();
+        let off = DdlsConfig::default(); // truncate_at_turn=false, truncate_at_river=false
+        let znet = ZeroNet;
+        for p in 0..2 {
+            let exact = g.expected_value_per_hand(p);
+            let boot = ddls_bootstrap_root_cfv(&g, &znet, &off, p);
+            assert_eq!(exact.len(), boot.len(), "長度須等");
+            for (h, (a, b)) in exact.iter().zip(&boot).enumerate() {
+                assert!(
+                    (a - b).abs() <= 1e-3 * (1.0 + a.abs()),
+                    "value pass(truncate off)須等同 oracle:player={p} hand={h} exact={a} boot={b}"
+                );
+            }
+        }
+    }
+
+    /// **E0b 乾淨 bootstrap de-risk(M-B2c 起手)= S1(river-net 邊界誤差)**:E0 的 value 數被 equilibrium
+    /// 選擇(turn 策略不同)污染(rel-RMSE 3–50)。S1 改在**同一 σ̄_ddls turn 策略**下比兩種 river 邊界:
+    /// `boot`(NN river,平均策略 value pass [`ddls_bootstrap_root_cfv`])vs `semi`(鎖同一 σ̄_ddls turn +
+    /// **精確重解 river**)→ 差異純為 **river-net 當 turn-label 邊界的值誤差**(隔離 equilibrium 選擇)。
+    /// **這是方案 A(精確標籤)vs 方案 B(bootstrap 標籤)的裁決數**:S1 小 ⇒ river-net 夠準 → 方案 B(~3週)
+    /// 可行;S1 大 ⇒ 須方案 A(~8–10週)。跨 net 比:好網路(0.107)S1 應低於壞網路(0.68)。
+    #[cfg(feature = "inference")]
+    #[test]
+    #[ignore = "E0b bootstrap de-risk:設 SLAB_CFVNET_ONNX=<path/cfvnet.onnx> 再 --ignored --nocapture"]
+    fn e0b_bootstrap_river_net_boundary_error() {
+        let path = match std::env::var("SLAB_CFVNET_ONNX") {
+            Ok(p) => p,
+            Err(_) => {
+                eprintln!("[E0b] 跳過:未設 SLAB_CFVNET_ONNX");
+                return;
+            }
+        };
+        let net = slab_nn::OnnxCfvNet::from_file(&path).expect("載入 cfvnet onnx");
+        let cfg = DdlsConfig { truncate_at_turn: false, truncate_at_river: true };
+        eprintln!("[E0b] net={path}");
+        eprintln!(
+            "[E0b] 量 S1 = river-net 邊界誤差(同 σ̄_ddls turn 策略;NN river vs 精確重解 river 的 root CFV \
+             rel-RMSE)→ 隔離 equilibrium 選擇,純測 river-net 當 turn-label 邊界夠不夠準(方案 B vs A 裁決數)"
+        );
+        for (label, _) in deep_turn_spots() {
+            let mut g = deep_turn_spots().into_iter().find(|(l, _)| *l == label).unwrap().1;
+            ddls_run_iterations(&mut g, &net, &cfg, 300);
+            // bootstrap 標籤(NN river,平均策略)— 須在 lock/resolve 改動 game 之前讀。
+            let boot: Vec<Vec<f32>> =
+                (0..2).map(|p| ddls_bootstrap_root_cfv(&g, &net, &cfg, p)).collect();
+            // semi-exact:鎖同一 σ̄_ddls turn → 精確重解 river → root CFV(完全解出 → expected_value 有效)。
+            lock_turn_decision_nodes(&mut g);
+            assert!(g.locked_node_count() > 0, "E0b 鎖定須生效");
+            g.reset_for_resolve().expect("reset_for_resolve(非壓縮)");
+            g.run_iterations(1000);
+            g.finalize();
+            let semi: Vec<Vec<f32>> = (0..2).map(|p| g.expected_value_per_hand(p)).collect();
+
+            // reach 權重 = root forward reach = 雙方 range(initial_weights;solve 不改)。零 reach/範圍外
+            // 手牌 w≈0 → 不污染(NN 對其輸出未受約束、exact-river 正確歸零,unweighted 會被這些手灌爆)。
+            let w_oop = g.initial_weights[0].clone();
+            let w_ip = g.initial_weights[1].clone();
+            let s_oop = rel_rmse_value(&boot[0], &semi[0]);
+            let s_ip = rel_rmse_value(&boot[1], &semi[1]);
+            let ws_oop = rel_rmse_weighted(&boot[0], &semi[0], &w_oop);
+            let ws_ip = rel_rmse_weighted(&boot[1], &semi[1], &w_ip);
+            eprintln!(
+                "[E0b] spot={label} unweighted-avg={:.4} | reach-weighted S1: OOP={ws_oop:.4} \
+                 IP={ws_ip:.4} avg={:.4}",
+                0.5 * (s_oop + s_ip),
+                0.5 * (ws_oop + ws_ip)
+            );
+            // 診斷:最佳純量 α(min‖α·boot − semi‖)校正後的殘差 rel-RMSE。
+            // resid « 原值 ⇒ 純尺度錯位(NN 輸出整體 α× 偏掉,如 ×pot 基底錯 → 可修);resid 仍大 ⇒ 結構性 OOD。
+            let scale_resid = |b: &[f32], s: &[f32]| -> (f32, f32) {
+                let num: f32 = b.iter().zip(s).map(|(x, y)| x * y).sum();
+                let den: f32 = b.iter().map(|x| x * x).sum::<f32>().max(1e-12);
+                let alpha = num / den;
+                let scaled: Vec<f32> = b.iter().map(|x| alpha * x).collect();
+                (alpha, rel_rmse_value(&scaled, s))
+            };
+            let (a0, r0) = scale_resid(&boot[0], &semi[0]);
+            let (a1, r1) = scale_resid(&boot[1], &semi[1]);
+            let mag = |v: &[f32]| (v.iter().map(|x| x * x).sum::<f32>() / v.len().max(1) as f32).sqrt();
+            // Pearson 相關:高 corr + α≈1 ⇒ 追得上(誤差是雜訊);低/負 corr ⇒ 結構性追不上(bug)。
+            let corr = |b: &[f32], s: &[f32]| -> f32 {
+                let n = b.len().max(1) as f32;
+                let (mb, ms) = (b.iter().sum::<f32>() / n, s.iter().sum::<f32>() / n);
+                let (mut cov, mut vb, mut vs) = (0.0f32, 0.0f32, 0.0f32);
+                for (x, y) in b.iter().zip(s) {
+                    cov += (x - mb) * (y - ms);
+                    vb += (x - mb) * (x - mb);
+                    vs += (y - ms) * (y - ms);
+                }
+                cov / (vb.sqrt() * vs.sqrt()).max(1e-12)
+            };
+            eprintln!(
+                "[E0b]   診斷 OOP: α={a0:.3} resid={r0:.4} corr={:.3} rms(boot={:.3} semi={:.3}) | \
+                 IP: α={a1:.3} resid={r1:.4} corr={:.3} rms(boot={:.3} semi={:.3})",
+                corr(&boot[0], &semi[0]), mag(&boot[0]), mag(&semi[0]),
+                corr(&boot[1], &semi[1]), mag(&boot[1]), mag(&semi[1])
+            );
+        }
+        eprintln!(
+            "[E0b] 判讀(看 reach-weighted avg):S1 小(<~0.3)⇒ river-net 當 turn-label 邊界夠準 → 方案 B\
+             (bootstrap,~3週)可行;S1 大 ⇒ 須方案 A(精確 oracle 標籤,~8–10週)。跨 net:好網路 S1 應更低"
         );
     }
 
