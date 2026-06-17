@@ -118,3 +118,25 @@ TB-2 在單一淺 turn 樹上**已飽和**(品質差 6× 的兩個 CFVnet〔相�
 3. **若 TB-3 仍飽和** → 結論是「turn-initial 深度不足」→ 決策點:投入 **M-B2 flop-initial turn-splice**(大工程)才能得到真正的 Tier B 裁決,或接受「Tier B 在 turn-initial 範圍夠用」的較弱結論。
 
 > **裁決所需的最小投入** = 階梯 1(TB-3 de-risk)。建議先只做這一步,再依結果決定是否往 2 / 3 投入算力。
+
+---
+
+## 9. de-risk 結果(2026-06-17,已執行階梯 1)
+
+**已實作** `tb3_deep_turn_desaturation_probe`(`crates/slab-cfr/src/ddls.rs`,`#[ignore]` + `inference`)= 3 個風格不同的深 turn spot(濕/乾/順面、SPR 5–8、11k–18k 節點、鎖 18–26 turn 決策節點)× 跑 locked-resolve harness;**跨兩網路(random-range rmse 0.68 vs in-dist 0.107)各一輪比對**。
+
+| spot | random-range expl_ddls(% pot)/ L1 | in-dist expl_ddls(% pot)/ L1 |
+|---|---|---|
+| A 濕 Td9d6h-Qc | 0.0006(0.001%)/ 0.485 | 0.0016(0.002%)/ 0.440 |
+| B 乾 As7c2d-Kh | 0.0017(0.002%)/ 0.384 | 0.0048(0.005%)/ 0.354 |
+| C 順面 8h7h6s-2c | 0.0053(0.005%)/ 0.479 | 0.0066(0.007%)/ 0.454 |
+
+**裁決 = turn-initial 確定飽和(🔴 §7.1 風險坐實)**:
+1. 所有 spot `expl_ddls ≤ 0.007% pot`(離 2% 門檻 ~300×)。
+2. **好網路(in-dist)在 3 個 spot 的 expl_ddls 全部「更高」** —— 與「品質好 → 更不可剝削」相反 ⇒ exploitability 是**雜訊地板、不隨網路品質變**。深 turn 樹(SPR 8、多 bet size)未能解飽和。
+3. **機制坐實**:鎖 turn → **精確重解 river 吸收掉 turn 策略誤差** → 殘餘全樹可剝削度恆在地板。∴ **多 spot turn-initial TB-4 也會飽和、不值得投 1–8hr**。
+4. 唯一弱訊號:`L1` 在 3 個 spot 都隨品質**微降**(in-dist 一致低 ~0.03–0.04)→ 好網路 turn 策略確實略近精確解;但 L1 非 go/no-go 指標、量級太小。
+
+**∴ 真正能裁決 Tier B 的只有 flop-initial(M-B2 turn-splice)** —— turn 也用 NN(無精確重解吸收誤差)、上面再有 flop betting → NN 品質才會咬進可剝削度。turn-initial 的結論收斂為:**「DDLS + 精確重解 river 在 turn-initial 近不可剝削,但此 regime 對 NN 品質不敏感、無法當 Tier B 驗收」**(對部署是弱正面:即使 NN 不佳,runtime 精確重解下一街仍給近不可剝削的 turn-initial 策略)。
+
+**決策點**:① 投入 **M-B2 flop-initial turn-splice**(大工程:turn 邊界遞迴 NN + chance-summing + 新 TB gate)才有真裁決;或 ② 接受 turn-initial 弱結論、Tier B 研究線暫停。

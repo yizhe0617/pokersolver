@@ -1266,6 +1266,128 @@ mod tests {
         assert!(expl_ddls.is_finite() && expl_ddls >= 0.0, "expl_ddls 須有限非負");
     }
 
+    /// **深 turn 樹建構器**(TB-3 de-risk 用):高 SPR + 多 bet size(turn `33%,75%,a` + `2.5x`)
+    /// → turn 決策節點數量級↑、流形不再退化。`flop`/`turn`/`oop`/`ip`/`stack` 參數化以掃多 spot。
+    fn deep_turn_game(oop: &str, ip: &str, flop: [Card; 3], turn: Card, stack: i32) -> SlabGame {
+        let card_config = CardConfig {
+            range: [oop.parse::<Range>().unwrap(), ip.parse::<Range>().unwrap()],
+            flop,
+            turn: Some(turn),
+            river: None,
+        };
+        let turn_bet = BetSizeOptions::try_from(("33%, 75%, a", "2.5x")).unwrap();
+        let river_bet = BetSizeOptions::try_from(("50%, a", "2.5x")).unwrap();
+        let config = TreeConfig {
+            initial_state: BoardState::Turn,
+            starting_pot: 100,
+            effective_stack: stack,
+            rake_rate: 0.0,
+            rake_cap: 0.0,
+            flop_bet_sizes: Default::default(),
+            turn_bet_sizes: [turn_bet.clone(), turn_bet.clone()],
+            river_bet_sizes: [river_bet.clone(), river_bet.clone()],
+            turn_donk_sizes: None,
+            river_donk_sizes: None,
+            add_allin_threshold: 1.5,
+            force_allin_threshold: 0.15,
+            merging_threshold: 0.1,
+        };
+        SlabGame::new(card_config, ActionTree::new(config).unwrap()).unwrap()
+    }
+
+    /// 3 個風格不同的深 turn spot(濕連張 / 乾 A 高張 / 中張順面),掃 N=3 避免從單盤面妄下定論。
+    fn deep_turn_spots() -> Vec<(&'static str, SlabGame)> {
+        use Rank::*;
+        use Suit::*;
+        let c = |r, s| Card::new(r, s);
+        vec![
+            (
+                "A:Td9d6h-Qc",
+                deep_turn_game(
+                    "QQ+,AKs,AQs",
+                    "KK+,AQs+,KQs,AKo",
+                    [c(Ten, Diamonds), c(Nine, Diamonds), c(Six, Hearts)],
+                    c(Queen, Clubs),
+                    700,
+                ),
+            ),
+            (
+                "B:As7c2d-Kh(乾)",
+                deep_turn_game(
+                    "AA,KK,AKs,AKo,77",
+                    "QQ-99,AQs,AJs,KQs",
+                    [c(Ace, Spades), c(Seven, Clubs), c(Two, Diamonds)],
+                    c(King, Hearts),
+                    500,
+                ),
+            ),
+            (
+                "C:8h7h6s-2c(順面)",
+                deep_turn_game(
+                    "99-77,T9s,JTs,AKs",
+                    "TT+,A9s+,98s,87s",
+                    [c(Eight, Hearts), c(Seven, Hearts), c(Six, Spades)],
+                    c(Two, Clubs),
+                    800,
+                ),
+            ),
+        ]
+    }
+
+    /// **TB-3 de-risk 探針(步驟 1,`docs/TB-4-design-spike.md` §3.3)**:在 **3 個深 turn spot** 上跑
+    /// 與 TB-2 相同的 locked-resolve harness,印 `expl_exact / expl_ddls / gap / L1 / 鎖定節點數`。
+    /// **判讀**:跨兩個品質不同的 net(random-range rmse 0.68 vs in-dist 0.107)分別跑,
+    /// 看 `expl_ddls−expl_exact` 與 `L1` 是否**隨網路品質分離**(深樹解飽和 ⇒ TB-4 有鑑別力);
+    /// 若兩 net 在所有 spot 仍貼地板 ⇒ turn-initial 深度不足、需 flop-initial(M-B2 turn-splice,大工程)。
+    /// 只**印診斷不 assert 門檻**(de-risk 性質;裁決靠跨 net × 多 spot 比對)。
+    #[cfg(feature = "inference")]
+    #[test]
+    #[ignore = "TB-3 de-risk:設 SLAB_CFVNET_ONNX=<path/cfvnet.onnx> 再 --ignored --nocapture"]
+    fn tb3_deep_turn_desaturation_probe() {
+        let path = match std::env::var("SLAB_CFVNET_ONNX") {
+            Ok(p) => p,
+            Err(_) => {
+                eprintln!("[TB-3] 跳過:未設 SLAB_CFVNET_ONNX");
+                return;
+            }
+        };
+        let net = slab_nn::OnnxCfvNet::from_file(&path).expect("載入 cfvnet onnx");
+        let cfg = DdlsConfig { truncate_at_turn: false, truncate_at_river: true };
+        let pot = 100.0f32;
+        eprintln!("[TB-3] net={path}");
+        for (label, _) in deep_turn_spots() {
+            // 各 spot 各自建兩份(exact 基線 + ddls),避免狀態污染。
+            let spots = deep_turn_spots();
+            let mut exact = spots.into_iter().find(|(l, _)| *l == label).unwrap().1;
+            let n_nodes = exact.node_arena.len();
+            exact.run_iterations(1500);
+            exact.finalize();
+            let expl_exact = exact.compute_exploitability();
+
+            let mut g = deep_turn_spots().into_iter().find(|(l, _)| *l == label).unwrap().1;
+            let expl_ddls = ddls_tb2_locked_resolve_exploitability(&mut g, &net, &cfg, 300, 1000);
+
+            let locked = g.locked_node_count();
+            assert!(locked > 0, "TB-3 鎖定須生效");
+            let (s_ddls, s_exact) = (g.root_average_strategy(), exact.root_average_strategy());
+            let root_l1: f32 = s_ddls.iter().zip(&s_exact).map(|(a, b)| (a - b).abs()).sum::<f32>()
+                / s_ddls.len().max(1) as f32;
+
+            let pct_ddls = 100.0 * expl_ddls / pot;
+            let pct_gap = 100.0 * (expl_ddls - expl_exact) / pot;
+            eprintln!(
+                "[TB-3] spot={label} nodes={n_nodes} locked={locked} \
+                 expl_exact={expl_exact:.4} expl_ddls={expl_ddls:.4}({pct_ddls:.3}%) \
+                 gap={pct_gap:.3}% L1={root_l1:.4}"
+            );
+            assert!(expl_ddls.is_finite() && expl_ddls >= 0.0);
+        }
+        eprintln!(
+            "[TB-3] 判讀:跨 net(0.68 vs 0.107)比 gap/L1 — 隨品質下降⇒深樹解飽和、TB-4 有鑑別力;\
+             所有 spot 兩 net 都貼地板⇒turn-initial 深度不足、需 flop-initial(M-B2)"
+        );
+    }
+
     /// 真 turn 樹掃 `is_river_root_boundary`:turn-root(prev=None)非邊界;每個邊界皆「決策 + prev=Chance +
     /// 5 牌 river」;掃描計數與走樹命中數**交叉核對**(走樹會訪每個 river-root 邊界恰一次)。
     #[test]
