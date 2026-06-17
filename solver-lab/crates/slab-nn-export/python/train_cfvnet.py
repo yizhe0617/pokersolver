@@ -154,6 +154,10 @@ def main():
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--stat-chunk", type=int, default=16384, help="標準化串流分塊列數")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    ap.add_argument("--in-gpu", action="store_true",
+                    help="整包載入資料→GPU 常駐(消 per-batch 磁碟 gather + H2D;適合 ≲12GB 資料,1M=22GB 勿用)")
+    ap.add_argument("--amp", action="store_true",
+                    help="bf16 autocast(MLP matmul ~1.5-2×;Ampere/Blackwell+)")
     args = ap.parse_args()
 
     torch.manual_seed(args.seed)
@@ -172,25 +176,49 @@ def main():
     val_idx = perm[:n_val]
     tr_idx = perm[n_val:]
 
-    # 標籤標準化統計(串流 over train;eps 防 always-zero combo 的 std=0)
-    ym_np, ys_np, label_std = streaming_label_stats(mm, tr_idx, in_dim, out2, args.stat_chunk)
-    ys_np = np.maximum(ys_np, 1e-8)
-
     dev = torch.device(args.device)
-    y_mean = torch.from_numpy(ym_np)
-    y_std = torch.from_numpy(ys_np)
+    in_gpu = args.in_gpu and dev.type == "cuda"
+
+    # 資料常駐策略:--in-gpu → 整包搬上 GPU(消 per-batch 磁碟 gather + H2D);否則 memmap 按需 gather。
+    X_gpu = Y_gpu = None
+    if in_gpu:
+        full = np.asarray(mm[:n])  # materialize n×rec f32 到 RAM(再上 GPU)
+        X_gpu = torch.from_numpy(np.ascontiguousarray(full[:, :in_dim])).to(dev)
+        Y_gpu = torch.from_numpy(np.ascontiguousarray(full[:, in_dim:])).to(dev)
+        del full
+        gb = (X_gpu.numel() + Y_gpu.numel()) * 4 / 1e9
+        print(f"資料常駐 GPU:{gb:.1f} GB(X+Y);per-batch 零磁碟 I/O")
+
+    # 標籤標準化統計(in_gpu → 直接 GPU 算 train-only;否則串流 over train。eps 防 always-zero combo std=0)
+    if in_gpu:
+        idx_t = torch.as_tensor(tr_idx, device=dev, dtype=torch.long)
+        Ytr = Y_gpu[idx_t]
+        y_mean = Ytr.mean(0).cpu()
+        y_std = Ytr.std(0, unbiased=False).clamp_min(1e-8).cpu()
+        label_std = float(Ytr.std(unbiased=False))
+        del Ytr
+    else:
+        ym_np, ys_np, label_std = streaming_label_stats(mm, tr_idx, in_dim, out2, args.stat_chunk)
+        ys_np = np.maximum(ys_np, 1e-8)
+        y_mean = torch.from_numpy(ym_np)
+        y_std = torch.from_numpy(ys_np)
+
     model = CfvNet(in_dim, out2, args.width, args.depth, y_mean, y_std).to(dev)
     opt = torch.optim.Adam(model.parameters(), lr=args.lr)
     loss_fn = nn.MSELoss()
     ymd, ysd = y_mean.to(dev), y_std.to(dev)
 
     def read_batch(idx_arr):
+        if in_gpu:
+            idx_t = torch.as_tensor(idx_arr, device=dev, dtype=torch.long)
+            return X_gpu[idx_t], Y_gpu[idx_t]
         # memmap gather(sort → I/O 順序友善;batch 為集合,序不影響 SGD)→ 拷成連續 → GPU。
         rows = np.asarray(mm[np.sort(idx_arr)])
         xb = torch.from_numpy(rows[:, :in_dim]).to(dev)
         yb = torch.from_numpy(rows[:, in_dim:]).to(dev)
         return xb, yb
 
+    use_amp = args.amp and dev.type == "cuda"
     best_rel = math.inf
     for ep in range(1, args.epochs + 1):
         model.train()
@@ -199,7 +227,8 @@ def main():
             xb, yb = read_batch(tr_idx[st : st + args.batch])
             yb_std = (yb - ymd) / ysd
             opt.zero_grad()
-            loss = loss_fn(model(xb, raw=True), yb_std)  # 標準化空間訓練(穩定)
+            with torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=use_amp):
+                loss = loss_fn(model(xb, raw=True), yb_std)  # 標準化空間訓練(穩定)
             loss.backward()
             opt.step()
 

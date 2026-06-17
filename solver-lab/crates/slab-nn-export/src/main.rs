@@ -19,18 +19,21 @@ use slab_core::{Card, Range, Rank, Suit};
 use rayon::prelude::*;
 use slab_nn_export::{
     append_pair, extract_training_pair, load_chart_ranges, sample_river_game_seeded,
-    sample_river_game_seeded_indist, solve_for_export, write_manifest_file, Manifest, TrainingPair,
+    sample_river_game_seeded_indist, solve_for_export, write_manifest_file, Manifest, SplitMix64,
+    TrainingPair,
 };
 use slab_tree::action_tree::{ActionTree, BoardState, TreeConfig};
-use slab_tree::bet_size::{BetSizeOptions, DonkSizeOptions};
+use slab_tree::bet_size::BetSizeOptions;
 
 /// 標準 river-initial 下注樹(board 無關;canonical 與取樣器共用,pot 200 / stack 900)。
 fn river_tree_config() -> TreeConfig {
-    let bet_sizes = BetSizeOptions::try_from(("60%, e, a", "2.5x")).unwrap();
-    let donk_sizes = DonkSizeOptions::try_from("50%").unwrap();
+    // 對齊部署 river 子樹(ddls.rs `deep_turn_game`:bet "50%, a"、無 donk、pot 100)→ 消「訓練 river
+    // 賭注樹 ≠ 部署 river 賭注樹」結構性失配(2026-06-17 E0b 揪出:NN 原學的是另一個 river 賽局〔60%,e,a
+    // +donk〕的值,semi 解的是 50%,a/no-donk → 即使完美網路也對不上、且非尺度可修)。
+    let bet_sizes = BetSizeOptions::try_from(("50%, a", "2.5x")).unwrap();
     TreeConfig {
         initial_state: BoardState::River,
-        starting_pot: 200,
+        starting_pot: 100,
         effective_stack: 900,
         rake_rate: 0.0,
         rake_cap: 0.0,
@@ -38,11 +41,27 @@ fn river_tree_config() -> TreeConfig {
         turn_bet_sizes: [bet_sizes.clone(), bet_sizes.clone()],
         river_bet_sizes: [bet_sizes.clone(), bet_sizes.clone()],
         turn_donk_sizes: None,
-        river_donk_sizes: Some(donk_sizes),
+        river_donk_sizes: None,
         add_allin_threshold: 1.5,
         force_allin_threshold: 0.15,
         merging_threshold: 0.1,
     }
+}
+
+/// **varied-SPR 取樣**(`SLAB_VARSPR=1`):per-spot 隨機 effective_stack → SPR = stack/pot log-uniform
+/// ∈ [0.1, 10](pot 固定 = `starting_pot` = pot-norm 基底;no-limit scale-invariant → pot_frac/spr 皆比值,
+/// 只需掃 SPR 即覆蓋部署 turn-子博弈 river-root 的 pot/SPR 分佈)。修 E0b 揪出的 pot/SPR OOD
+/// (river-net 原只見固定 SPR=4.5 → 在 turn 子博弈變動 SPR 上 OOD → 邊界值 ~100× 爆掉)。
+fn varspr_tree_config(base: &TreeConfig, seed: u64, index: u64) -> TreeConfig {
+    let mut rng = SplitMix64::new(
+        seed ^ 0x5350_5256_5350_5256 ^ index.wrapping_mul(0x9E37_79B9_7F4A_7C15),
+    );
+    let r = rng.next_f32() as f64; // [0, 1)
+    let spr = 0.1 * (10.0f64 / 0.1).powf(r); // log-uniform SPR ∈ [0.1, 10]
+    let stack = (base.starting_pot as f64 * spr).round().clamp(20.0, 5000.0) as i32;
+    let mut tc = base.clone();
+    tc.effective_stack = stack;
+    tc
 }
 
 /// E2 canonical river spot(flop Td9d6h / turn Qc / river 2c)。
@@ -95,6 +114,11 @@ fn main() -> ExitCode {
         },
         None => None,
     };
+    // varied-SPR(`SLAB_VARSPR=1`):per-spot 隨機 SPR,修 pot/SPR OOD(E0b 發現)。預設關 → 行為不變。
+    let varspr = std::env::var("SLAB_VARSPR").map(|v| v != "0").unwrap_or(false);
+    if varspr {
+        println!("VARSPR on (per-spot SPR log-uniform [0.1,10], pot-norm 基底固定 {})", river_tree_config().starting_pot);
+    }
 
     let bin_path = format!("{out_prefix}.bin");
     let json_path = format!("{out_prefix}.json");
@@ -122,9 +146,18 @@ fn main() -> ExitCode {
             let pairs: Vec<TrainingPair> = (0..want as u64)
                 .into_par_iter()
                 .filter_map(|j| {
+                    let idx = index_base + j;
+                    // varspr 開 → per-spot 隨機 SPR 的 tc;關 → 用固定 tc(行為位元不變、舊資料可重現)。
+                    let local_tc;
+                    let tcr = if varspr {
+                        local_tc = varspr_tree_config(&tc, seed, idx);
+                        &local_tc
+                    } else {
+                        &tc
+                    };
                     let mut game = match &chart_ranges {
-                        Some(rs) => sample_river_game_seeded_indist(seed, index_base + j, &tc, rs)?,
-                        None => sample_river_game_seeded(seed, index_base + j, &tc)?,
+                        Some(rs) => sample_river_game_seeded_indist(seed, idx, tcr, rs)?,
+                        None => sample_river_game_seeded(seed, idx, tcr)?,
                     };
                     solve_for_export(&mut game, iters); // CPU solve / GPU(由 `gpu` feature 決定)
                     Some(extract_training_pair(&mut game))
