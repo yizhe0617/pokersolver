@@ -21,3 +21,7 @@ probe_*.json
 # preflop chart:原始 PDF(大型/受版權)+ 渲染 PNG / 偵測圖(可由 *.py 重建);保留 charts.json + *.py
 preflop_charts/*.pdf
 preflop_charts/*.png
+
+# 散落的編譯執行檔 / 除錯符號(非 target/ 下的暫存產物,如手動 rustc 的 test_*.exe;勿提交)
+*.exe
+*.pdb
