@@ -922,6 +922,109 @@ pub fn ddls_bootstrap_root_cfv(
     result
 }
 
+// ───────── ReBeL Phase 0 de-risk:on-distribution river 訓練資料 harvest ─────────
+// river-root 鎖定後 river 子樹**無**邊界(river 後無更多街)→ value pass(truncate off)永不呼叫 net;
+// harvest 用此 no-op 佔位(被呼叫即 bug)。
+struct HarvestNoNet;
+impl CfvNet for HarvestNoNet {
+    fn boundary_cfv(&self, _pbs: &[f32]) -> CfvOutput {
+        CfvOutput { cfv_oop: vec![0.0; NUM_COMBOS], cfv_ip: vec![0.0; NUM_COMBOS] }
+    }
+}
+
+/// per `private_cards[player]` 序 CFV → scatter 1326(÷pot;river 阻擋手歸 0),對齊 exporter 訓練標籤
+/// convention(river-initial 的 private_cards 本就無 river-阻擋手 → 1326 對應位 = 0)。
+fn scatter_cfv_river_blocked(cfv_ph: &[f32], cards: &[(Card, Card)], river: Card, pot: f32) -> Vec<f32> {
+    let mut out = vec![0.0f32; NUM_COMBOS];
+    for (h, &(a, b)) in cards.iter().enumerate() {
+        if a == river || b == river {
+            continue;
+        }
+        out[combo_index(HoleCards::new(a, b).expect("private_cards combo 必相異"))] = cfv_ph[h] / pot;
+    }
+    out
+}
+
+/// **ReBeL Phase 0 de-risk**:在**已精確解出**(`run_iterations` + `finalize`)的 turn-initial 賽局上,
+/// 枚舉每個 river-root 邊界,蒐集 on-distribution 訓練對 `(forward-reach PBS[2920], cfv_oop[1326]÷pot,
+/// cfv_ip[1326]÷pot)`。**forward reach = range × ∏σ̄_turn = 部署實際 belief 分佈**(取代 offline
+/// chart/random 取樣)→ 驗 ReBeL「訓練分佈 ≡ 部署分佈」是否修掉 IP reach-OOD 牆。
+/// CFV 由現有 [`ddls_avg_cfv_recursive`] **rooted 於該 river-root**(truncate off → 精確解 river 子樹)算,
+/// 復用已證 value pass、不另解、不碰 oracle。
+pub fn ddls_harvest_river_roots(game: &SlabGame) -> Vec<(Vec<f32>, Vec<f32>, Vec<f32>)> {
+    let d = game.eval_data();
+    let mut out = Vec::new();
+    let mut pool = vec![Scratch::default(); game.max_solve_depth + 1];
+    let r_oop = game.initial_weights[PLAYER_OOP as usize].clone();
+    let r_ip = game.initial_weights[PLAYER_IP as usize].clone();
+    harvest_walk(game, game.root_index, &r_oop, &r_ip, &d, &mut pool, &mut out);
+    out
+}
+
+/// [`ddls_harvest_river_roots`] 的內部遞迴:沿樹**前向**傳 reach(決策節點 acting × σ̄、對手不變;
+/// chance 不變;§M10),於每個 river-root 記錄 (PBS, 雙方 CFV)。
+#[allow(clippy::too_many_arguments)]
+fn harvest_walk(
+    game: &SlabGame,
+    node_idx: usize,
+    r_oop: &[f32],
+    r_ip: &[f32],
+    d: &EvalData,
+    pool: &mut [Scratch],
+    out: &mut Vec<(Vec<f32>, Vec<f32>, Vec<f32>)>,
+) {
+    let node = &game.node_arena[node_idx];
+    let on = DdlsConfig { truncate_at_turn: false, truncate_at_river: true };
+    if is_river_root_boundary(node, &on) {
+        let pbs = boundary_pbs_scattered(game, node, r_oop, r_ip, d);
+        let pot = river_root_pot(game, node);
+        let off = DdlsConfig { truncate_at_turn: false, truncate_at_river: false };
+        let no_net = HarvestNoNet;
+        let no = d.private_cards[PLAYER_OOP as usize].len();
+        let ni = d.private_cards[PLAYER_IP as usize].len();
+        // CFV rooted 於 river-root:player=OOP → hero 節點(cfreach=對手 IP reach);player=IP → 對手節點。
+        let mut cfv_oop = vec![0.0f32; no];
+        ddls_avg_cfv_recursive(
+            &mut cfv_oop, game, node_idx, PLAYER_OOP as usize, r_ip, r_oop, r_ip, d, &off, &no_net, pool,
+        );
+        let mut cfv_ip = vec![0.0f32; ni];
+        ddls_avg_cfv_recursive(
+            &mut cfv_ip, game, node_idx, PLAYER_IP as usize, r_oop, r_oop, r_ip, d, &off, &no_net, pool,
+        );
+        let river = node.river.expect("river-root river 已發");
+        let y_oop = scatter_cfv_river_blocked(&cfv_oop, &d.private_cards[PLAYER_OOP as usize], river, pot);
+        let y_ip = scatter_cfv_river_blocked(&cfv_ip, &d.private_cards[PLAYER_IP as usize], river, pot);
+        out.push((pbs, y_oop, y_ip));
+        return;
+    }
+    if node.is_terminal() {
+        return;
+    }
+    if node.is_chance() {
+        for c in node.children.clone() {
+            harvest_walk(game, c, r_oop, r_ip, d, pool, out);
+        }
+        return;
+    }
+    // 決策:acting player 的 reach × σ̄ 傳入子,對手 reach 不變(§M10 forward reach)。
+    let acting = node.player();
+    let na = node.num_actions;
+    let mut strat = Vec::new();
+    avg_strategy_local_into(&mut strat, node, na);
+    let r_acting = if acting == PLAYER_OOP as usize { r_oop } else { r_ip };
+    let nh = r_acting.len();
+    let children = node.children.clone();
+    for a in 0..na {
+        let child_acting: Vec<f32> = (0..nh).map(|h| r_acting[h] * strat[a * nh + h]).collect();
+        let (cro, cri): (&[f32], &[f32]) = if acting == PLAYER_OOP as usize {
+            (&child_acting, r_ip)
+        } else {
+            (r_oop, &child_acting)
+        };
+        harvest_walk(game, children.start + a, cro, cri, d, pool, out);
+    }
+}
+
 /// (B) TB-2 量測輔助:把所有 **turn 決策節點**(player 節點、`river.is_none()` ⇒ river-root 及其下不含)
 /// 標記為鎖定,mask = 累積策略 per-hand 有觸及(sum>0)的手。**不改 `node.strategy`**:重解時
 /// [`overwrite_locked_columns`] 讀累積的正規化(= 平均策略),恰為 DDLS 解出的 turn 平均策略 σ̄_ddls。
@@ -1792,6 +1895,93 @@ mod tests {
             "[E0b] 判讀(看 reach-weighted avg):S1 小(<~0.3)⇒ river-net 當 turn-label 邊界夠準 → 方案 B\
              (bootstrap,~3週)可行;S1 大 ⇒ 須方案 A(精確 oracle 標籤,~8–10週)。跨 net:好網路 S1 應更低"
         );
+    }
+
+    /// **ReBeL Phase 0 de-risk 資料生成**：抽 N 個隨機 turn 賽局（隨機 board × 真實 range 池 × 隨機 SPR）
+    /// → **精確解**（run_iterations+finalize）→ [`ddls_harvest_river_roots`] 收每個 river-root 的
+    /// **on-distribution**(forward reach = range×∏σ̄_turn) 訓練對 → 寫 exporter 格式 `.bin/.json`。
+    /// 訓此資料 + 跑 [`e0b_bootstrap_river_net_boundary_error`] 看 IP corr 是否轉正 = ReBeL 前提 go/no-go。
+    /// 環境變數：`SLAB_PHASE0_GAMES`(預設 150)、`SLAB_PHASE0_ITERS`(預設 500)。
+    #[ignore = "ReBeL Phase 0:設環境變數後 --ignored 生 data/river_train_ondist.{bin,json}"]
+    #[test]
+    fn phase0_harvest_ondist_river_data() {
+        use rayon::prelude::*;
+        use std::io::Write;
+        // SplitMix64（小、決定性、per-game 獨立種子 → 與緒序無關）
+        struct Sm(u64);
+        impl Sm {
+            fn next(&mut self) -> u64 {
+                self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                let mut z = self.0;
+                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                z ^ (z >> 31)
+            }
+            fn f(&mut self) -> f64 {
+                (self.next() >> 11) as f64 / (1u64 << 53) as f64
+            }
+        }
+        let n_games: usize =
+            std::env::var("SLAB_PHASE0_GAMES").ok().and_then(|s| s.parse().ok()).unwrap_or(150);
+        let iters: u32 =
+            std::env::var("SLAB_PHASE0_ITERS").ok().and_then(|s| s.parse().ok()).unwrap_or(500);
+        // 真實 range 池（風格近 deep_turn_spots；保 test 與訓練同分佈）
+        let ranges: &[(&str, &str)] = &[
+            ("QQ+,AKs,AQs,AJs,KQs", "KK+,AQs+,KQs,AKo,QQ"),
+            ("AA,KK,QQ,AKs,AKo,77", "QQ-99,AQs,AJs,KQs,JJ"),
+            ("99-77,T9s,JTs,AKs,QJs", "TT+,A9s+,98s,87s,AQo"),
+            ("AKs,AQs,KQs,AJs,KJs,QJs,JTs", "AA,KK,QQ,JJ,AKo,AQo"),
+            ("TT-88,AQs,AJs,KQs,A5s", "AA-JJ,AKs,AQs,AKo"),
+            ("A5s-A2s,KQo,QJs,JTs,T9s,98s", "AA,KK,AKs,AQs,KQs,JJ"),
+        ];
+        let all: Vec<(Vec<f32>, Vec<f32>, Vec<f32>)> = (0..n_games)
+            .into_par_iter()
+            .flat_map(|gi| {
+                let mut rng = Sm(0x5EED_u64
+                    .wrapping_add(gi as u64)
+                    .wrapping_mul(0x2545_F491_4F6C_DD1D));
+                // 隨機 4 張相異 board（flop3 + turn）
+                let mut b = [0u8; 4];
+                let mut k = 0;
+                while k < 4 {
+                    let c = (rng.next() % 52) as u8;
+                    if !b[..k].contains(&c) {
+                        b[k] = c;
+                        k += 1;
+                    }
+                }
+                let flop = [
+                    Card::from_index(b[0]).unwrap(),
+                    Card::from_index(b[1]).unwrap(),
+                    Card::from_index(b[2]).unwrap(),
+                ];
+                let turn = Card::from_index(b[3]).unwrap();
+                let (oop, ip) = ranges[(rng.next() as usize) % ranges.len()];
+                // 隨機 SPR：stack ∈ [50, 800]（pot=100 → SPR 0.5–8）
+                let stack = (50.0 + rng.f() * 750.0) as i32;
+                let mut g = deep_turn_game(oop, ip, flop, turn, stack);
+                g.run_iterations(iters);
+                g.finalize();
+                ddls_harvest_river_roots(&g)
+            })
+            .collect();
+        let n = all.len();
+        assert!(n > 0, "Phase0 harvest 須產 ≥1 樣本");
+        let out = "C:/pokersolver/pokersolver/solver-lab/data/river_train_ondist";
+        let f = std::fs::File::create(format!("{out}.bin")).expect("建 .bin");
+        let mut w = std::io::BufWriter::new(f);
+        for (x, yo, yi) in &all {
+            for v in x.iter().chain(yo).chain(yi) {
+                w.write_all(&v.to_le_bytes()).expect("寫 .bin");
+            }
+        }
+        w.flush().expect("flush");
+        let manifest = format!(
+            "{{\"dtype\":\"f32\",\"byte_order\":\"little_endian\",\"record_floats\":5572,\
+             \"num_samples\":{n},\"input_dim\":2920,\"output_dim\":1326,\"schema\":\"slab-nn-export/v1\"}}"
+        );
+        std::fs::write(format!("{out}.json"), manifest).expect("寫 .json");
+        eprintln!("[Phase0] {n} 個 on-dist river 樣本（{n_games} turn 賽局 × {iters} iters）→ {out}.bin");
     }
 
     /// 真 turn 樹掃 `is_river_root_boundary`:turn-root(prev=None)非邊界;每個邊界皆「決策 + prev=Chance +
