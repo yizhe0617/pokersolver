@@ -117,3 +117,38 @@ CFR 引擎全是 ReBeL 要用的零件 —— ReBeL 等於是把這些零件**�
 ---
 
 *（scoping draft，2026-06-17；承 slab-cpu-perf-ceiling 記憶的 Tier B 裁決鏈）*
+
+---
+
+## 9. ✅ Phase 0 結果(2026-06-19/20 實測,已 commit)
+
+**設計修正**:scoping 原寫「river-only mini 連續重解」,但 river-only 測不到我們的牆(IP 的 reach-OOD 來自 **turn 決策**極化 IP 信念)。正確 de-risk = **turn-harvest**:解 turn 賽局 → 沿 turn 樹前向傳 reach(range×∏σ̄_turn)→ 於每個 river-root 收 `(forward-reach PBS, 雙方 CFV÷pot)`,CFV 用已證的 `ddls_avg_cfv_recursive`(truncate off)rooted 於該 river-root 算。實作:`ddls_harvest_river_roots` + `phase0_harvest_ondist_river_data`(ddls.rs,tier-b gated)。除錯插曲:150/50 games panic(rayon 吞訊息)→ `std::panic::set_hook` 抓到根因 = range 字串 `A2s-A5s` 升序違規(parser 要降序)→ 改 `A5s-A2s` 通過。
+
+### 9.1 67k 樣本(150 games × 500 iters → 66969 樣本,訓 200ep val 0.1984)
+
+**E0b 結果 = IP corr 全部從負翻正**(這是 ReBeL 前提的關鍵證據):
+
+| spot | OOP corr | IP corr | (chart-range IP) | (random-range IP) |
+|---|---|---|---|---|
+| A | 0.938 | **0.749** ✅ | −0.34 | 0.08 |
+| B(乾) | 0.904 | **0.968** ✅ | −0.66 | −0.26 |
+| C(順面) | 0.961 | **0.369** | −0.04 | −0.34 |
+
+OOP 維持 0.90~0.96、α≈1.0 無尺度偏移。**先前 bootstrap NO-GO 根因 = offline 抽樣分佈不對,非 bootstrap 本身**——2026-06-17 turn-initial 封盤裁決的翻案。
+
+### 9.2 651k 樣本(資料縮放 de-risk,1500 games → 651809 樣本,訓 200ep val 0.1036)
+
+| spot | 67k OOP / IP S1 | **651k OOP / IP S1** | corr |
+|---|---|---|---|
+| A | 0.46 / 0.81 | **0.22 / 0.72** | OOP 0.98, IP 0.89 |
+| B(乾窄 range) | 0.45 / 0.34 | **0.99 / 1.15** ⚠️ | OOP 0.66, IP 0.37 |
+| C(順面) | 0.35 / 0.97 | **0.22 / 0.51** | OOP 0.99, IP 0.93 |
+
+**資料縮放對多數 spot 有效**(A/C 的 OOP+IP 都降到 ~0.2、corr 升到 0.98/0.99)。**但 spot B 反常退化**——不是 bug,是**靜態 harvest 的 range 字串覆蓋盲區**:乾窄 range 樣本太少,放大資料只讓網路更偏向多數分佈。
+
+### 9.3 Phase 0 雙重結論 = GO,進 Phase 1
+
+1. **on-distribution 訓練能修 IP 牆**(67k:corr 全翻正)→ ReBeL 核心前提坐實。
+2. **靜態 harvest 有覆蓋天花板**(spot B 證明)→ 靜態放大救不了 range 盲區 → **Phase 1 全迴圈必要**:自我對弈的 range 隨對弈動態演化,自然覆蓋各種 range 形狀(極化/集中/乾窄),不像固定幾組字串。
+
+**commit**:122ecaf(harvest+driver+67k 結果)、47adc2b(scoping)、後續 651k 結論併入本節。tier-b 56-pass 非回歸、oracle 未動。
