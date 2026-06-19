@@ -152,3 +152,12 @@ OOP 維持 0.90~0.96、α≈1.0 無尺度偏移。**先前 bootstrap NO-GO 根�
 2. **靜態 harvest 有覆蓋天花板**(spot B 證明)→ 靜態放大救不了 range 盲區 → **Phase 1 全迴圈必要**:自我對弈的 range 隨對弈動態演化,自然覆蓋各種 range 形狀(極化/集中/乾窄),不像固定幾組字串。
 
 **commit**:122ecaf(harvest+driver+67k 結果)、47adc2b(scoping)、後續 651k 結論併入本節。tier-b 56-pass 非回歸、oracle 未動。
+
+---
+
+## 10. 🔁 階段流向(2026-06-20 增)
+
+Phase 0 已實施完成(§9),GO 結論 = 「on-dist training 修 IP 牆、靜態 harvest 撞 range 牆 →
+進 Phase 1 全自我對弈迴圈」。本文件屬 Phase 0 範圍的**裁決記錄**,**不再擴寫**;
+Phase 1 動工細節與吞吐量基準移至 [ReBeL-Phase1-design.md](./ReBeL-Phase1-design.md)
+與 [ReBeL-Phase1-1a-plan.md](./ReBeL-Phase1-1a-plan.md)。
