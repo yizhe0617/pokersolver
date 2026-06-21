@@ -2013,4 +2013,110 @@ mod tests {
         let s = ddls_walk_eval(&game, &ZeroNet, &on, &r, &r);
         assert_eq!(s.river_boundaries, n, "走樹命中數({})應 == 掃描計數({n})", s.river_boundaries);
     }
+
+    // ───────── ReBeL Phase 1a:river-only self-play 骨架 + throughput 基準 ─────────
+
+    /// river-initial 子賽局(Phase 1 單街骨架用;對齊 exporter `river_tree_config`)。
+    /// bet "50%, a" / 2.5x、無 donk、pot 100、stack=stack。
+    fn river_initial_game(oop: &str, ip: &str, flop: [Card; 3], turn: Card, river: Card, stack: i32) -> SlabGame {
+        let card_config = CardConfig {
+            range: [oop.parse::<Range>().unwrap(), ip.parse::<Range>().unwrap()],
+            flop,
+            turn: Some(turn),
+            river: Some(river),
+        };
+        let river_bet = BetSizeOptions::try_from(("50%, a", "2.5x")).unwrap();
+        let config = TreeConfig {
+            initial_state: BoardState::River,
+            starting_pot: 100,
+            effective_stack: stack,
+            rake_rate: 0.0,
+            rake_cap: 0.0,
+            flop_bet_sizes: Default::default(),
+            turn_bet_sizes: Default::default(),
+            river_bet_sizes: [river_bet.clone(), river_bet.clone()],
+            turn_donk_sizes: None,
+            river_donk_sizes: None,
+            add_allin_threshold: 1.5,
+            force_allin_threshold: 0.15,
+            merging_threshold: 0.1,
+        };
+        SlabGame::new(card_config, ActionTree::new(config).unwrap()).unwrap()
+    }
+
+    /// **Phase 1a throughput 基準**:建 N 個 river-initial 子賽局(隨機 board × range 池 × SPR)
+    /// → 各 CFR 解 T 迭代 → finalize → 取根 CFV。量「每秒幾個 PBS-solve」= Phase 1 可行性的第一個數。
+    ///
+    /// 判讀(設計書 §4.1):
+    /// - ≥ 10 PBS/sec → throughput 可行,繼續 1b。
+    /// - 1–10 → 邊際,需評估降樹深 / 縮 range / GPU CFR。
+    /// - < 1 → 重新評估(可能慢到不切實際)。
+    ///
+    /// 環境變數:`SLAB_P1A_GAMES`(預設 100)、`SLAB_P1A_ITERS`(預設 500)。
+    #[ignore = "ReBeL Phase 1a:throughput 基準(每秒 PBS-solve)"]
+    #[test]
+    fn p1a_river_self_play_throughput() {
+        use rayon::prelude::*;
+        use std::time::Instant;
+        // SplitMix64(per-game 獨立種子 → rayon 緒序無關)
+        struct Sm(u64);
+        impl Sm {
+            fn next(&mut self) -> u64 {
+                self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                let mut z = self.0;
+                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                z ^ (z >> 31)
+            }
+            fn f(&mut self) -> f64 { (self.next() >> 11) as f64 / (1u64 << 53) as f64 }
+        }
+        let n_games: usize =
+            std::env::var("SLAB_P1A_GAMES").ok().and_then(|s| s.parse().ok()).unwrap_or(100);
+        let iters: u32 =
+            std::env::var("SLAB_P1A_ITERS").ok().and_then(|s| s.parse().ok()).unwrap_or(500);
+        let ranges: &[(&str, &str)] = &[
+            ("QQ+,AKs,AQs,AJs,KQs", "KK+,AQs+,KQs,AKo,QQ"),
+            ("AA,KK,QQ,AKs,AKo,77", "QQ-99,AQs,AJs,KQs,JJ"),
+            ("99-77,T9s,JTs,AKs,QJs", "TT+,A9s+,98s,87s,AQo"),
+            ("AKs,AQs,KQs,AJs,KJs,QJs,JTs", "AA,KK,QQ,JJ,AKo,AQo"),
+            ("TT-88,AQs,AJs,KQs,A5s", "AA-JJ,AKs,AQs,AKo"),
+            ("A5s-A2s,KQo,QJs,JTs,T9s,98s", "AA,KK,AKs,AQs,KQs,JJ"),
+        ];
+        let t0 = Instant::now();
+        let total_cfvs: usize = (0..n_games)
+            .into_par_iter()
+            .map(|gi| {
+                let mut rng = Sm(0x5EED_u64.wrapping_add(gi as u64).wrapping_mul(0x2545_F491_4F6C_DD1D));
+                // 隨機 5 張相異 board
+                let mut b = [0u8; 5];
+                let mut k = 0;
+                while k < 5 {
+                    let c = (rng.next() % 52) as u8;
+                    if !b[..k].contains(&c) { b[k] = c; k += 1; }
+                }
+                let flop = [
+                    Card::from_index(b[0]).unwrap(),
+                    Card::from_index(b[1]).unwrap(),
+                    Card::from_index(b[2]).unwrap(),
+                ];
+                let turn = Card::from_index(b[3]).unwrap();
+                let river = Card::from_index(b[4]).unwrap();
+                let (oop, ip) = ranges[(rng.next() as usize) % ranges.len()];
+                let stack = (50.0 + rng.f() * 750.0) as i32;
+                let mut g = river_initial_game(oop, ip, flop, turn, river, stack);
+                g.run_iterations(iters);
+                g.finalize();
+                let _ = g.expected_value_per_hand(0);
+                let _ = g.expected_value_per_hand(1);
+                1
+            })
+            .sum();
+        let elapsed = t0.elapsed().as_secs_f64();
+        let pbs_per_sec = total_cfvs as f64 / elapsed;
+        eprintln!(
+            "[P1a] {n_games} river 子賽局 × {iters} iters | {elapsed:.2}s | {pbs_per_sec:.1} PBS/s"
+        );
+        // 防退化斷言:必須產出 ≥1 個(流程通),throughput 數字供判讀(不在此 hard-assert 門檻)。
+        assert!(total_cfvs > 0, "P1a 須跑 ≥1 子賽局");
+    }
 }
