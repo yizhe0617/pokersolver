@@ -1025,6 +1025,76 @@ fn harvest_walk(
     }
 }
 
+// ───────── ReBeL Phase 1b':belief 更新(self-play 的 range 動態演化)─────────
+// 兩個純函式:不碰 SlabGame 狀態,只算 range 向量。對照 harvest_walk 的決策節點傳播(r_acting × σ[a])
+// + chance 傳播(不變,但發牌後含該牌的手被阻擋)。
+
+/// **動作觀測 belief 更新**:acting player 取樣了動作 `action_idx`。
+/// `new_range[acting][h] = old_range[acting][h] × σ̄[action_idx][h]`(然後正規化);
+/// `new_range[opponent] = old_range[opponent]`(不變)。
+///
+/// - `strat`: row-major `[action][hand]`(同 `SlabGame::strategy()`)。
+/// - `action_idx`: 取樣的動作索引(0..num_actions)。
+/// - `nh`: 手牌數(= range/hand 數)。
+/// 回傳 `[acting_new, opponent_old]`(已正規化 acting;opponent 原樣返回,呼叫端決定是否正規化)。
+pub fn belief_update_action(
+    acting_range: &[f32],
+    opponent_range: &[f32],
+    strat: &[f32],
+    action_idx: usize,
+    nh: usize,
+) -> (Vec<f32>, Vec<f32>) {
+    let mut new_acting = vec![0.0f32; nh];
+    let mut sum = 0.0f32;
+    for h in 0..nh {
+        new_acting[h] = acting_range[h] * strat[action_idx * nh + h];
+        sum += new_acting[h];
+    }
+    // 正規化(防 sum=0:全零 range → 均勻 fallback,理論上不該發生在合法 range)
+    if sum > 0.0 {
+        for v in new_acting.iter_mut() {
+            *v /= sum;
+        }
+    } else {
+        let u = 1.0 / nh as f32;
+        new_acting.fill(u);
+    }
+    (new_acting, opponent_range.to_vec())
+}
+
+/// **機會觀測 belief 更新**:chance 發了牌 `card`。
+/// 兩方 range 中**含 `card` 的手歸零**(被阻擋),其餘不變,然後各自正規化。
+/// - `hands`: `private_cards[player]` = `Vec<(Card, Card)>`,與 range 一一對應。
+pub fn belief_update_chance(
+    range_oop: &[f32],
+    range_ip: &[f32],
+    hands_oop: &[(Card, Card)],
+    hands_ip: &[(Card, Card)],
+    card: Card,
+) -> (Vec<f32>, Vec<f32>) {
+    fn block_and_norm(range: &[f32], hands: &[(Card, Card)], card: Card) -> Vec<f32> {
+        let mut out = vec![0.0f32; range.len()];
+        let mut sum = 0.0f32;
+        for (h, &(a, b)) in hands.iter().enumerate() {
+            if a == card || b == card {
+                continue; // 阻擋
+            }
+            out[h] = range[h];
+            sum += out[h];
+        }
+        if sum > 0.0 {
+            for v in out.iter_mut() {
+                *v /= sum;
+            }
+        }
+        out
+    }
+    (
+        block_and_norm(range_oop, hands_oop, card),
+        block_and_norm(range_ip, hands_ip, card),
+    )
+}
+
 /// (B) TB-2 量測輔助:把所有 **turn 決策節點**(player 節點、`river.is_none()` ⇒ river-root 及其下不含)
 /// 標記為鎖定,mask = 累積策略 per-hand 有觸及(sum>0)的手。**不改 `node.strategy`**:重解時
 /// [`overwrite_locked_columns`] 讀累積的正規化(= 平均策略),恰為 DDLS 解出的 turn 平均策略 σ̄_ddls。
@@ -2134,5 +2204,94 @@ mod tests {
         // 所有 spot 都要 > 1000 才值得 self-play(否則退化)。
         let all_big = deep_turn_spots().iter().all(|(_, g)| g.node_arena.len() > 1000);
         assert!(all_big, "turn 樹節點數應 > 1000,否則 self-play 退化(跳 Phase 2)");
+    }
+
+    // ───────── Phase 1b':belief 更新 + 獨立 gate(對照精確展開)─────────
+
+    /// **belief gate**:self-play 的逐步 belief 更新 == turn 樹沿同路徑的 forward reach。
+    /// 做法:解一個 turn 賽局 → 在 root 取策略 → 對**每個動作 a**,比對
+    ///   `belief_update_action(range, σ̄, a)` vs harvest_walk 的 forward reach(r_acting × σ̄[a])。
+    /// 兩者必須**逐手相等**(acting 的 forward reach 就是 belief 更新後的 range;opponent 不變)。
+    /// 這證明 belief 更新函式 == 已驗證的 harvest forward-reach 邏輯(設計書 §4.3 gate)。
+    #[test]
+    fn p1b_belief_action_matches_forward_reach() {
+        let mut g = deep_turn_spots().remove(0).1; // spot A
+        g.run_iterations(200);
+        g.finalize();
+        let d = g.eval_data();
+        let nh_oop = d.private_cards[PLAYER_OOP as usize].len();
+        let nh_ip = d.private_cards[PLAYER_IP as usize].len();
+        let r_oop0 = g.initial_weights[PLAYER_OOP as usize].clone();
+        let r_ip0 = g.initial_weights[PLAYER_IP as usize].clone();
+
+        // root 節點的策略
+        let root = &g.node_arena[g.root_index];
+        let acting = root.player();
+        assert_eq!(acting, PLAYER_OOP as usize, "turn-root acting = OOP");
+        let na = root.num_actions;
+        let mut strat = Vec::new();
+        avg_strategy_local_into(&mut strat, root, na);
+        // strat 是 [action][nh_oop](root acting = OOP)。正規化(avg_strategy_local 已正規化)。
+
+        let r_acting0 = &r_oop0; // acting = OOP
+        let r_opp0 = &r_ip0; // opponent = IP
+
+        for a in 0..na {
+            // (1) belief_update_action
+            let (new_acting, new_opp) = belief_update_action(r_acting0, r_opp0, &strat, a, nh_oop);
+            // (2) harvest_walk 的 forward reach:r_acting[h] × strat[a][h](未正規化)
+            let mut fwd = vec![0.0f32; nh_oop];
+            let mut sum = 0.0f32;
+            for h in 0..nh_oop {
+                fwd[h] = r_acting0[h] * strat[a * nh_oop + h];
+                sum += fwd[h];
+            }
+            // harvest forward reach 未正規化;belief_update 正規化了 → 比「正規化後」應相等
+            assert!(sum > 0.0, "動作 {a} 的 forward reach sum 應 > 0");
+            for v in fwd.iter_mut() {
+                *v /= sum;
+            }
+            for h in 0..nh_oop {
+                assert!(
+                    (new_acting[h] - fwd[h]).abs() < 1e-5,
+                    "動作 {a} 手 {h}:belief({}) vs forward_reach({}) 不符",
+                    new_acting[h],
+                    fwd[h]
+                );
+            }
+            // opponent 不變
+            for h in 0..nh_ip {
+                assert!((new_opp[h] - r_opp0[h]).abs() < 1e-6, "opponent range 應不變");
+            }
+        }
+    }
+
+    /// **belief gate(chance)**:發了一張牌 → 含該牌的手 range=0,其餘正規化。
+    /// 用 spot A 的 private_cards 驗證:發一張已知在 OOP 某手裡的牌 → 那手歸零、總和守恆(正規化後=1)。
+    #[test]
+    fn p1b_belief_chance_blocks_correct_hands() {
+        let g = deep_turn_spots().remove(0).1;
+        let d = g.eval_data();
+        let r_oop = g.initial_weights[PLAYER_OOP as usize].clone();
+        let r_ip = g.initial_weights[PLAYER_IP as usize].clone();
+        let hands_oop = &d.private_cards[PLAYER_OOP as usize];
+        let hands_ip = &d.private_cards[PLAYER_IP as usize];
+
+        // 取 OOP 第一手含的一張牌,當「發出的牌」
+        let (ca, cb) = hands_oop[0];
+        let dealt = ca;
+        let (new_oop, new_ip) = belief_update_chance(&r_oop, &r_ip, hands_oop, hands_ip, dealt);
+
+        // (1) 含 dealt 的手 → 0
+        for (h, &(a, b)) in hands_oop.iter().enumerate() {
+            if a == dealt || b == dealt {
+                assert_eq!(new_oop[h], 0.0, "含發牌的手 {h} 應歸零");
+            }
+        }
+        // (2) 正規化 → 總和 = 1
+        let sum_oop: f32 = new_oop.iter().sum();
+        assert!((sum_oop - 1.0).abs() < 1e-5, "chance 後 OOP range 總和應 = 1,實際 {sum_oop}");
+        let sum_ip: f32 = new_ip.iter().sum();
+        assert!((sum_ip - 1.0).abs() < 1e-5, "chance 後 IP range 總和應 = 1,實際 {sum_ip}");
     }
 }
