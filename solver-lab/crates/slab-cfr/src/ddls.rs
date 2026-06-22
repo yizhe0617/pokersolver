@@ -2294,4 +2294,38 @@ mod tests {
         let sum_ip: f32 = new_ip.iter().sum();
         assert!((sum_ip - 1.0).abs() < 1e-5, "chance 後 IP range 總和應 = 1,實際 {sum_ip}");
     }
+
+    /// **Phase 1c' 前置驗證**:覆寫 `initial_weights`(變形 range)後 re-solve 是否正常。
+    /// 若 panic 或數值異常 → 1c' 的「同子賽局 + range 演化 re-solve」路徑走不通,需重建 game。
+    #[test]
+    fn p1c_resolve_with_overwritten_weights() {
+        let mut g = deep_turn_spots().remove(0).1; // spot A
+        g.run_iterations(100);
+        g.finalize();
+
+        // 用 belief_update_action 造一個變形 range(取動作 0 → OOP range 極化)
+        let d = g.eval_data();
+        let nh_oop = d.private_cards[PLAYER_OOP as usize].len();
+        let r_oop0 = g.initial_weights[PLAYER_OOP as usize].clone();
+        let r_ip0 = g.initial_weights[PLAYER_IP as usize].clone();
+        let root = &g.node_arena[g.root_index];
+        let na = root.num_actions;
+        let mut strat = Vec::new();
+        avg_strategy_local_into(&mut strat, root, na);
+        let (deformed_oop, deformed_ip) = belief_update_action(&r_oop0, &r_ip0, &strat, 0, nh_oop);
+
+        // 覆寫 initial_weights + reset_for_resolve + re-solve
+        g.initial_weights[PLAYER_OOP as usize] = deformed_oop.clone();
+        g.initial_weights[PLAYER_IP as usize] = deformed_ip.clone();
+        g.locked_nodes.clear();
+        g.locked_hand_masks.clear();
+        g.reset_for_resolve().expect("reset_for_resolve 應成功");
+        g.run_iterations(100);
+        g.finalize();
+
+        // 驗證:re-solve 後根策略存在、可剝削度有限(非 NaN/inf)
+        let expl = g.compute_exploitability();
+        assert!(expl.is_finite() && expl >= 0.0, "re-solve 後可剝削度應有限 ≥0,實際 {expl}");
+        eprintln!("[P1c'] 覆寫 range re-solve:可剝削度 = {expl:.4}(有限 → 路徑可行)");
+    }
 }
