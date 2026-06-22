@@ -2104,6 +2104,10 @@ mod tests {
                 let (oop, ip) = ranges[(rng.next() as usize) % ranges.len()];
                 let stack = (50.0 + rng.f() * 750.0) as i32;
                 let mut g = river_initial_game(oop, ip, flop, turn, river, stack);
+                let nnodes = g.node_arena.len();
+                if gi == 0 {
+                    eprintln!("[P1a] game0 節點數 = {nnodes}（river 樹大小,判是否需截斷）");
+                }
                 g.run_iterations(iters);
                 g.finalize();
                 let _ = g.expected_value_per_hand(0);
@@ -2118,5 +2122,17 @@ mod tests {
         );
         // 防退化斷言:必須產出 ≥1 個(流程通),throughput 數字供判讀(不在此 hard-assert 門檻)。
         assert!(total_cfvs > 0, "P1a 須跑 ≥1 子賽局");
+    }
+
+    /// **Phase 1 v2 §6 go/no-go**:turn 樹節點數(self-play 是否有意義)。
+    /// river 樹 = 21 節點(太小、退化成 harvest);若 turn 樹也 < 1000 → 跳 Phase 2 flop 樹。
+    #[test]
+    fn p1a_prime_turn_tree_size() {
+        for (name, g) in deep_turn_spots() {
+            eprintln!("[P1a'] {name}: turn 樹節點數 = {}", g.node_arena.len());
+        }
+        // 所有 spot 都要 > 1000 才值得 self-play(否則退化)。
+        let all_big = deep_turn_spots().iter().all(|(_, g)| g.node_arena.len() > 1000);
+        assert!(all_big, "turn 樹節點數應 > 1000,否則 self-play 退化(跳 Phase 2)");
     }
 }
