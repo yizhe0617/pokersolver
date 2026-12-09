@@ -1,4 +1,4 @@
-# slab-cfr — 引擎核心(遊戲狀態 + DCFR+ 求解)
+﻿# slab-cfr — 引擎核心(遊戲狀態 + DCFR+ 求解)
 
 > 上層導覽:[../../codemap.md](../../codemap.md) | 計畫:[改造計畫/M1.md(C–H)](../../改造計畫/M1.md)、[M2.md](../../改造計畫/M2.md) | 設計:[Phase1-架構設計書.md §4](../../Phase1-架構設計書.md)
 > 狀態:✅ **M1-C/D/E/F/G 完成**(DCFR+ 全街求解:river / turn〔1 層 chance〕/ **flop〔2 層 chance〕**)+ ✅ **M2-B/C/D 完成**(bunching 接進 SlabGame,river-initial)+ ✅ **M2-B2 solve 路徑**(turn/flop-initial bunching:`bunching_num_turn/flop` + river 表同構 skip)+ ✅ **equity 係數表 + interpreter equity 讀回**(`bunching_coef_turn/flop` + `equity()`/`cache_normalized_weights`,**root**;完整可導覽見 M4)+ ✅ **M1-X1 配置重用**(scratch pool,flop 解 2.6×)+ ✅ **M1-X2 花色同構**(chance 只建代表花色子 + solver swap 還原;精確不改解、樹縮 ~13×)+ ✅ **M1-X3 rayon 平行**(chance fanout 平行;per-node 儲存改 `CellVec`〔UnsafeCell 內部可變〕→ solver 持 `&[SlabNode]` 共享;5 重 gate 77→22s ≈ 3.4×)+ ✅ **Phase D int16 壓縮儲存**(block-FP,選用模式,容量砍半)+ ✅ **M4-1~4 interpreter 全鏈**(導覽 `back_to_root`/`play`/`apply_history` + 任意節點 `expected_values`/`equity` + 同構導覽〔M4-3 非-bunching / M4-3b bunching〕+ int16 interpreter + chance-node EV)+ ✅ **M3 GPU 上傳抽取**(`gpu_export.rs`,`gpu` feature;GPU 全-CFR 後端見 [slab-equity-cuda.md](./slab-equity-cuda.md))。
@@ -6,9 +6,793 @@
 
 ---
 
+## 2026-11-23 solve_iteration_root_cfv
+
+### 架構
+
+`solve_iteration` 原本丟棄 `solve_recursive` 算出的根 CFV;現在由新的 `solve_iteration_root_cfv` 回傳兩玩家根 CFV(當前迭代策略、籌碼單位、player 1 在 player 0 更新後計算),`solve_iteration` 委派並丟棄,更新路徑不變。用途:[slab-nn-export](slab-nn-export.md) 的 `value_avg_probe`(A) 實驗(結果 NO-GO,正式標籤維持平均策略)。
+
+### 模塊
+
+- `solver.rs`:`SlabGame::solve_iteration_root_cfv`(新增)、`SlabGame::solve_iteration`(改委派)。
+
+## 2026-08-03 Stage10 terminal metadata K-tile retired (NO-GO)
+
+### 架構
+
+The temporary Stage10 terminal tile dispatch was removed after one fixed start208 B16/500 pair. Correctness/resource checks passed, but candidate core was slower (`22.1485315 s` versus `21.9929344 s`, `-0.707486764%` improvement), so the candidate is retired. No solver, FFI, ABI, or production kernel change remains.
+
+### 模塊
+
+- `src/gpu_export.rs`: existing upload/tile metadata remains unchanged.
+- Evidence: `../../data/stage10_terminal_meta_ktile_20260803/`; status is retired/no-go.
+
+## 2026-08-03 Stage9 lb2_10k_v1 run2000_r3 completed, aggregate NO-GO
+
+### Architecture
+
+No `slab-cfr` solver or kernel source changed. The existing persistent-wave
+caller produced the raw 10,000-record output under the locked Stage9 flags;
+the exporter-level aggregate gate remained authoritative.
+
+### Modules
+
+- `src/gpu_export.rs`: no code change and no new ABI or buffer path.
+- Raw finite, unreachable-zero, fractional, zero-sum, and index checks passed;
+  the exporter manifest is still `INCOMPLETE` because `batch_workloads=0`.
+- CPU parity remains `DIAGNOSTIC_ONLY`; evidence is
+  `../../data/stage9_lb2_10k_v1_20260803/run2000_r3/final-summary.json`.
+
+## 2026-08-03 Stage7 -> Stage9 formal256 zero-code lineage gate PASS
+
+### Architecture
+
+The existing `slab-cfr` GPU batch caller and persistent-wave path were reused
+unchanged. Only `SLAB_GPU_UP_NA3_FASTPATH=0` versus Stage9 `=1` differed; no
+solver, FFI, ABI, buffer, or synchronization code changed.
+
+### Modules
+
+- `src/gpu_export.rs`: baseline formal256 completed once; existing Stage9 raw
+  output was compared offline without a second GPU run.
+- All 256 identity records, X/Y, finite, unreachable-zero, and zero-sum gates
+  passed. CPU parity remains `DIAGNOSTIC_ONLY` at
+  `0.0020538307726383209`; no tolerance changed. Optimizer regression is
+  **PASS**; no 10k run.
+- Evidence: `../../data/formal_stage7_stage9_lineage_gate_20260803/`.
+
+## 2026-08-03 Record192 per-iteration entry-path state-divergence diagnostic
+
+### Architecture
+
+The diagnostic reused the existing CPU/GPU solver iteration and state
+download helpers for record192 checkpoints 1 through 500. Its entry path was
+`GpuRiverSolver::run_iteration`; formal256 uses
+`solve_gpu_weight_batch_blobs -> run_persistent_wave`. It did not alter solver
+behavior, FFI, ABI, synchronization, gates, or tolerances.
+
+### Modules
+
+- `slab-cfr`: the first internal regret hash difference appeared at checkpoint
+  1; the first mapped strategy difference appeared at checkpoint 2, flat index
+  1241, node 0, owner 0, action 1, hand 426.
+- Temporary visibility plumbing was removed after the single exit-0 run.
+  Status: **PER_ITERATION_ENTRY_PATH_STATE_DIVERGENCE_DIAGNOSTIC**; no
+  production feature was added and this is not formal batch parity.
+- r6 checkpoint-8 full-vector diagnostic `y_max_abs` was
+  `0.00010634759382810444`; raw `root_y` arrays were not retained, so no max
+  index can be independently recomputed. The canonical formal record192 gate
+  remains **NO-GO** at `0.0020538307726383209` at flat2178/IP canonical hand852.
+- Record192 dynamic shared is `19200 B = 24*800`; old `19320 B` is superseded
+  audit lineage, corrected in
+  `../../data/formal_record192_state_probe_r6_20260803/dynamic-shared-correction.json`.
+- Evidence: `../../data/formal_record192_state_probe_r6_20260803/aggregate-summary.md`.
+
+## 2026-08-03 Record192 state probe r6 identity ready
+
+### Architecture
+
+Only temporary test plumbing was added to expose the existing solver and
+discount helper to the retained record192 state probe. No production solver,
+FFI, ABI, gate, or tolerance behavior changed.
+
+### Modules
+
+- `slab-cfr`: temporary public visibility is retained until the next probe
+  instruction; no test or GPU kernel was run.
+- Status: **RECORD192_STATE_PROBE_PRE_RUN_IDENTITY_READY**.
+- Evidence: `../../data/formal_record192_state_probe_r6_identity/identity-summary.md`.
+
+## 2026-08-03 Record192 internal-state probe NO-GO
+
+### Architecture
+
+The temporary probe intended to compare CPU and GPU strategy/regret state at
+record192 by reusing existing solver and scratch interfaces. It stopped before
+solver construction at the resource gate: `140 regs/1 block-SM/grid70`, not
+the required `<=128 regs/2 blocks-SM/grid140`.
+
+### Modules
+
+- `slab-cfr`: temporary public plumbing was removed; no solver, FFI, ABI,
+  synchronization, gate, or tolerance behavior changed.
+- Status: **RECORD192_STATE_PROBE_NO_GO**; no first divergence is available.
+- Evidence: `../../data/formal_record192_state_divergence_probe_20260803/gate-summary.md`.
+
+## 2026-08-03 Stage9 formal parity root probe NO-GO
+
+### Architecture
+
+No CFR algorithm or CUDA caller changed. The formal matrix compared the locked
+Stage9 generic and NA3 paths on the same start96/start192 workloads, with CPU
+replay and existing topology closure retained as independent checks.
+
+### Modules
+
+- `slab-cfr`: A/B outputs stayed bit-exact and all four GPU invocations exited
+  0; CPU500 repeats also stayed bit-exact. The unchanged GPU-to-CPU Y gate is
+  **NO-GO** at `0.00020676851272583008` and `0.0020538307726383209`, classified
+  as shared reference divergence.
+- No strategy/regret download, 256/10k batch, or new solver run followed.
+- Evidence:
+  `../../data/formal_stage9_parity_root_probe_20260803/aggregate-summary.md`.
+
 ## 架構
 
+## 2026-08-03 Stage9 formal256 CLI pilot NO-GO
+
+### Architecture
+
+The actual batch CLI reached the CFR/GPU solve path and completed all 16 B16
+chunks. The formal parity gate failed, so no completed resume or 10k run was
+started and no speed claim is attached.
+
+### Modules
+
+- `slab-cfr`: raw diagnostics remain preserved; no code or solver retry was
+  performed.
+- Latest batch status: **PILOT_NO_GO**. Evidence:
+  `../../data/stage9_batch_cli_ready_20260803/pilot/formal256_20260803_082333/summary.md`.
+
+## 2026-08-03 Stage9 batch CLI ready
+
+### Architecture
+
+The correct release CLI and candidate cubin are ready for the existing batch
+caller. The safe parser check did not enter CFR or CUDA execution, so no speed
+result is attached to this status.
+
+### Modules
+
+- `slab-cfr`: no solver execution in the identity check.
+- Stage9 resource identity remains `126 regs/0 spill/2 blocks/grid140` with
+  canonical shared memory; pilot and 10k are still pending.
+- Latest batch status: **CLI_READY**.
+- Evidence: `../../data/stage9_batch_cli_ready_20260803/summary.md`.
+
+## 2026-08-03 Stage9 batch pilot identity gate
+
+### Architecture
+
+The locked binary/resource and no-solver preflight gates passed, but the
+supplied executable was a Rust test harness and did not enter the exporter or
+CFR batch caller. No GPU solve, checkpoint, or timing result was produced.
+
+### Modules
+
+- `slab-cfr`: no solver or kernel execution in this pilot attempt.
+- Stage9 formal A/B result remains the latest valid performance evidence;
+  this pilot is **NOT_RUN/NO-GO**, not a speed result.
+- Evidence: `../../data/stage9_batch_pilot_20260803/pilot_20260803_080813/`.
+
+## 2026-08-03 Stage9 formal start208 adaptive result
+
+### Architecture
+
+The existing GPU export/CFR caller and fixed-topology wave path were run with
+the locked NA3 A/B binaries in three independent pairs. No caller, FFI, buffer,
+ABI, or solver source changed during execution. The adaptive decision is based
+on paired core timing, not the embedded legacy probe threshold.
+
+### Modules
+
+- `src/gpu_export.rs`: existing timing/resource and fixed-topology boundaries
+  supplied the formal records; all six runs passed correctness and resource
+  gates.
+- A/B resources stayed `124/126 regs`, `0 spill/912 stack`, `2 blocks/SM`,
+  `grid140`, user shared `8752/19320/28072 B`, physical `29096 B`.
+- Paired core median improvement was `2.779701%`; Stage9 adaptive speed is
+  **GO**. B `126 regs` remains P2; embedded legacy formal-driver speed is
+  separately **NO_GO**.
+- Evidence: `../../data/formal_start208_stage9_up_na3_fastpath_20260803/formal_r3_20260803_072716/aggregate-summary.md`.
+
+## 2026-08-03 Stage9 na=3 CPU preflight
+
+### Architecture
+
+The static proxy follows the actual two-sided `rcfr_up_node` pass-player
+traversal: each decision node's `na` is multiplied by the corresponding hand
+count. It is not a weighted visit or runtime timing estimate. OOP/IP/combined
+proxy work is `8,380,768/8,380,768/16,761,536`, and the `na=3` proxy share is
+`51.018809%`. No `gpu_export`, buffer, FFI, or ABI code changed.
+
+### Modules
+
+- `src/gpu_export.rs`: no Stage9 production histogram code was added or kept.
+- `slab-equity-cuda` caller semantics: reference only; no CUDA build or GPU
+  execution.
+- Evidence: `../../data/formal_start208_stage9_na3_preflight_20260803/histogram.md`.
+
+## 2026-08-03 Stage9 r3 controlled GPU smoke
+
+### Architecture
+
+The existing `slab-cfr` GPU tests exercised both sides of the locked NA3 A/B
+build: the wide `M=1081` wave and the small `M<=256` fallback fixture. No FFI,
+ABI, buffer, or solver source changed during the run.
+
+### Modules
+
+- `src/gpu_export.rs`: wide exploitability and small strategy/regret smoke
+  passed on A/B; A/B shared resource remained equal except the known B `126`
+  register P2 exception.
+- `slab-nn-export`: fixed-topology X/Y test passed with X bit-exact and Y
+  `<=2e-4`.
+- Evidence: `../../data/formal_start208_stage9_up_na3_fastpath_20260803/smoke_r3_20260803_071723/summary.md`.
+
+## 2026-08-03 Stage9 up-sweep na=3 fast path pre-smoke
+
+### Architecture
+
+The existing `gpu_export`/FFI and GPU buffer layout are unchanged. Stage9 is
+limited to the CUDA up-sweep implementation and its compile/runtime identity;
+the CPU contract verifies NA3=0 fallback and NA3=1 source order without a
+kernel launch. The CUDA source guard independently defaults NA3 to 0, rejects
+invalid values, and requires NA2=1 for NA3=1.
+
+### Modules
+
+- `src/gpu_export.rs`: unchanged caller and resource contract; occupancy
+  diagnostic reports `2 blocks/SM`, `grid=140`, and shared
+  `8752/19320/28072 B` on both builds.
+- `slab-equity-cuda`: NA3 codegen is the sole algorithm selector difference;
+  Stage8 direct layout and Stage6 cache path are not present/enabled.
+- The preflight was `45.067497%` na=3 decision nodes and `51.018809%`
+  unweighted static proxy; prior incidents are superseded and excluded. The
+  r3 resource query remained `2 blocks/SM`, `0 spill`, and shared
+  `8752/19320/28072 B` on both builds.
+- Evidence: `../../data/formal_start208_stage9_up_na3_fastpath_20260803/aggregate-summary.md`.
+
+## 2026-08-03 Stage7 fresh lock restored
+
+### 架構
+
+Fresh native CUDA A/B smoke 重新鎖定 Stage7 UP_NA2=0/1；兩側只差該
+selector，Stage8 direct selector 已退休且不在 source/build contract 中。
+Executable SHA 差異由 metadata 造成，cubin/SASS 與歷史 Stage7 artifacts
+一致。
+
+### 模塊
+
+- `src/gpu_export.rs`：wide、XY、small、topology/board smoke 與 resource
+  helper 均通過；沒有啟動 formal speed 或大批 solve。
+- Evidence：`../../data/formal_start208_stage8_retirement_20260803/stage7-relock_20260803/gate-summary.md`。
+
+## 2026-08-03 Stage8 retirement
+
+### 架構
+
+Stage8 direct hand producer、GpuUploadData 欄位、resource metadata 與專屬
+descriptor contract 已移除；既有 static bucket rank/prefix、Stage7 up-sweep
+與前序 GPU data flow 保留。Stage8 adaptive formal 的 correctness/resource
+證據不刪除，速度狀態為 **NO-GO / neutral；retired**。
+
+### 模塊
+
+- `src/gpu_export.rs`：移除 direct hand vector、timing/memory fields 與
+  Stage8 專屬 descriptor assertions。
+- `slab-equity-cuda` upload path：回到 Stage7 rank-only layout，無新增
+  buffer/ABI。
+- Evidence: `../../data/formal_start208_stage8_direct_bucket_hand_20260803_adaptive_20260803_052340/aggregate-summary.md`。
+
+## 2026-08-03 Stage8 direct bucket-hand isolated adaptive formal
+
+### 架構
+
+鎖定的 r2-final A/B binary 已完成三組 sequential formal pair；六次 run
+的 correctness、resource、topology、board 全通過。pair-median core
+改善 `0.751143%`；另有 absolute-median-derived `0.866001%`，低於
+speed GO 的 `1.0%` 門檻，因此最新狀態為
+correctness/resource PASS、speed NO-GO/neutral，未啟動大批 solve。
+
+### 模塊
+
+- `src/gpu_export.rs`：formal X/Y、finite、unreachable-zero、zero-sum、
+  timing 與 resource evidence。
+- `slab-equity-cuda`：DIRECT=0/1 runtime lookup/fallback formal exercise。
+- Evidence：`../../data/formal_start208_stage8_direct_bucket_hand_20260803_adaptive_20260803_052340/aggregate-summary.md`。
+
+## 2026-08-03 Stage8 direct bucket-hand controlled GPU smoke
+
+### 架構
+
+鎖定的 r2-final A/B native CUDA binary 已完成受控 GPU smoke；DIRECT=0/1
+之外的 Stage5/Stage7 flags、topology 與 resource 相同。wide M>256、small
+M<=256 fallback、descriptor equality、terminal parity 與 zero-sum convergence
+皆通過；正式 start208 B16/500 未執行。
+
+### 模塊
+
+- `src/gpu_export.rs`：wide descriptor、small fallback、CPU/GPU parity、
+  terminal/convergence 與 occupancy smoke。
+- `slab-equity-cuda`：direct bucket-hand lookup 與既有 rank fallback 的
+  runtime exercise。
+- Evidence：`../../data/formal_start208_stage8_direct_bucket_hand_20260803_r2/smoke_20260803_051240/summary.md`。
+
+## 2026-08-03 Stage8 direct bucket-hand layout r2 P2 pre-smoke
+
+### 架構
+
+`slab-cfr` keeps the existing rank descriptor and producer equality while its
+CPU descriptor test checks direct hand indices against existing player hand
+counts across all pairs and empty/small-M cases. The r2 resource helper is 2
+blocks/SM on both sides, but 126 registers is recorded as a P2 exception, not
+Stage7 resource parity; no GPU smoke/formal run was made.
+
+### 模塊
+
+- `src/gpu_export.rs`：producer equality and direct hand-count CPU assertion。
+- `slab-equity-cuda` validator/FFI：CUDA bound and pointer-scope correction。
+- Evidence：[Stage8 r2 summary](../../data/formal_start208_stage8_direct_bucket_hand_20260803_r2/summary.md)。
+
+## 2026-08-03 Stage8 terminal direct bucket-hand layout (pre-review NO-GO)
+
+### 架構
+
+`slab-cfr` produces the optional `showdown_bucket_hand` companion descriptor
+from the existing CSR rank entries. It preserves rank consumers, offsets,
+cleanup, and the Stage4/6/7 paths; the current entry is evidence-only because
+the fresh persistent-wave build reports 126 registers versus the required
+<=124 gate。
+
+### 模塊
+
+- `src/gpu_export.rs`：host descriptor production, size accounting, upload
+  contract and CPU CSR equality test。
+- `slab-equity-cuda` FFI/CUDA modules: selector-gated pointer/length and device
+  validation/lookup contract。
+- Evidence：`data/formal_start208_stage8_direct_bucket_hand_20260803_prereview/`。
+
+## 2026-08-03 Stage7 up-sweep na==2 fast path
+
+### 架構
+
+The CFR export path keeps its existing `rcfr_up_node` caller chain and
+resource contract. Stage7 is a compile-time default-off specialization for
+two-action owner nodes only; its numeric operation order mirrors the original
+loop, while chance/terminal/locked/player-mapping and `na!=2` use the prior
+logic.
+
+### 模塊
+
+- `gpu_export.rs`: unchanged FFI/resource and formal timing surface; no new
+  ABI or buffer is required.
+- `river_cfr.cu`: contains the selector-gated two-action up-sweep branch and
+  leaves the existing `rcfr_upsweep_hand` and persistent-wave synchronization
+  intact.
+- Formal preflight: existing topology evidence has node/action totals but no
+  persisted action-arity histogram, so `na==2` prevalence is not quantified.
+- Reviewer P1 correction keeps the fast branch's original zero-init and
+  sig0-then-sig1 `ncfv` accumulation order; pre-P1 artifacts are excluded.
+- P1 r2 fresh baseline/candidate smoke passed the shared resource contract,
+  wide `M=1081`, and X/Y correctness including X bit-exact; no formal
+  production A/B was run. Evidence: `data/formal_start208_stage7_up_na2_fastpath_20260803/r2_p1/`.
+- P2 was a formatting-only nn-export assertion cleanup; fresh r3 resource,
+  wide, and X/Y smoke passed on both selectors. The subsequent three-pair
+  adaptive formal passed all six runtime gates with baseline SHA
+  `E7473DD2408A99B3216FC9A6785F28F0115ACC072E98D0244C8B6572FAF1CE93` and
+  candidate SHA
+  `4A7AAA091AD41F52AB32431EBF34BE5565075618B4E9D599864E4F83046BFADA`.
+  Median core improvement `2.890330642%` and median wall improvement
+  `2.093166787%` satisfy the adaptive speed GO rule; no large batch was run.
+  Evidence: `data/formal_start208_stage7_up_na2_fastpath_20260803_adaptive_20260803/`.
+
+## 2026-08-03 Stage6 cache static bucket offsets formal adaptive result
+
+### Architecture
+
+The CFR export path completed the Stage6 cache selector formal A/B run without
+changing the solver algorithm, FFI, buffers, dynamic shared layout, or
+numerical ordering. All three pairs used the existing Stage5 resource and
+topology contract.
+
+### Modules
+
+- `gpu_export.rs`: reports the unchanged static/dynamic/physical resource
+  fields and formal timing metrics.
+- `river_cfr.cu`: supplies the cached bucket-offset path under the strict
+  selector while preserving the Stage4 fused-off contract.
+- Formal result: three valid pairs passed X bit-exact, Y tolerance, finite,
+  unreachable-zero, zero-sum, topology, SHA, and resource gates. Core median
+  improvement was `0.251407%`; wall median improvement was `0.258210%`, with
+  pair spread crossing zero.
+- Evidence:
+  `data/formal_start208_stage6_cache_bucket_off_20260803_adaptive_20260803/`.
+
+## 2026-08-03 Stage6 r3 fused-off contract correction
+
+### 架構
+
+The CFR test/export harness follows the Stage5 dynamic-shared resource
+contract. Cache selector 1 is only paired with fused selector 0, and the
+existing M=1081 wide test remains the global-path correctness smoke.
+
+### 模塊
+
+- `gpu_export.rs`: reports active blocks, grid, static/dynamic/total shared
+  bytes through the existing occupancy helper.
+- R3 evidence:
+  `data/formal_start208_stage6_cache_bucket_off_20260803_r3/`.
+
+## 2026-08-03 Stage6 cache static bucket offsets
+
+### Architecture
+
+Stage6 does not change the CFR host/device interface or the numeric
+showdown algorithm. The existing static bucket descriptor remains the source
+of truth; CUDA only caches its per-pair offsets in the existing shared
+cardOff[53] array.
+
+### Modules
+
+- gpu_export: existing m <= u16::MAX contract proves the cached offset
+  span fits the existing signed shared slot.
+- river_cfr.cu: selector-gated cache load and lookup reuse after the
+  existing barrier; Stage4 fused code remains untouched.
+- Evidence: data/formal_start208_stage6_cache_bucket_off_20260803/.
+- R2 smoke evidence: data/formal_start208_stage6_cache_bucket_off_20260803_r2/;
+  both selectors passed descriptor, wide GPU, fixed-topology X/Y, finite,
+  zero-sum, and resource checks. Formal start208 production was not run.
+
+## 2026-08-03 Stage5 dynamic shared showdown production isolated GO
+
+### 架構
+
+Stage5 keeps the existing CFR algorithm and host/device interfaces. Only the
+strict dynamic-shared candidate changes the global scratch placement; runtime
+resource evidence distinguishes user bytes from the CUDA driver reserve.
+
+### 模塊
+
+- gpu_export: preserves the shared-memory contract and resource fields.
+- river_cfr: consumes the Stage5 global scratch layout without changing
+  numerical order, barriers, or formulas.
+- Evidence: data/formal_start208_stage5_dynamic_shared_20260803/.
+- Three valid pairs passed; median core improvement is 4.441197% and wall
+  improvement is 3.953693%.
+
+## 2026-08-02 Stage5 dynamic shared showdown (build/test only)
+
+### Architecture
+
+The GPU export layer keeps the existing Stage4 hero=1/fused=0 upload and
+workspace accounting. It re-exports the checked Stage5 dynamic-shared byte
+contract for host tests and formal resource metadata; no new host buffer or
+ABI is introduced by the default-off path.
+
+### Modules
+
+- `src/gpu_export.rs`: re-exports `dynamic_shared_showdown_bytes` and retains
+  the existing wave/profile resource structures.
+- `slab-equity-cuda`: owns the CUDA launch-time layout and byte helper.
+- Evidence target: `data/formal_start208_stage5_dynamic_shared_*_20260802/`.
+
+## 2026-08-02 Stage5 P1 dynamic shared preflight/resource correction (build/test only)
+
+### Architecture
+
+GPU memory estimation and diagnostic callers pass their real `sd_cap` to the
+CUDA occupancy helper. The typed result carries static/dynamic/total shared
+bytes, grid, active blocks, shared limit, and limiter mask without changing
+the solver algorithm.
+
+### Modules
+
+- `src/gpu_export.rs`: re-exports and consumes the corrected occupancy result;
+  event records preserve separate shared-memory fields.
+- Evidence target: `data/formal_start208_stage5_dynamic_shared_*_r2/`.
+
+## 2026-08-02 Stage4 fused card prefix isolated A/B runtime
+
+### Architecture
+
+The formal spot used the existing static hero/card-prefix upload and solve
+flow with event profiling off. Baseline and candidate produced matching X/Y
+bytes, topology, zero-sum metrics, and resource metadata; timing remains an
+isolated one-shot result rather than a production speed claim.
+
+### Modules
+
+- `src/gpu_export.rs`: runtime profile and workspace reporting remained
+  unchanged; no additional scratch was introduced.
+- Evidence: `data/formal_start208_stage4_fused_card_prefix_20260802/ab_run1-summary.md`.
+
+## 2026-08-02 Stage4 fused card prefix host mirror (build/test only)
+
+### Architecture
+
+The existing static bucket prefix host test now contains a small pure-host
+mirror for the old raw-fill-then-prefix operation and the fused direct-load
+operation. Both use the existing 52-bucket offsets and f64 accumulation; the
+test compares exact `to_bits()` output for empty buckets, ties, base offsets,
+and the final card boundary.
+
+### Modules
+
+- `src/gpu_export.rs`: focused numeric equivalence coverage only; no new
+  module, buffer, ABI, or runtime path.
+- Evidence: `data/formal_start208_stage4_fused_card_prefix_20260802/`.
+
+## 2026-08-02 Stage3 runtime attribution phase/whole/hero (three-run GO)
+
+### Architecture
+
+The phase profile captured waves 223..226 with event-weighted closure; global
+profiles captured the selected whole and hero-query components independently.
+Correctness gates remain separate from the existing production speed NO_GO.
+
+### Modules
+
+- Phase records retain mean/min/max shares, 140 blocks/buffers, and closure.
+- Global records retain total cycles, per-block span, calls, and selector name.
+- Evidence: data/formal_start208_stage3_runtime_attribution_20260802/.
+
+## 2026-08-02 Stage3 runtime attribution attempt (stopped at phase gate)
+
+### Architecture
+
+The requested phase-to-global runtime sequence is gated by compile identity,
+GPU preflight, and runtime configuration before formal probe execution. The
+phase attempt stopped at the launch-bound configuration gate.
+
+### Modules
+
+- No CUDA workload was accepted by the phase harness.
+- Whole and hero were not executed after the phase failure.
+- Incident evidence is under
+  data/formal_start208_stage3_runtime_attribution_20260802/phase/.
+
+## 2026-08-02 Stage3 profile attribution fresh build evidence (GPU not run)
+
+### Architecture
+
+Host-only phase and global profile tests cover the four-wave phase attribution
+and global component selector contracts while the three fresh nn-export
+harnesses are built independently.
+
+### Modules
+
+- Existing phase/global synthetic tests are recorded per profile target.
+- The runtime formal driver remains unexecuted in this build-only gate.
+- Evidence is linked from the project codemap under the three Stage3 profile
+  directories.
+
+## 2026-08-02 Stage3 r4 three-run aggregate
+
+### Architecture
+
+The host-side experiment records three A/B pairs with both execution orders.
+The candidate median is `25.6990641 s` core and `31.805 s` outer wall versus
+baseline `29.7004345 s` and `35.582 s`; spread is kept separate from the
+median comparison.
+
+### Modules
+
+- `src/gpu_export.rs` remains unchanged during runtime; its existing hero
+  bounds bytes and correctness metadata are read from each probe manifest.
+- Aggregate JSON, summaries, raw artifacts, and manifests are under the r4
+  experiment directory.
+
+## 2026-08-02 Stage3 r4 isolated A-B runtime
+
+### Architecture
+
+The host matched-probe evidence compares the existing Stage2 `1/1/0` path with
+hero bounds `1/1/1` without changing the host builder. Both runs passed the
+same X/topology/hash and Y tolerance gates; the candidate added the expected
+flat `u16` hero-bound bytes only.
+
+### Modules
+
+- `src/gpu_export.rs` evidence reports A host/device hero bytes `0/0` and B
+  `454344/454344` per player, with the existing static shared bytes unchanged.
+- The isolated timing result is `13.4724%` core and `10.6149%` wall improvement;
+  raw artifacts and no-rerun identity are under the r4 data directory.
+
+## 2026-08-02 Stage3 r3 rc995 root correction: empty pair segments
+
+### Architecture
+
+The host contract mirror follows the flat CSR rule used by CUDA: segment
+length `0` or `>=2` is accepted and length `1` is rejected. It covers both
+empty sides, each one-sided-empty case, malformed segments, nonempty
+sentinels, and six-value hero bounds. The production builder and flat layout
+are unchanged.
+
+### Modules
+
+- `src/gpu_export.rs`: extends the existing test module with the contract
+  mirror; no new test framework or production abstraction.
+- r2/r3 runtime incident artifacts are preserved; r4 build/check evidence is
+  under `data/formal_start208_stage3_hero_bounds_candidate_20260802_r4/`.
+- The r4 harness SHA is
+  `56003CE2287318ECE1BFBB528A5405E4E381825B7DE25AAB2F7E721CC8AEA301`; wide,
+  linear, empty-contract, and prefix host tests passed.
+
+## 2026-08-02 Stage3 isolated hero bounds A-B run1
+
+### Architecture
+
+The runtime isolation pairs the existing static card-bucket/prefix path with
+hero bounds disabled (`1/1/0`) before testing hero bounds enabled (`1/1/1`).
+The A run preserved X/topology/hash and Y tolerance gates and reported zero
+hero-bounds bytes. The B run stopped before solve output, so this experiment
+does not establish an isolated hero timing improvement.
+
+### Modules
+
+- `src/gpu_export.rs` remains the host descriptor owner; no code path was
+  changed for this runtime-only experiment.
+- Evidence is under `data/formal_start208_stage3_hero_bounds_20260802_r2/`,
+  with raw per-side artifacts and the correction-safe summary.
+
+## 2026-08-02 Stage3 incident correction: final bucket boundary
+
+### Architecture
+
+The existing wide static descriptor test now proves that the final pair's
+card51 boundary is the last offset (`1326*53-1`) and equals the rank length.
+It exercises the existing host builder without adding a test framework or
+changing solver behavior.
+
+### Modules
+
+- `src/gpu_export.rs`: minimal assertion added to
+  `static_showdown_bucket_descriptor_matches_csr`.
+- The CUDA validator correction is owned by `slab-equity-cuda`; no host/GPU
+  algorithm was changed.
+- Evidence lineage: `data/formal_start208_stage3_hero_bounds_candidate_20260802_r3/`.
+
+## 2026-08-02 Stage3 static hero bounds (GPU not run)
+
+### Architecture
+
+`SlabGame::extract_gpu_upload_data` creates hero bounds only when the compiled
+hero flag is enabled. The flat per-player vector is exactly six `u16` values
+per existing `term_strength_river` item; each pair's first/last CSR sentinels
+remain six zeroes. Values use `partition_point` over the opponent CSR and its
+static bucket rank slices, preserving the kernel's player/opponent/card mapping.
+The bounds vector is carried through the existing upload object and its memory
+lengths are copied into GPU timing/report metadata as L0/L1 host/device bytes.
+`GpuMemEstimate::hero_bounds` separately accounts for the new device bytes, so
+the existing terminal/other components are not double-counted. The production
+builder uses `partition_point`; the host equality test uses an independent
+linear first-`>=`/first-`>` reference for ties and empty buckets.
+
+For isolated-A benchmarking, the baseline is Stage2 static/prefix with hero
+bounds off (`1/1/0`). The earlier `0/0/0` build is retained as an overall
+baseline only and is not comparable as the Stage3 isolated-A baseline.
+
+### Modules
+
+- `src/gpu_export.rs`: CSR-aligned host construction and wide direct-scan test
+  covering empty buckets, ties, strict lower/upper bounds, two-card order,
+  sentinels, u16 range, and static-off empty data.
+- `slab-equity-cuda::GpuUploadData`: flat `hero_bounds` ownership; no new
+  offset array or abstraction.
+- Evidence: `data/formal_start208_stage3_hero_bounds_20260802/` plus r2
+  baseline/candidate fresh release build logs, harness fingerprints, and memory
+  accounting output in `data/formal_start208_stage3_hero_bounds_20260802_r2/`.
+
+### 2026-08-02 Stage2 static card-bucket prefix host gate (GPU not run)
+
+#### Architecture
+
+The host upload descriptor remains the Stage1 static card-bucket contract. The
+Stage2 host boundary is deliberately small: it compares direct bucket sums
+with an inclusive-prefix implementation for empty buckets, ties, strict
+below/above bounds, and two hero cards. It does not add a host array or alter
+the upload ABI. The wide descriptor fixture still requires `M>256` and checks
+CSR rank multiplicity, card membership, sorted bucket strengths, and offsets.
+
+#### Modules
+
+- `src/gpu_export.rs`: contains `static_bucket_prefix_math_matches_direct_scan` and the existing `static_showdown_bucket_descriptor_matches_csr` wide test.
+- `slab-equity-cuda::card_bucket_prefix_enabled`: exposes only compile-time capability state for the strict build matrix; no runtime GPU path is invoked by these tests.
+- Evidence: `data/formal_start208_stage2_prefix_20260802/` contains baseline prefix-0, static-only prefix-0, candidate prefix-1, rejection, release-check, and diff-check artifacts.
+
+### 2026-08-02 Stage2 sequential A/B run1
+
+#### Architecture
+
+The formal host validation accepted both one-pass runs: X and topology/hash
+identity remained exact, and Y was checked with the existing numeric tolerance
+instead of an unnecessary bit-exact requirement.
+
+#### Modules
+
+- `src/gpu_export.rs`: supplied the existing resource/correctness boundary used by the formal driver; no code path was changed for the experiment.
+- Evidence: `data/formal_start208_stage2_prefix_20260802/ab_run1-summary.md` records finite, unreachable-zero, zero-sum, Y tolerance, and timing results.
+
+### 2026-08-02 Stage2 gate correction (GPU not run)
+
+#### Architecture
+
+Only rustfmt-required formatting was applied to the wide descriptor assertion
+and direct-vs-prefix host test. The test logic and Stage2 algorithm remain
+unchanged; the remaining rustfmt report is confined to unrelated dirty hunks.
+
+#### Modules
+
+- `src/gpu_export.rs`: rerun `static_bucket_prefix_math_matches_direct_scan` and `static_showdown_bucket_descriptor_matches_csr`; both passed.
+- Evidence: `data/formal_start208_stage2_prefix_20260802/gate-correction/` records test output, scoped release check, and harness SHA recheck.
+
+### 2026-07-30 Stage1 static card buckets (GPU not run)
+
+#### 架構
+
+`SlabGame::extract_gpu_upload_data` keeps the existing per-player river strength CSR ordering. When `SLAB_GPU_STATIC_CARD_BUCKETS=1`, it emits 1326 pair records, each with 53 absolute `u32` offsets (`card0..card52/end`) and a `u16` rank list containing each original segment rank exactly twice, once for each private card. No sorting or hero-bound/prefix/scan rewrite is included. Default `0` leaves both vectors empty and leaves the upload and legacy CUDA path unchanged.
+
+#### 模塊
+
+- `src/gpu_export.rs`: builds descriptors using the existing `term_strength_river`, `term_strength_river_off`, and `private_cards`; validates offsets, sentinels, card membership, rank multiplicity/order, and `u16` bounds in `static_showdown_bucket_descriptor_matches_csr`.
+- `crates/slab-equity-cuda/src/{gpu_types.rs,river_cfr.rs}`: carries descriptor ownership through the existing upload/init ABI without adding a driver or `main.rs` path.
+- The descriptor test uses `wide_river_game()` and requires `max M>256`; static-off baseline asserts both descriptor vectors are empty. Formal parity keeps X/topology bit-exact and uses the existing numeric tolerance for Y; Y bit-exactness is not a gate.
+- Evidence: `data/formal_start208_static_buckets_20260730_r1/` records formal baseline/candidate harness paths and SHA-256, invalid fail-close, mode matrix, wide descriptor tests, scoped feature-gpu release check, and `git diff --check`. No GPU was run.
+
+## 2026-07-30 r3 start208 phase canary
+
+### 架構
+
+The existing event-aware profile wrapper supplied four phase records for waves `223..226` and weighted `[down, terminal, up, other]` by each device-event elapsed time. All records and aggregate used `140` blocks and `140` buffer blocks; terminal was the dominant phase/block-time proxy at `0.734492405`. No wall-time critical-path claim is made.
+
+### 模塊
+
+- `src/gpu_export.rs`: phase record validation, closure and independent event-weighted aggregate remained the acceptance boundary.
+- Evidence: `data/scratch_global_showdown_attribution_20260729/formal_start208_phase_attr_gpu_probe_20260730_r3/validation-summary-r3.json`, `.md`, `phase-amdahl-proxy.json`, and `device-event-profile-overhead.json`.
+
+## 2026-07-30 phase resource-gate correction
+
+### 架構
+
+The phase attribution host validator remains unchanged by the resource correction. Its synthetic four-wave test uses distinct event elapsed times and shares, validates waves `223..226`, `140` blocks/buffer, enabled state, closure, and the explicitly weighted aggregate. The r2 CUDA resource decision is recorded as `126/0/0`, final `SHARED=9800`, and equivalent to the prior `125` occupancy gate; no GPU was run.
+
+### 模塊
+
+- `src/gpu_export.rs`: mode matrix, four-wave bounds, finite share/closure validation, and event-weighted aggregate test.
+- `data/scratch_global_showdown_attribution_20260729/formal_start208_phase_attribution_candidate_20260730_r2/`: non-GPU test transcripts and resource-gate correction lineage; the original stop result remains untouched.
+
+## 2026-07-30 r3 P0 capture-direction correction
+
+### 架構
+
+The `slab-cfr` host profiler and weighted synthetic tests were not changed. The r2 source P0 was in CUDA `run_wave_impl`, where global/phase runtime flags were incorrectly compared for equality with capture-pointer presence. r3 preserves the host mode matrix, four-wave/140-block/closure checks, and the profiled C-entrypoint contract while allowing null normal-wave capture.
+
+### 模塊
+
+- `src/gpu_export.rs`: unchanged mode matrix, four-wave validation, and event-weighted aggregate tests.
+- `data/scratch_global_showdown_attribution_20260729/formal_start208_phase_attribution_candidate_20260730_r3/`: source-condition lineage and fresh non-GPU gate evidence.
+
+**M-B2c TB-1-flop (2026-07-22)**: `ddls::tests::tb1_flop_ddls_bit_identical_to_oracle_when_no_truncation` uses a local copy of the existing e3 flop fixture because `game.rs` test helpers are sibling-private. It runs oracle `run_iterations` versus DDLS `ZeroNet` with `truncate_at_turn=false` and `truncate_at_river=false`, then checks node/row shapes and all regret/strategy `to_bits()` values. Q2 recommends forward reach; Q4 starts with full-tree exploitability; Q5 preserves the existing single-net entry point. The dual-network production turn-splice is now implemented by `ddls_run_iterations_flop` and the recursive single/batch APIs.
+**M-B2c TB-2 foundation (2026-07-22)**: `ddls.rs` exposes `is_turn_root_boundary` and `turn_root_pbs`, plus turn-card-blocked canonical reach scatter, turn-root pot scaling, and local-hand CFV gather. These helpers are consumed by the dual-network recursive turn-splice path; focused tests independently verify fixed pot `160`, distinct OOP/IP sentinel mapping, and flop/turn/empty-river board slots.
+**M-B2c TB-4 PASS (2026-07-22)**: `SlabGame::new_ddls_flop_truncated` adds a DDLS-only builder cutoff; count/build share one turn-boundary predicate, retained boundaries have empty descendants, and full-tree solver/value/exploitability APIs fail fast via O(1) metadata, including direct `solve_iteration` entry. Direct predicate positive/negative coverage protects chance-first semantics. e3 measured `191,844 -> 156` nodes and `32,000,640 -> 10,500` bytes.
+**M-B2c TB-5 probe (2026-07-22)**: ignored `tb5_e3_truncated_onnx_profile_probe` loads Turn-Net through `OnnxCfvNet`, runs truncated e3 through `ddls_run_iterations_flop`, and obtains fixed-profile vectors through `ddls_bootstrap_root_cfv_flop`. It records batch calls/samples, finite values, root frequencies, and OOP/IP per-pot values; it is not a production metric/API or true exploitability/NashConv gate.
+**Sampler safety (2026-07-23)**: `SlabGame::set_initial_weights` validates every active turn/river suit-isomorphism swap in release builds and rejects non-orbit weights. The GPU batch scalar divisor is safe only as a positive scalar for strategy solving when the downloaded strategy is followed by CPU `set_initial_weights` and true-weight label recomputation; it is not a general per-slot `num_combinations` solution, and other uses must not claim safety.
+The same probe's one-batch diagnostic (49 samples per phase) records run/profile reach sum, nonzero, fractional, and positive ranges. At 5 iterations, run reach contains fractional values and profile reach is materially sparser/scaled, so it is a deployment-vs-training distribution diagnostic rather than a production correction.
+
 **職責**:引擎心臟 —— 把 slab-tree 的動作樹 + slab-core 的範圍/牌組成可解的**遊戲狀態**(`SlabGame`/`SlabNode`),並(M1-E)跑 **DCFR+** 迭代求 GTO。
+
+**GPU weight-batch export(2026-07-23)**:gpu_export.rs 的 run_gpu_wave_chunks 統一單筆與 batch 的 WDDM-safe 分塊 launch。SlabGame::solve_gpu_weight_batch_blobs 以同一個 immutable 遊戲結構複製多組 initial_weights，透過 P0 的 new_batched_spots 在同一 wave 解多個 slot，並逐 slot 下載 strategy blob。樹、私牌、終端表與 normalizer 取結構 slot；normalizer 對每個 slot 僅是正 scalar，只有在策略下載後由 CPU 以真實 reach `set_initial_weights` 重算 labels 時才可沿用此策略不變量。它不代表 CUDA per-slot `num_combinations` 已安全；其他直接取用 scalar 的用途仍拒絕宣稱安全。空 batch 回空結果；權重長度不符或 locked strategy 會拒絕，batch 固定 f32 scratch。
 
 **★ 核心架構決定:per-node storage(解 R5-H2 / R7-RUST-2)+ M1-X3 內部可變**
 - oracle 用全域 `Vec<u8>` + `*mut u8` raw pointer 管理 strategy/regret;本實作改為**每個 `SlabNode` 自帶 `strategy`/`regrets`/`cfvalues`**。
@@ -35,11 +819,23 @@ showdown 恆在 river(turn/flop 終端只會是 fold)。`EvalData` 持**全表**
 
 **資料流**:`SlabGame::new(card_config, tree_config)` → `init_hands`(範圍×board → private_cards/initial_weights)→ `hand_strength`(7 張 `slab_eval::Hand::evaluate` 升冪+哨兵)→ `check_card_config`(num_combinations/valid_indices/same_hand_index)→ **`isomorphism`(M1-X2,6 欄,建樹前)** → `build_node_arena`(走 ActionTree,chance 只建代表花色子)→ `allocate_memory`(per-node Vec resize)。求解(M1-E)在終端呼叫 `evaluate` → dispatch 到 slab-equity(M1-D);chance 分支經 `chance_sum_with_iso` 還原同構牌;bunching 啟用時(M2)`set_bunching_effect` 在 `new()` 後呼叫(只讀 hand_strength/private_cards、寫 bunching 欄)。
 
+**Tier B Phase 1.5b 量測資料流**:`p15_spot_b_fixed_policy_boundary_error_probe` 先精確解 spot B turn 樹取得固定平均策略與 `semi` CFV,再以同一策略讓各 ONNX 網路只替換 river-root 邊界,由 `WeightedBoundaryDiag` 以 root reach 權重輸出 S1、絕對 RMSE、真值標準差、尺度校正與相關性。這只屬測試探針,不改 DDLS 主路徑。
+
+**ONNX probe 路徑流**:ignored inference test 從 `SLAB_CFVNET_ONNX` 取路徑；絕對路徑或測試 CWD 下可讀的相對路徑直接使用，否則 `onnx_path_from_env` 由 `CARGO_MANIFEST_DIR/../..` 回退至 solver-lab 工作根，令 `data/<model>.onnx` 在 Cargo crate 工作目錄下仍可載入。
+
+**Tier B Phase 1c' 真實子賽局資料流**:`ddls.rs` 以平均策略和 acting range 取樣公開 action → `belief_update_action` 更新該方 reach → `SlabGame::new_from_history(card_config, ActionTree, history)` 從原 action tree 的 history subtree 建下一局 → `set_initial_weights` 驗證 reach 並重算 `num_combinations` → 再解與 harvest river-root PBS。`p1c_true_history_harvest` 是 ignored 批量入口，輪替 A 深樹、B 乾窄、C 連張、D 極化乾面的 deep turn pool；D 讓強 made hand 和低 suited bluff/draw 同時成為初始 reach。它接受 `SLAB_P1C_{GAMES,ITERS,STEPS,OUT}`，依實際 pool 長度選 spot，並將樣本寫為既有 `slab-nn-export/v1` `.bin/.json`；terminal、river chance 與 all-in 後沒有 river-root label 都結束該條 episode。正式 A/B/C/D 各 50 條、300-iter、最多三步 run 已產出 152,400 筆（3.163 GiB），record/manifest 一致。`root_bet_amount` 與 `root_prev_action` 讓 interpreter 回 root 後的 call/raise 仍承接既有下注帳；bunching 目前明確拒絕動態換 reach，避免靜默錯用舊表。
+
 **整合史(R7)**:porter 原稿在 slab-cfr 內違規對 slab-tree 私有 `ActionTreeNode` `impl trait`、假設不存在的 `root_node_internal()` → 改為「slab-tree 加公開 `NodeView`,slab-cfr 走訪改用之」。
 
 ---
 
 ## 模塊(`crates/slab-cfr/src/`)
+
+**M-B2c TB-1-flop**: `ddls::tests::tb1_flop_ddls_bit_identical_to_oracle_when_no_truncation` 是 `ddls.rs` 內的最小 e3 flop 基線，使用 oracle `run_iterations` 與 DDLS `ZeroNet`，明確關閉 turn/river truncation，驗證 node/row 形狀及所有 regrets/strategy 的 `to_bits()` 相等；正式 dual-network turn-splice 已由 `ddls_run_iterations_flop` 與 recursive single/batch APIs 接上。
+**M-B2c TB-2 foundation**: `is_turn_root_boundary`、`turn_root_pbs` 與 turn-specific gather/scatter helper 已加入 `ddls.rs`，並由 dual-network recursive turn-splice 使用；測試獨立驗證固定 pot `160`、OOP/IP 不同 sentinel 的 canonical/local mapping、flop/turn board one-hot、river slot zero 與 turn-blocked combos。
+**Sampler safety**: `game.rs::set_initial_weights` now owns active orbit validation and cache refresh; `slab-nn-export` uses `forward_sparse_fractional_v2_orbit` with deterministic compatible-hand pruning and a release `1e-5` target zero-sum gate. The prior v1 probe is retained as `INVALID_DO_NOT_TRAIN`.
+
+**GPU batch API 追加**:gpu_export.rs 現除單筆 solve_gpu_blob 與 progress 版本外，提供 solve_gpu_weight_batch_blobs；它是 slab-nn-export 的共同手牌宇宙 batch 後端，不改 CPU DCFR+ 路徑或既有單筆 GPU 解語意。scalar divisor 的安全邊界限定為「正 scalar、下載策略、CPU true-weight label recomputation」流程。
 
 | 檔案 | 公開 API | 說明 |
 |------|---------|------|
@@ -52,7 +848,13 @@ showdown 恆在 river(turn/flop 終端只會是 fold)。`EvalData` 持**全表**
 | **solver.rs** | **更新**:`DiscountParams`/`nlp4`、`regret_matching_into`/`normalized_strategy_into`(+`Scratch{cfv,strat,denom,acc}`/`tree_depth`,**M1-X1 配置重用**)、`EvalData`(+M2 bunching 欄 +**M1-X2 6 同構欄**)+`evaluate_terminal`(+`evaluate_terminal_bunching`)、`solve_recursive`(scratch pool 參數)、`SlabGame::solve_iteration`/`run_iterations`。**M1-X2**:`apply_swap`/`chance_iso`/`chance_sum_with_iso`(三個遞迴的 chance 分支收尾改用之:代表子 f64 加總 + 被消去牌 swap 還原,📌 solver.rs:198-219)。**M1-X3 rayon 平行**:`use rayon::prelude::*`;`solve_recursive`/`cfvalue_recursive` 簽名改 `&[SlabNode]` 共享(經 `CellVec::as_mut_slice` 內部可變寫入),三遞迴的 **chance 分支以 `frame.cfv.par_chunks_mut(num_hands)`+各 task 本地 scratch 平行**(不相交子樹,加總在 join 後序列);`solve_iteration`/`finalize`/`expected_value_per_hand` 改持 `&self.node_arena`。**評估/收尾(E1b)**:`normalized_strategy`、`best_cfv_recursive`、`cfvalue_recursive`、`SlabGame::{compute_exploitability, root_average_strategy, expected_value_per_hand, current_ev, finalize, solve, strategy_blob, load_strategy_blob, normalized_strategy_blob, load_translated_strategy_blob}` | **M1-E1 更新引擎**:`solve_recursive` 以 **arena index** 遍歷(terminal/chance/player/opponent 四分支)、**不持跨節點 `&mut`**;終端評估經 `EvalData`(不相交欄位借用)→`evaluate_terminal`→`slab_equity`。DCFR+ 非壓縮更新(cum_strategy·γ+σ;cum_regret·α\|β + cfv − node_cfv)。**快取友善重排(2026-06-15)**:三個遞迴(`solve_recursive` per-iter + `best_cfv_recursive` exploitability + `cfvalue_recursive` finalize)的 node-CFV reduction(玩家 Σ_a σ·cfv 點積、對手 Σ_a cfv 純和、best_cfv unlocked 的 max)由 h-outer/a-inner 改 **a-outer/h-inner + 切等長子片**(連續 streaming 取代 column-major stride)→ 實測 solve_recursive per-iter turn −10% / flop −7~14%(快取局部性,**非** SIMD);單一 result[h] 的 a 序不變(max 用 `if v>*r` 保嚴格比較、和/點積保左折序)+ Rust 不融 FMA → **逐位元等價**(全 oracle gate 通過)。best_cfv 鎖定節點的 per-hand 交錯 sum/max 分支保留不動(非熱路徑)。**顯式 SIMD(Spike B,2026-06-15)**:`solve_recursive` 兩個逐迭代熱 reduction(玩家 MAC + 對手和)改呼叫 [`crate::simd`](#) `node_cfv_mac`/`node_cfv_sum`(AVX-512 內聯 kernel 繞別名牆、沿 hand 維度、mul+add 非 FMA → 逐位元等價)→ per-iter −1~3%(turn 3.59→3.48 / flop 988→962 ms);餘三 reduction(best_cfv max+和、cfvalue 點積+和)仍純量(非 per-iter)。增益小因 reduction 記憶體受限;詳見 simd.rs 列與 README 2026-06-15 條目。**M1-E1b 評估/收尾**:`best_cfv_recursive`(player 取 element-wise max、opponent 用**平均策略** `normalized_strategy`,唯讀 arena)→ `compute_exploitability` =(mes₀+mes₁)/2;`cfvalue_recursive`(player 用平均策略 fma、可 `save` 回 cfvalues)→ `current_ev`/`finalize`;`solve` = 早停主迴圈(每 10 迭代重算 exploitability → finalize)。**R7-ALGO-5**:最終解=平均策略(`normalized_strategy(strategy)`,**非** `regret_matching`)。測試:4 單元(nlp4/DiscountParams/regret_matching/normalized_strategy 手算)+ 整合(smoke 30 迭代、exploitability 收斂 300 迭代 151.8→0.07、finalize 填 cfvalues、root 策略為分佈、**E2 對 oracle 逐位元一致**)。**Phase D 壓縮分派**:`EvalData.compression` 旗標;`regret_matching_compressed_into`/`normalized_strategy_compressed_into`(讀 i16/u16,scale 在正規化抵銷)/`avg_strategy_into`(dispatch);player 節點壓縮 DCFR+ 更新(decode→更新→encode_unsigned/signed 回 `*_c` + set_scale,📌 oracle solver.rs:255-299);opponent/best_cfv/cfvalue/finalize 全路徑分派;`root_average_strategy` 壓縮分派。f32 路徑(`else` 分支)結構不變 → 逐位元 gate 保留。**M4 interpreter 導覽 API**(solver.rs):`back_to_root`/`play`/`history`/`apply_history`/`is_terminal_node`/`is_chance_node`/`current_player`/`available_actions`/`current_board`/`current_node_idx`/`total_bet_amount`/`strategy`/`expected_values`/`expected_values_detail`(任意導覽節點逐手 EV;同構導覽 `apply_interp_swap`/`assign_zero_weights`;int16 + chance-node EV 全鏈)。**解庫 blob(非壓縮)**:`strategy_blob`/`load_strategy_blob`(全決策節點累積策略 raw flat ⇄ 注回,node_arena 序)、`normalized_strategy_blob`(同佈局但**正規化機率** ∈[0,1],int16 壓縮存用)、`load_translated_strategy_blob(src,π)`(非-canonical flop 花色置換查表:逐決策節點以 `π[player]` 重排手維度 `dst[a][h]=src[a][π[h]]`;river-initial 樹逐節點對應 → 適用)。 |
 | **gpu_export.rs**(`gpu` feature) | `SlabGame::extract_gpu_upload_data() -> GpuUploadData` + **`SlabGame::solve_gpu_blob(iters,fp16)` / `solve_gpu_blob_with_progress(iters,fp16,cb)`**(解庫/serve GPU 求解:wave 校準迭代 → 累積策略 blob = `strategy_blob` 佈局;**自適應分塊 launch ~0.1s/塊 + 塊間讓渡 sleep 15ms + 首塊 1 迭代** = WDDM 防整機/網頁凍結〔讓渡給桌面合成器〕+ TDR 安全 + 逐塊進度回呼;分塊與單 launch 數學等價〔裝置狀態跨 launch 保留、折扣表絕對迭代序切片、讓渡不參與計算〕;有鎖自動上傳鎖定表)+ **`estimate_gpu_mem(fp16,bunching) -> GpuMemEstimate`**(SlabGame 版 GPU VRAM 精確加總,對齊 slab_river_init 配置公式、不跑 extract;為 slab-cli 分析式預估〔gpu_estimate.rs〕的交叉驗證 oracle)+ re-export `cuda_mem_info`/`wave_occupancy`/`GpuNode`(slab-cli 不直接依賴 slab-equity-cuda)(SoA 抽取:節點/手數/strength/per-board 終端表 by (turn,river)-pair/花色同構 iso 表/**M2 bunching transposed arena〔Part 1 compact valid-set + Part 2 int16 + per-arena scale,`build_block_compact`+`quantize`〕 + by-hand strength CSR-by-pair + bunching_num_combinations**)+ 全部 GPU gate(`s1`–`s8` river / `p1` wave / `p2a-i` turn+iso / `p3a-c` flop / `p4`·`p4b1` 速度 / **`b2_wide_river_*`·`b2_wide_bench` 大sol** / `lib_*` 解庫 P0+flop-lib 探針〔含 D `lib_flop_bunching_phase_breakdown` K-block on/off、**`lib_flop_bunching_convergence_curve` 收斂曲線:100 迭代達 0.36% pot、200 達 0.10% → 建庫勿過度迭代(2.5-10× build 槓桿)**、**`lib_flop_arena_int16_quantize_check` int16 量化端到端驗〔1 家 scale=1 bit-identical / 2-3 家 scale>1〕、`lib_flop_buffer_breakdown` 寬範圍記憶體投影〔arena compact+int16 220MB、SB vs BB 80% 15.2GB fit〕、`lib_flop_scratch_value_distribution` Part 3 量 cfreach/cfv 分布〔~20 數量級 → fp16〕、`lib_flop_fp16_scratch_converges` Part 3 主 gate〔深樹 f32 vs fp16:EV Δ6e-5、同收斂平台〕**〕) | **M3 GPU 全-CFR 的 Rust 端**:把 SlabGame 攤平成 GPU 上傳格式(餵 `slab-equity-cuda::GpuRiverSolver`),並含所有 GPU 正確性/速度 gate。**純 Rust 抽取、不改 CPU 引擎**;GPU kernel/規格見 [slab-equity-cuda.md](./slab-equity-cuda.md)。 |
 | **gpu_dense_terminal.rs**(`gpu` feature) | `SlabGame::build_bunching_arena_transposed(player,turn,river) -> Vec<f32>`(transposed `arena_t[v*H+h]`,被阻擋英雄手整列 0)+ gate `m1_bunching_transposed_arena_matches_cpu`(transposed matvec 對 CPU `evaluate_*_bunching`:showdown bit-exact / fold ~1e-7)+ `m1b_gpu_dense_terminal_matches_cpu`(GPU kernel `dense_terminal_eval`:f64-acc ~1e-7、f32-acc 3.27e-5)+ **`m2_gpu_river_bunching_converges_to_cpu`**(GPU bunching wave 收斂到 CPU m2d Nash expl 0.0022526/EV ∓6.911649)+ **Step 3 gate `m2_step3_bunching_chance_factor_values`**(cf=base−dead:turn 42/flop 43/42)+ **`p3d_turn_bunching_converges_to_cpu`**(turn-initial EV ∓7.003312)+ **`p3e_flop_bunching_converges_to_cpu`**(flop-initial EV ∓0.55515 vs ∓0.555152 Δ2.5e-6,三板態 fold + showdown + 2 層 chance 全覆蓋)+ **`d_kblock_bit_identical_to_per_terminal`**(D register-block:同 spot K-block on〔phases=7〕vs off〔15〕下載 strategy/regrets **逐位元相同 = 0 diff/2.5M 值** → 比收斂容差強的鐵證)+ **`p3f_flop_2fold_bunching_int16_scale_converges`**(寬範圍 Part 2 int16 **scale≠1** 數值驗:2 家蓋牌 arena max>32767 → scale≈1.42-1.49 → GPU int16 解 → CPU f32 全精度 BR expl=0.0024、零和、非退化 → 量化精度足;1 家 scale=1 路徑已由 m2/p3d/p3e 位元等同證機制正確)+ **`p3g_flop_2fold_int16_arena_fp16_scratch_converges`**(寬範圍 Part 3 × Part 2 交互:int16 arena × fp16 scratch 疊加 → f32 expl 0.0024 vs fp16 0.0046、EV 同、非退化 → 兩有損格式不破壞性疊加)+ helper `gpu_wave_strat_regrets(game,iters,phases)`/`gpu_wave_solve_stats_opt(.,fp16)`/`flop_bunching_game_2fold`;皆 #[ignore] release | **M1+M2 dense 終端**(thread-per-row-transposed,取代 incl-excl):**M1 = transposed arena 佈局 silent-error 防線**(bunching = dense H×V matvec、W=arena 權重、無 incl-excl 形式)。**M2 Step 1 = river GPU bunching、Step 3 = flop-initial 全解**(turn/flop-fold + 2 層 chance + cf−dead;kernel/上傳在 [slab-equity-cuda.md](./slab-equity-cuda.md))+ 共用 `turn/flop_cfg_tree`/`gpu_wave_solve_stats`/`*_game_nobunch`(非退化參考)。**純讀、不改 CPU 引擎**。 |
-| **ddls.rs**(`tier-b` feature)🧠 | **邊界機制**:`DdlsConfig{truncate_at_turn,truncate_at_river}`;**主路徑 option (b) river-root 截斷**:`is_river_root_boundary`(river-root 決策節點;終端排除自動處理 H4 all-in)/`river_root_pbs`(5 牌 `Street::River`、acting_position 鏡像 exporter)/`cfvnet_river_boundary`(NN→×pot 籌碼單位);參考 option (a) chance-node 版 `is_truncation_boundary`/`boundary_pbs`/`cfvnet_boundary` 保留未採;`ddls_walk_eval`+`DdlsWalkStats`(mock-net 走樹證截斷不變量)。**M-B2 核心 `ddls_recursive` + driver `ddls_run_iterations`**(2026-06-17):與 `solve_recursive` 並存的完整自我遞迴 DCFR+,**鏡像 oracle 非鎖非壓縮路徑**、**序列 chance**(`chance_sum_with_iso` 固定序 → 與平行逐位元同)、river-root 以 `ddls_river_root_splice`(forward reach `scatter_reach_river_blocked`→1326→NN→gather)取代 river 子樹;**共用 oracle pub(crate) 無遞迴輔助**(`evaluate_terminal`/`regret_matching_into`/`chance_sum_with_iso`/`Scratch`/`SlabGame::eval_data`/`simd::node_cfv_*`)。**§M10 reach 定案**:NN reach = 雙方 forward reach(range×∏σ、未正規化、river 阻擋歸 0);**乘策略傳播(②b 已落地)**:決策節點 acting player(`node.player()`)reach × 純 σ[a]、對手原樣、chance/單動作不變(hero regret-matching 上移到子遞迴前、opponent 於 cfreach 乘入前快照純 σ → 與 oracle 逐位元不衝突)。**④ onnx 接線**(`inference` feature = tier-b + slab-nn/inference):smoke test 真 `OnnxCfvNet` 接 river DDLS 邊界。**⑤ TB-2 權威量測 `ddls_tb2_locked_resolve_exploitability`**(使用者裁決「對精確解的可剝削度」、否決 in-arena M11 量):`ddls_run_iterations`(NN)→ `lock_turn_decision_nodes`(鎖 turn 決策節點到 σ̄_ddls,**不改 strategy** 靠 `overwrite_locked_columns` 讀累積正規化;復用既有 locked-solve、零動 oracle)→ `reset_for_resolve` → `run_iterations`(精確重解 river)→ 全樹 `compute_exploitability`。`#[cfg(feature="tier-b")]` 隔離 → **default 不編 → 44-pass 逐位元非回歸**。**測試**:**TB-1** `tb1_ddls_bit_identical_to_oracle_when_no_truncation`(截斷關 → 32 迭代全節點 **逐位元 == `run_iterations`**)+ **TB-B2 探針** `tb_b2_forward_reach_multiplied_at_river_boundary`(證 ×σ 乘入)+ **lock gate** `tb_b2_lock_turn_nodes_applies`(ZeroNet,證鎖定生效、防假 GO)+ **不對稱 range 回歸** `tb1_asym_ranges_ddls_bit_identical_to_oracle`(OOP=6/IP=多手,無截斷 ddls 逐位元==oracle;防 opponent 分支 num_hands/row_size 混用)+ `#[ignore]` `tb_b2_onnx_net_runs_through_ddls` / `tb_b2_locked_resolve_exploitability`(需 NN checkpoint)+ 7 邊界/走樹 = **tier-b 55-pass**;heavy oracle gate 20-pass。**agent-team 審查(wf_7a66ac9e)修 1 CRITICAL(opponent forward-reach `row_size` 越界)+ 4 守門。⚡ ONNX 批次化已落地**:chance 分支收集 river chance 所有 river-root 邊界子 PBS → 一次 `CfvNet::boundary_cfv_batch`(共用 helper `boundary_pbs_scattered`/`gather_boundary_cfv_into`/`river_root_pot`)→ NN 呼叫每 chance 節點 ~44→1;**TB-2 逐位元等價(expl 0.0014/L1 0.42326)、~7.3× 加速(183→25s)**。**TB-2 結果**(tiny_turn_game/cfvnet_1m rmse 0.68):expl_ddls=0.0014(0.001% pot)≤2% → **GO**;root-strat L1=0.42(策略異卻近不可剝削)→ turn 均衡流形平坦、exploitability 才是判準;**必要非充分**(單淺樹+OOD range,定論需多 spot+深樹+TB-4)。**絕不改 locked oracle**(ddls_recursive 不呼叫 solve_recursive;helper 僅升可見性;TB-2 量測全寫 ddls.rs)。 |
+| **ddls.rs**(`tier-b` feature)🧠 | **邊界機制**:`DdlsConfig{truncate_at_turn,truncate_at_river}`;**主路徑 option (b) river-root 截斷**:`is_river_root_boundary`(river-root 決策節點;終端排除自動處理 H4 all-in)/`river_root_pbs`(5 牌 `Street::River`、acting_position 鏡像 exporter)/`turn_root_pbs`(4 牌 `Street::Turn`)/`cfvnet_river_boundary`(NN→×pot 籌碼單位);`ddls_walk_eval`+`DdlsWalkStats`(mock-net 走樹證截斷不變量)。(2026-12 已移除未採用的 option (a) `is_truncation_boundary`/`boundary_pbs`/`cfvnet_boundary` 死碼。) **M-B2 核心 `ddls_recursive` + driver `ddls_run_iterations`**(2026-06-17):與 `solve_recursive` 並存的完整自我遞迴 DCFR+,**鏡像 oracle 非鎖非壓縮路徑**、**序列 chance**(`chance_sum_with_iso` 固定序 → 與平行逐位元同)、river-root 以 `ddls_river_root_splice`(forward reach `scatter_reach_river_blocked`→1326→NN→gather)取代 river 子樹;**共用 oracle pub(crate) 無遞迴輔助**(`evaluate_terminal`/`regret_matching_into`/`chance_sum_with_iso`/`Scratch`/`SlabGame::eval_data`/`simd::node_cfv_*`)。**§M10 reach 定案**:NN reach = 雙方 forward reach(range×∏σ、未正規化、river 阻擋歸 0);**乘策略傳播(②b 已落地)**:決策節點 acting player(`node.player()`)reach × 純 σ[a]、對手原樣、chance/單動作不變(hero regret-matching 上移到子遞迴前、opponent 於 cfreach 乘入前快照純 σ → 與 oracle 逐位元不衝突)。**④ onnx 接線**(`inference` feature = tier-b + slab-nn/inference):smoke test 真 `OnnxCfvNet` 接 river DDLS 邊界。**⑤ TB-2 權威量測 `ddls_tb2_locked_resolve_exploitability`**(使用者裁決「對精確解的可剝削度」、否決 in-arena M11 量):`ddls_run_iterations`(NN)→ `lock_turn_decision_nodes`(鎖 turn 決策節點到 σ̄_ddls,**不改 strategy** 靠 `overwrite_locked_columns` 讀累積正規化;復用既有 locked-solve、零動 oracle)→ `reset_for_resolve` → `run_iterations`(精確重解 river)→ 全樹 `compute_exploitability`。**Phase 1.5 spot B 根因探針**:`p15_spot_b_dedicated_harvest`(ignored)固定乾窄 spot B flop/range、隨機 turn,輸出 `data/river_train_spotb.{bin,json}`;`data/cfvnet_spotb.{pt,onnx}` best val relative RMSE 0.0190;`p15_spot_b_boundary_error_probe`(ignored,`inference`)只跑 spot B reach-weighted S1;實測 spotB-net avg=1.5218、ondist_650k avg=1.0692,低 val RMSE 未轉成 S1 改善,下一步轉查 PBS/邊界語意或 S1 指標。`#[cfg(feature="tier-b")]` 隔離 → **default 不編 → 44-pass 逐位元非回歸**。**測試**:**TB-1** `tb1_ddls_bit_identical_to_oracle_when_no_truncation`(截斷關 → 32 迭代全節點 **逐位元 == `run_iterations`**)+ **TB-B2 探針** `tb_b2_forward_reach_multiplied_at_river_boundary`(證 ×σ 乘入)+ **lock gate** `tb_b2_lock_turn_nodes_applies`(ZeroNet,證鎖定生效、防假 GO)+ **不對稱 range 回歸** `tb1_asym_ranges_ddls_bit_identical_to_oracle`(OOP=6/IP=多手,無截斷 ddls 逐位元==oracle;防 opponent 分支 num_hands/row_size 混用)+ `#[ignore]` `tb_b2_onnx_net_runs_through_ddls` / `tb_b2_locked_resolve_exploitability` / `p15_spot_b_dedicated_harvest` / `p15_spot_b_boundary_error_probe`(需手動跑)+ 邊界/走樹 = **tier-b 72-pass**;heavy oracle gate 20-pass。**agent-team 審查(wf_7a66ac9e)修 1 CRITICAL(opponent forward-reach `row_size` 越界)+ 4 守門。⚡ ONNX 批次化已落地**:chance 分支收集 river chance 所有 river-root 邊界子 PBS → 一次 `CfvNet::boundary_cfv_batch`(共用 helper `boundary_pbs_scattered`/`gather_boundary_cfv_into`/`river_root_pot`)→ NN 呼叫每 chance 節點 ~44→1;**TB-2 逐位元等價(expl 0.0014/L1 0.42326)、~7.3× 加速(183→25s)**。**TB-2 結果**(tiny_turn_game/cfvnet_1m rmse 0.68):expl_ddls=0.0014(0.001% pot)≤2% → **GO**;root-strat L1=0.42(策略異卻近不可剝削)→ turn 均衡流形平坦、exploitability 才是判準;**必要非充分**(單淺樹+OOD range,定論需多 spot+深樹+TB-4)。**絕不改 locked oracle**(ddls_recursive 不呼叫 solve_recursive;helper 僅升可見性;TB-2 量測全寫 ddls.rs)。 |
+
+**Tier B Phase 1.5b (`ddls.rs`)**:`WeightedBoundaryDiag` 是 E0b/P1.5 共用的 reach-weighted 診斷;既有 `p15_spot_b_boundary_error_probe` 保留模型誘導策略的單網健康檢查,新增 `p15_spot_b_fixed_policy_boundary_error_probe` 作跨網公平比較。固定策略實測 spotB-net S1 avg=`0.1742` 對 ondist_650k=`1.3325`,確認 spot B 缺的是訓練分佈覆蓋,不是 PBS / 邊界尺度 bug。**ONNX probe 路徑**:`onnx_path_from_env` 先採用絕對或 CWD 可讀路徑，否則以 `CARGO_MANIFEST_DIR/../..` 回退到 solver-lab 根；故所有 ignored inference test 可直接接受 `SLAB_CFVNET_ONNX=data/<model>.onnx`。
+
+**Tier B Phase 1c'/1d' (`game.rs` / `solver.rs` / `ddls.rs`)**:`SlabGame::new_from_history` 使用 `ActionTree::current_view` 從完整 `Action` history 的 subtree 建 arena；`set_initial_weights` 檢查非負有限 reach、重算有效私牌組合數並重設導覽快取；`root_bet_amount` / `root_prev_action` 讓 `back_to_root` 與根後第一個 raise 都回到子賽局既有下注語意。`sample_action_by_reach` 依 range 加權平均策略抽公開 action，`p1c_true_history_self_play_rebuilds_subgames` 驗兩步「解→harvest→抽樣→belief→重建」且新根 player/amount 必與父 child 相同，並比對續 raise 的累積下注帳；`p1c_true_history_harvest` 則輪替 A/B/C/D pool 做批量輸出，依 pool 長度選 spot。首輪正式資料集 `data/river_train_p1c_truehistory.{bin,json}` 含 152,400 筆樣本、347 harvest、202 rebuild，其中 B board group 為 30,528 筆（20.03%）；其網路的固定精確 turn 策略 S1=`OOP 0.6544 / IP 0.0145 / avg 0.3345` 未過 `<0.3`。保持 `ddls`／probe／模型與訓練設定不變，將它與 155,760 筆純 B record 混合為 `river_train_p1c_bweighted`（308,160 筆、B=186,288，60.45%）後，`cfvnet_p1c_bweighted.onnx` 的同一 S1=`OOP 0.1620 / IP 0.0125 / avg 0.0872`、corr=`0.987/1.000`，通過 Phase 1 v2 出口；根因確認為 B 訓練權重不足。
+
+**`ddls.rs` Phase 1c' 批量入口**:`deep_turn_spots` 的 D=`Kd8c3h-7s` 明確提供極化初始 range；`p1c_true_history_harvest` 為 `#[ignore]` test，預設 12 個 episode、每局 300 次迭代、最多 3 個 turn 決策步，並以 `spots.len()` 輪替而非固定常數。資料基底預設為 `data/river_train_p1c_truehistory`，可由 `SLAB_P1C_OUT` 改為隔離 smoke 路徑。正式 run 使用 200 episodes（每 spot 50）並產出 152,400 筆、3.163 GiB。每一個有 river-root 的子賽局會寫入 `(PBS[2920], CFV_OOP[1326], CFV_IP[1326])`，無 label 的 all-in 後 subtree 不寫樣本且停止，避免把不具 river 邊界的路徑誤當資料錯誤。
 
 **M1-E 已完成**:
 - ✅ `solve_recursive`/`solve_iteration`(**E1** 更新引擎)。
@@ -97,3 +899,108 @@ showdown 恆在 river(turn/flop 終端只會是 fold)。`EvalData` 持**全表**
 **待補(下里程碑)**:(GPU 鎖定重解與 per-hand 部分鎖定已於第二輪完成 ✅);(待使用者決)收斂 `has_cfvalues_ip` 述詞嚴格對齊 oracle / 剪枝(CPU·即時用)。(int16 **儲存** 已於 Phase D 完成、**M1-H** fixtures 已完成、**M4-B study UI** 已以 `slab serve` + `ui/` 真前端完成 —— 取代原 Tauri+Vue 計畫,見 [slab-cli.md](./slab-cli.md)。)
 
 > 變更同步:儲存模型或 trait 介面異動須同步 slab-core game.rs(trait 定義)與本文「架構」;changelog 見 [README.md §11](../../README.md)。
+
+## 2026-07-23 GPU batch timing boundary
+
+### 架構
+
+`gpu_export.rs` keeps the production batch wrapper unchanged and adds an opt-in timing wrapper. Its stages are host preparation (`extract_gpu_upload_data` and structure/weight clones), `new_batched_spots` init/upload, solve orchestration wall (discount table preparation, adaptive chunk control, synchronous `run_persistent_wave` waves, and scheduled WDDM sleep), and synchronous per-slot download.
+
+### 模塊
+
+`GpuWeightBatchTiming` is only constructed by the profiled caller and is re-exported for `slab-nn-export`; its solve substage sums are checked against orchestration wall using mutually exclusive `discount_prep_wall`, `cuda_wave_call_wall`, `host_sleep_wall`, and `control_wall`. `validate_gpu_host_sleep_ms` accepts only 1..30ms; the profiled runner receives the validated value, while the original unprofiled wave runner uses the unchanged 15ms default when timing is `None`. The production sleep remains 15ms; no CUDA ABI or per-slot divisor changes are involved.
+
+The formal 16-record probe consumes this existing timing boundary with workspace reuse and CUDA events OFF. It reports host preparation, init/upload, orchestration subcomponents, download, and workspace wave count as profile evidence only; no timers are added to the unprofiled production path and no wave launch or calculation order changes.
+
+The short formal probe adds no solver instrumentation: the test-only caller flushes stage heartbeats around the existing profiled batch wrapper. The 4-record run reached the existing B solve timing and timed out before CPU parity; this is diagnostic evidence only.
+
+## v2 fixed-topology batch boundary (2026-07-29)
+
+### 架構
+
+GPU batch solve continues to receive one already-built `SlabGame` topology. The v2 fixed-topology sampler now constructs that game from one accepted board/chart pair union, while per-slot v2 orbit weights remain indexed by the accepted candidate plus slot offset. No solver kernel, numerical path, or GPU data layout is changed.
+
+### 模塊
+
+The sampler contract is implemented in `slab-nn-export`; `slab-cfr` remains the game/tree and GPU solve boundary. Formal B4 compares the resulting topology and union against a same-index single-pair reference, then uses the existing GPU timing and CPU parity gates. Legacy/exact samplers are outside this opt-in branch.
+
+The prior fixed B4 probe reached the GPU boundary and passed CPU/VRAM/process evidence, but its `NO_GO` was caused by a retired `nodes <10737` threshold. Nodes are now diagnostic only. Formal B16 uses the existing GPU boundary plus production-core timing and separately reported Q parity.
+
+The fixed B16/16 run reached the existing GPU boundary and completed A-E with profile status `PROBE_ONLY`. Correctness and Q parity passed; the independent gate is `NO_GO` because production core was `24.1431065s` / `1.5089442s-record`, above the formal limits.
+## CUDA Events four-wave profile fallback (2026-07-28)
+
+### Architecture
+
+The GPU batch export path owns an opt-in event profiler. It counts global solver waves and captures four waves from a bounded configured skip (default 223), preserving the existing wave launch and sleep order. The default OFF path does not allocate, record, synchronize, or report CUDA events.
+
+### Modules
+
+- gpu_export.rs: validates event-profile environment values and stores host wave wall, alloc/H2D preparation, CUDA event elapsed time, residual, launch geometry, and resource metadata.
+- GpuCudaEventProfiler is profile-only and returns PROFILE_ERROR without changing normal solver errors or production output.
+
+The ON parser accepts bounded non-negative global skip values up to 1,000,000; 223 is only the default, and count remains exactly 4. OFF returns None before event setup.
+
+## 2026-07-30 event-weighted synthetic coverage correction
+
+### Architecture
+
+The phase aggregate remains weighted by each wave's CUDA device-event duration. Test fixtures now vary both durations (`100/200/300/400 ms`) and closed phase shares, so the expected aggregate is `[0.16, 0.22, 0.28, 0.34]` and cannot pass by equal weighting or copying the first wave.
+
+### Modules
+
+- `src/gpu_export.rs`: retains four-wave, `140` block/buffer, enabled, closure, and fail-close checks while asserting the distinct weighted result.
+
+## Global-showdown attribution FFI/profile closure (2026-07-29)
+
+### Architecture
+
+The GPU profile wrapper consumes the existing `GpuWaveEventTiming` C layout and exposes four bounded global-showdown timing records only on the opt-in profile path. It validates `SLAB_GPU_PROFILE_GLOBAL_SHOWDOWN` as `0` or `1`; default/off construction leaves the production solver uninstrumented and does not allocate a profile buffer.
+
+### Modules
+
+- `src/gpu_export.rs`: strict environment validation, four-record bounds, zero-initialized field checks, and conversion to the Rust-facing timing record.
+- `slab-equity-cuda/src/river_cfr.rs`: `repr(C)` ABI fields and size assertion consumed by this wrapper.
+
+The targeted test transcript is a real exact test run with `1 passed; 0 failed; 0 ignored`; no GPU execution was performed.
+
+### 2026-07-30 formal start208 consumer wiring
+
+`slab-nn-export` formal start208 reuses `GpuCudaEventProfiler` through the existing `try_solve_gpu_weight_batch_for_export_profiled_with_sleep_and_event_profile` boundary only for compile-time global profile `1` with runtime event mode `on/1`. The event profiler remains responsible for the bounded four-record buffer, zero initialization, and record conversion; the formal JSON layer rejects any result whose attribution count is not exactly four. Compile-time off/0 does not construct the event profiler.
+
+### 2026-07-30 single start208 attribution result (historical pre-correction)
+
+The one executed probe captured exactly four enabled profiler records at waves `223..226`, with finite nonzero global/total cycles, calls, blocks, buffer blocks, and ratios. The prior Amdahl interpretation of `0.010801625` is historical and withdrawn. The raw event/profile evidence and offline validation summary are stored under `data/scratch_global_showdown_attribution_20260729/formal_start208_attr_gpu_probe_20260730/`.
+
+### 2026-07-30 start208 attribution accounting correction
+
+The ratio `sum(span)/sum(total)=0.010801625` is inverse effective parallelism, not a wall-time fraction. The corrected block-time proxy is `0.661276173`, with four-wave proxy values `66.731%`, `65.636%`, `66.378%`, and `65.773%`; its complete-elimination proxy upper bound is `2.9523x`. Because critical-path wall time is not measured, the current classification is `INCONCLUSIVE`; the prior `NOT_ENOUGH` / `1.010920x` decision is withdrawn. Raw artifacts remain unchanged; lineage is recorded beside them. Correction JSON SHA-256: `48CD185CAB8D21B5C428026600CB5207A1FD95B4F359C35816DB98706916C120`.
+
+### 2026-07-30 revalidation
+
+The same exact targeted test was rerun by Luna and passed with `1 passed; 0 failed; 0 ignored`; the fresh transcript and exit record are stored beside the original closure evidence. The Rust wrapper remains default-off, accepts only global profile values `0`/`1`, and caps collection at four records.
+
+## 2026-07-30 wave-phase attribution
+
+### 架構
+
+`GpuCudaEventProfiler` now treats global-showdown and wave-phase attribution as mutually exclusive opt-in modes. Phase mode requires event mode `on`, captures exactly four waves, carries per-block phase shares from the CUDA ABI, and uses the existing device-event elapsed seconds as aggregate weights. Record validation rejects missing blocks, mismatched buffers, non-finite/out-of-range shares, and non-closed `[down, terminal, up, other]` shares with `995`.
+
+### 模塊
+
+`GpuCudaEventWaveRecord` stores phase block/buffer counts, mean/min/max shares, and enabled state. `GpuCudaPhaseAggregate` validates four positive event durations and equal block geometry before returning the weighted aggregate. The synthetic test covers waves `223..226`, `140` blocks/buffer, enable bits, closure, aggregate closure, event-off/phase-on, invalid values, and global/phase mutual exclusion. Production solving still calls the existing profiled wrapper only after the formal gate; no new driver or numerical path exists.
+# 2026-08-03 Stage10 up NA4 fastpath retired (NO-GO)
+
+## Architecture
+
+The temporary owner na==4 up-sweep specialization was removed after strict
+state comparison found 3 differing strategy/regret streams and 55 bytes. No
+solver, FFI, ABI, or generic NA2/NA3 path remains changed by this retirement.
+
+## Modules
+
+- src/solver.rs and src/gpu_export.rs: no production NA4 state path remains;
+existing solver callers are unchanged.
+The preliminary one-pair core screen was `+0.65016224%`, but strict
+strategy/regret state comparison failed, so NA4 is retired/NO-GO and no
+three-pair run was performed.
+- Evidence: ../../data/stage10_up_na4_fastpath_20260803/state_bitexact_probe/.

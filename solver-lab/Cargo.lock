@@ -814,6 +814,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "slab-gpu-v2"
+version = "0.0.0"
+dependencies = [
+ "cc",
+ "rayon",
+ "slab-cfr",
+ "slab-core",
+ "slab-nn",
+ "slab-tree",
+]
+
+[[package]]
 name = "slab-nn"
 version = "0.0.0"
 dependencies = [
@@ -830,6 +842,7 @@ dependencies = [
  "serde_json",
  "slab-cfr",
  "slab-core",
+ "slab-gpu-v2",
  "slab-nn",
  "slab-tree",
 ]

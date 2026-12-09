@@ -165,8 +165,8 @@ pub(crate) fn estimate_spot(spot: &SpotConfig) -> Result<serde_json::Value, Stri
     let gpu_node_sz = std::mem::size_of::<slab_cfr::gpu_export::GpuNode>() as u64;
     let mut other = w.nodes * (gpu_node_sz + 4) + w.terminals * 12;
     if max_h > 256 {
-        let grid = slab_cfr::gpu_export::wave_occupancy()
-            .map(|(bpsm, _, _, sm)| (bpsm as u64) * (sm as u64))
+        let grid = slab_cfr::gpu_export::wave_occupancy(max_h as u32)
+            .map(|occupancy| occupancy.grid_x as u64)
             .unwrap_or(4096); // 查詢失敗 → 高估保守值
         other += grid * max_h * 30; // double pref(8)+ cardCfr(16)+ str(2)+ cardStr(4)
     }

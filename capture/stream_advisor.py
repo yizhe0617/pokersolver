@@ -24,6 +24,7 @@ import os
 import queue
 import threading
 import time
+from pathlib import Path
 from typing import Optional
 
 import cv2
@@ -565,4 +566,5 @@ def run_advisor_hud(weights: str, conf: float = 0.45):
 
 
 if __name__ == "__main__":
-    run_advisor_hud(r"C:/pokersolver/runs/n8real_cp/weights/best.pt")
+    default_weights = Path(__file__).resolve().parent.parent / "weights" / "best.pt"
+    run_advisor_hud(str(default_weights))

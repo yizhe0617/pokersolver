@@ -8,6 +8,43 @@
 > - **本資料夾內已開始寫 code**(Phase 1 / Tier A+ 引擎,Rust workspace);**但仍不改動其他專案的任何檔案、不與之互通**。發想全紀錄見下、設計見 [Phase1-架構設計書.md](./Phase1-架構設計書.md)。
 > - **已正式開工(M0)**;是否日後拉出獨立 git repo、建立本資料夾專屬的 AGENTS.md 規則,待後續評估。
 
+### Turn-Net 正式雙 shard 訓練(2026-07-22)
+
+`train_cfvnet.py` 可直接 memmap 多個 prefix，不合併 22GB bins。多 shard 必須指定 pure exact validation shard：
+
+```powershell
+python crates\slab-nn-export\python\train_cfvnet.py `
+  --data data\turn_train_p2_exact_50a data\turn_train_p2_gpu250_50b `
+  --val-data data\turn_train_p2_exact_50a `
+  --out data\cfvnet_turn --epochs 200 --batch 512 --device cuda --amp
+```
+
+短 smoke 使用相同資料契約，`--limit` 會依 shard 大小比例取樣，不會只讀第一份：
+
+```powershell
+python crates\slab-nn-export\python\train_cfvnet.py `
+  --data data\turn_train_p2_exact_50a data\turn_train_p2_gpu250_50b `
+  --val-data data\turn_train_p2_exact_50a `
+  --out data\scratch_turn_multishard_smoke_20260722\cfvnet_turn_smoke `
+  --limit 16384 --epochs 2 --batch 256 --lr 1e-3 --width 2048 --depth 5 `
+  --val-frac 0.1 --seed 0 --device cuda --in-gpu --amp
+```
+
+### Reachable fine-tune
+
+`--loss-mode reachable` trains only the active OOP/IP CFV outputs selected by positive reach values. Validation always prints dense and reachable RMSE/relative RMSE; reachable mode selects the best checkpoint by reachable relative RMSE. Dense mode remains the default.
+
+`--renorm-init-current` is opt-in and requires `--init`. It recomputes normalization from current training labels, uses active labels in reachable mode, reparameterizes the final linear head to preserve pre-fine-tune CFV forward values, and starts a fresh optimizer at epoch 0.
+
+```powershell
+python crates\slab-nn-export\python\train_cfvnet.py `
+  --data data\turn_train_forward_v2_probe1k `
+  --init data\cfvnet_turn.pt `
+  --out data\cfvnet_turn_forward_v2_masked_ft20 `
+  --epochs 20 --batch 128 --lr 1e-4 --val-frac 0.1 --seed 0 `
+  --device cuda --amp --loss-mode reachable --renorm-init-current
+```
+
 ---
 
 ## 0. 這是什麼
@@ -339,6 +376,7 @@
 - 2026-06-17 — **🧠 Tier B agent-team 審查(bug + 效能)→ 修 1 CRITICAL + 4 守門(承 `/goal` 自主推進「最後開 agent teams 審 bug + 效能」)**。雙輪 workflow `wf_7a66ac9e`(46 agent、3.5M token:5 bug 角度 + 3 效能角度 Sonnet 找 → Haiku 對抗 verify;bug 存活 13、perf 存活 18)。**修(全在 ddls.rs、零動 oracle)**:**① CRITICAL(4 角度獨立確認)= `ddls_recursive` opponent 分支 `child_acting` 迭代界誤用 `num_hands`(英雄手數)應為 `row_size`(對手手數)** —— OOP/IP range 手數不同時(一般情況)`num_hands>row_size` 越界 panic、`num_hands<row_size` 截斷 reach → PBS 失真;`tiny_turn_game` 巧合 OOP=IP=19 手而遮蔽(故 TB-1/TB-2 沒爆),新回歸 gate `tb1_asym_ranges_ddls_bit_identical_to_oracle`(AA=6 vs KK+,AQs+,KQs 不對稱 range,無截斷 ddls 仍逐位元 == oracle,修前必 panic)。**② 4 守門**:`scatter_reach_river_blocked` 加 `debug_assert_eq!(reach.len()==cards.len())`(防 zip 靜默截斷)、`ddls_tb2_locked_resolve_exploitability` 加 `assert!(locked_node_count>0)`(防 ddls_iters 太小退化純精確解=假 GO)、`lock_turn_decision_nodes` 無條件乾淨重置 locked_nodes/masks(防殘留 UI 鎖污染)、`ddls_run_iterations` 折扣鏡像 oracle 的 `hs_dcfr_n` 分支(防啟用 HS-DCFR 破 TB-1 契約)。其餘 bug 多為防禦性 assert / 未來 flop-initial / option(a) 死碼,列待辦。**效能審查結論**:**NN 推論主導(0.58s/迭代)→ 唯一有意義槓桿 = ONNX 批次化**(river-root 邊界批次成單次 `[N,2920]` 呼叫 → 44× 少呼叫、估 10-20× 該組件;**需改 `CfvNet` trait 加 `boundary_cfv_batch` + 重構 chance fanout,列頭號 perf 待辦待授權**);其餘(child_acting/pure_sigma buffer 重用、column-major、result hoist)相對 NN <5% 屬雜訊,且乾淨版需動 solver.rs Scratch(觸發 oracle 重驗)→ **不做邊際 churn**,綁進批次化時一併處理。**🔒 加性**:`solver.rs` 未動 → 鎖定 oracle 逐位元不變(heavy gate 20-pass 仍有效);tier-b **55-pass**(+asym 回歸)、clippy 0。
 - 2026-06-17 — **🧠 Tier B M-B2 ④⑤:接 `cfvnet_1m.onnx` + TB-2 可剝削度量測 = GO(0.001% pot,(B) 鎖 turn + 精確 river)**。承「整合 ddls_recursive 量 TB-2(主關卡)」+ 使用者 `/goal` 自主推進授權。**④ onnx 接線**:slab-cfr `inference` feature(= `tier-b` + `slab-nn/inference`,opt-in、預設 off → 不傳染 default build);smoke test `tb_b2_onnx_net_runs_through_ddls`(env `SLAB_CFVNET_ONNX`)真 `OnnxCfvNet` 載入 → 接 river DDLS 邊界跑 64 迭代、root 平均策略全有限(端到端穿線無 NaN)。⚠️ 直接套 `compute_exploitability` 於截斷解 = **61.6**(含未解 river 子樹=均勻、假爆高)→ 坐實需換量法。**⑤ TB-2 權威量測**(使用者裁決「對精確解的可剝削度」、**否決**設計書 M11 的 in-arena 必要非充分量〔NN 值當葉、solver 本就對其最佳化 → 恆低〕):新 `ddls_tb2_locked_resolve_exploitability`(全寫 ddls.rs)= ① `ddls_run_iterations`(NN 邊界)出 turn 平均策略 σ̄_ddls → ② `lock_turn_decision_nodes` 鎖所有 turn 決策節點(`!chance && !terminal && river.is_none()`;**不改 `node.strategy`**,`overwrite_locked_columns` 解時讀「累積正規化 = σ̄」;**復用既有 locked-solve 路徑、零動 oracle**)→ ③ `reset_for_resolve`(保留鎖定累積、歸零 river)→ ④ `run_iterations` 精確重解 river → ⑤ 全樹 `compute_exploitability`。**結果(`tiny_turn_game`、`cfvnet_1m` rmse 0.68)**:`expl_exact=0.0013`(0.001% pot 收斂地板)、**`expl_ddls=0.0014`(0.001% pot)、NN-gap≈0 → GO(≤2% pot)**;惟 **root-strat L1(σ̄_ddls vs σ̄_exact)=0.423**(策略顯著不同卻近不可剝削)→ 證 **turn 均衡流形平坦、exploitability 才是對的判準**(策略距離會誤導),CFVnet 即便 rmse 0.68 仍把 CFR 導到近均衡 turn 策略。**防假 GO 雙驗**:快速 ZeroNet gate `tb_b2_lock_turn_nodes_applies`(證鎖定生效、鎖到的全是 turn 決策節點)+ TB-2 測試內 `locked_node_count=8` 斷言 + L1>0(排除「鎖失敗退化成精確解」)。⚠️ **解讀保留(必要非充分)**:單一淺 turn 樹 + 固定 range(對隨機-range 訓練 net 屬 **OOD**)+ 流形平坦欠敏感 → 此 GO 是必要非充分;Tier B 定論需**多 spot + 深 turn 樹(策略誤差才會轉成可剝削度)+ in-dist range**(權威指標仍收斂到 TB-4 H2H,設計書 M11)。**🔒 加性**:`inference` opt-in;TB-2 量測**全寫 `ddls.rs`、零動 `solver.rs` locked oracle**;default 44-pass、tier-b **54-pass**(+lock gate)、clippy 0(default + tier-b + inference)。
 - 2026-06-17 — **🧠 Tier B M-B2 ②b:forward-reach 乘策略傳播 + TB-B2 探針 gate(承「整合 ddls_recursive 量 TB-2」並行支線)**。`ddls_recursive` 決策節點現將 **acting player(`node.player()`)的 forward reach × 其純策略 σ[a] 傳入子**、對手 reach 原樣(§M10);chance / 單動作節點 reach 不變。**hero 分支 regret-matching 上移到子遞迴前**(本節點 regrets 子遞迴期間不變 → `frame.strat` 逐位元相同,僅為提早取 σ 供 reach 傳播)、**opponent 分支於 cfreach 乘入前快照純 σ**(子 cfreach 用 σ×cfreach、forward reach 用純 σ,二者分離)。**新 TB-B2 探針 `tb_b2_forward_reach_multiplied_at_river_boundary`**:捕捉式 `CfvNet`(`Mutex` 計,Send+Sync)抓 river-root 邊界 PBS 的 OOP reach 區段(`pbs[0..1326]`),斷言 **≥1 邊界 reach-sum 嚴格 < range-sum**(證 ×σ 已乘入、判別 ②a 佔位回退)+ 全部 ∈ [0, range-sum](σ≤1 單調不超 range)。**🔒 加性**:reach 僅在 river-root 邊界被讀 → **TB-1(截斷關)仍逐位元 == oracle**(reach 永不被讀、hero σ 上移不改值)、default 44-pass、tier-b **53-pass**(+TB-B2)、clippy 0;另 **heavy oracle gate 20-pass**(費時 38min,確認 ee06a12 `pub(crate)` 可見性改動對鎖定 CPU 路徑逐位元不變)。**剩餘**:接 `cfvnet_1m.onnx`(`inference` feature,④)→ **TB-2 可剝削度 go/no-go**(⑤);forward-reach 量級(raw vs renormalize)留 ⑤ 若 OOD 再定。
+- 2026-06-23 — **🧪 Tier B Phase 1.5 spot B 專屬 harvest + S1 根因探針**。新增 `p15_spot_b_dedicated_harvest`(ignored):固定 spot B 乾窄 range + `As7c2d` flop,隨機 turn 產 river-root 樣本到 `data/river_train_spotb.{bin,json}`;已用既有訓練器產 `data/cfvnet_spotb.{pt,onnx}`(best val relative RMSE 0.0190,ONNX/PyTorch max diff 1.16e-09)。新增 `p15_spot_b_boundary_error_probe`(ignored,`inference`):只跑 spot B reach-weighted S1。結果:spot B 專網 S1 avg=1.5218,舊 `cfvnet_ondist_650k.onnx` 同探針 avg=1.0692 → 低 val RMSE 未轉成 S1 改善,暫停盲目加 spot B river 資料;下一步查 PBS/邊界語意或 S1 指標。一般測試不跑,`tier-b,inference` feature 下手動執行。
 - 2026-06-17 — **🧠 Tier B M-B2 核心:`ddls_recursive` 落地 + §M10 reach 定案 + TB-1 逐位元 gate PASS(承「整合 ddls_recursive 量 TB-2」)**。**① §M10 reach 語意定案**(三源碼交叉印證,設計書最後開放叉路結案):NN 的 `r_oop`/`r_ip` = 各玩家到 river-root 的 **forward reach**(`range × ∏自己策略`、未正規化、river 阻擋 combo 歸 0)—— 對齊 exporter `reach: "unnormalized_initial_weights"`;**明確排除** ÷44 cfreach(錯玩家錯正規化)與光 turn-range(漏策略連乘)。**② `ddls_recursive` + driver `ddls_run_iterations`**(`slab-cfr/src/ddls.rs`):與 `solve_recursive` 並存的完整自我遞迴 DCFR+,**鏡像 oracle 非鎖非壓縮路徑**、**chance 子遞迴走序列**(`chance_sum_with_iso` 固定序 f64 聚合 → 與 rayon 平行逐位元同、省 CellVec/local-scratch)、river-root 以 `ddls_river_root_splice`(forward reach scatter→1326〔river 阻擋歸 0〕→ CFVnet ×pot → gather 回 result)取代整條 river 子樹。**共用 oracle pub(crate) 無遞迴輔助**(`evaluate_terminal`/`regret_matching_into`/`chance_sum_with_iso`/`Scratch`/`SlabGame::eval_data`/`simd::node_cfv_*` 升可見性,**邏輯/數值零變動**)。**③ TB-1 逐位元 gate PASS**:`tb1_ddls_bit_identical_to_oracle_when_no_truncation`(截斷關 → 32 迭代對 turn 樹**全節點 regrets+strategy 逐位元 == `run_iterations`**)→ 證 `ddls_recursive` 是 `solve_recursive` 忠實鏡像(最難正確性關卡)。**🔒 加性鐵律**:`ddls_recursive` **不呼叫** `solve_recursive`、helper 僅升可見性、無鎖無壓縮 → **default(無 tier-b)44-pass 逐位元非回歸**、tier-b 52-pass(+TB-1)、clippy 0。**剩餘**:forward-reach 乘策略傳播(②b,只影響 TB-2)→ 接 `cfvnet_1m.onnx`(`inference` feature,④)→ **TB-2 可剝削度 go/no-go**(⑤)。
 - 2026-06-16 — **🧠 Tier B M-B1 1M 重訓 = CFVnet val 相對 RMSE 0.68(資料量瓶頸坐實)+ memmap 串流訓練器(承「commit exporter + 跑 1M + 重訓更多 epoch」)**。**① 1M 生成**:rayon 12 核 `slab-nn-export data/river_train_1m 500 1000000 1` → 1,000,000 河牌隨機子博弈、22.3GB(record 5572 = X 2920 + Y 2652),~69min。**② memmap 串流訓練器**(`train_cfvnet.py` 重寫):1M=22GB 全載入 RAM 會 OOM(31GB,峰值 ~44GB)→ 改 `np.memmap` 惰性映射(標準化統計分塊串流 float64 累積、每 batch 按需 gather、index-based split 不複製資料);**300k 驗證重寫無誤**(val 相對 RMSE 0.8475 對齊原 in-RAM 0.8533、突破點同落 epoch 10-15、ONNX-vs-PyTorch 1.4e-08)。**③ 1M 重訓**(200 epoch、batch 512、RTX 5070 Ti):**val 相對 RMSE 0.6793**(ep10=0.824 即破 300k 最終 0.847,單調緩降至 ep200 仍未收斂)→ **資料量瓶頸再坐實**:10k=1.0(均值預測器)→ 300k=0.85 → **1M=0.68**;ONNX 匯出自含 de-standardization(vs PyTorch 2.0e-07),`data/cfvnet_1m.{pt,onnx}`(各 112MB,gitignored)。**④ 慢點誠實定位**:每-epoch ~14s 是 **I/O+gather 受限非 GPU 算力**(memmap 單執行緒分散 gather + pageable H2D 與 GPU 計算串行、batch 偏小〔1758 batch/epoch〕)→ 下次加速槓桿:大 batch / pinned-memory 預取 DataLoader。**🔒 加性**:純 Python 骨架改動(Rust/oracle 零動,亦不在 default-members);**memmap 訓練器 + 本 changelog + codemap + memory 尚未 commit/push(待用戶授權)**。go/no-go 仍看 Rust 端 TB-2 exploitability,非此 RMSE。
 - 2026-06-16 — **🧠 Tier B M-B1 首訓 + 資料量瓶頸定案 + GPU/rayon exporter(用戶「你幫我跑」,RTX 5070 Ti/CUDA 12.8/torch 2.8)**。**① 首次 CFVnet 實跑**:`train_cfvnet.py --epochs 100`(10000 樣本)機制全通(GPU 訓練 + ONNX 匯出 + **bake 驗證 ONNX-vs-PyTorch 2.9e-10**),**但 val 相對 RMSE 卡 1.0013 ≈ 1.0 = 均值預測器**(`.onnx` 對 TB-2 無用)。**② 決定性診斷**(防再誤判):X 各區塊量級健康、無 X-collision、Y 有真實 spread;**64 筆純記憶探針(8000 步)→ TRAIN 相對 RMSE 0.0000** ⇒ **X→Y 完全可學,容量/管線/representation/§M10 全非瓶頸**(480 筆 full-batch 壓不下去是步數不足假象)→ **真瓶頸 = 資料量**(10k 隨機-range spot 對 2920→2652 維 CFVnet 太少;DeepStack/ReBeL 用 10⁶–10⁷,少 100–1000×)。**③ GPU exporter 接線**(`slab-nn-export` 加 `gpu` feature〔opt-in、預設 off 守隔離〕+ `solve_for_export`〔CPU `solve` / GPU `solve_gpu_blob`+`load_strategy_blob`〕):編譯/跑通/**標籤量級正確**(Y std 0.00138 對齊 CPU),**但實測 ~58ms/spot ≈ CPU 單執行緒 ~48ms 打平**(river 樹小,per-spot GPU malloc/上傳/下載開銷 ≫ kernel → GPU 勝場在大樹非小 river spot)。**④ 真槓桿 = rayon 跨 spot 平行**(12 核):新 `sample_river_game_seeded`(per-index 決定性獨立 seed → 與緒序無關)+ main.rs 分塊平行(≤4096 pair 駐記憶體、循序寫);**64 spots 0.33s(~11×)、決定性驗證兩跑位元相同**。⑤ **300k 訓練集生成中**(rayon、seed=1、iters=500 與 10k 同 → 純比資料量,~22min)→ 完成後重訓看 rel-RMSE 是否下降(30× 資料);有效再加碼。**🔒 加性**:GPU/rayon 皆 opt-in/加性,**default `cargo test -p slab-nn-export` 9 passed 非回歸**、clippy `--all-targets` 0(default + gpu);**絕不改 locked oracle**(GPU 走既有 `solve_gpu_blob`)。codemap + memory 同步。
@@ -389,3 +427,7 @@
 - **程式碼導覽**:[codemap.md](./codemap.md)(9 crate / 檔案 / 職責 / 依賴圖)→ `docs/codemap/<crate>.md`(各模組「架構 / 模塊」兩節,反映實際已實作的碼)。設計層藍圖見 [Phase1-架構設計書.md](./Phase1-架構設計書.md)、逐里程碑 [改造計畫/](./改造計畫/index.md)。
 - 本資料夾為自足文件,**不**指向主專案 codemap。
 - 主專案(同 repo 父層,僅供背景參考、程式碼不互通):`C:\pokersolver\pokersolver\`(本資料夾即位於其下)、`C:\pokersolver\TexasSolver\`。
+### Trainer initialization
+
+For a short CPU/GPU fine-tune from a trained model, pass `--init <checkpoint>`. The model weights, width/depth, input/output schema, and normalization buffers come from the checkpoint; optimizer state is intentionally not resumed and starts at epoch 0. Example: `python crates/slab-nn-export/python/train_cfvnet.py --data <prefix> --val-data <prefix> --init data/cfvnet_turn.pt --epochs 5 --device cpu --out data/cfvnet_turn_ft`.
+`--init` chain note: effective width/depth comes from the latest checkpoint, normalization buffers come from that checkpoint, and validation metrics are recomputed from the current datasets. Binary-to-forward-fractional reach changes are allowed and recorded in checkpoint metadata.

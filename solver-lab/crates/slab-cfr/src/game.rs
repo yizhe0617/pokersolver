@@ -16,8 +16,11 @@
 use std::mem::MaybeUninit;
 
 use slab_core::{
-    game::{Game, GameNode, StrengthItem, PLAYER_FOLD_FLAG, PLAYER_MASK},
-    Card, Range,
+    game::{
+        Game, GameNode, StrengthItem, PLAYER_CHANCE_FLAG, PLAYER_FOLD_FLAG, PLAYER_MASK,
+        PLAYER_TERMINAL_FLAG,
+    },
+    Action, Card, Range,
 };
 use slab_eval::Hand;
 use slab_tree::action_tree::{ActionTree, BoardState, NodeView, TreeConfig};
@@ -134,8 +137,7 @@ impl CardConfig {
             self.flop[1].index(),
             self.flop[2].index(),
         ];
-        let flop_mask: u64 =
-            (1u64 << flop_idx[0]) | (1u64 << flop_idx[1]) | (1u64 << flop_idx[2]);
+        let flop_mask: u64 = (1u64 << flop_idx[0]) | (1u64 << flop_idx[1]) | (1u64 << flop_idx[2]);
         let mut flop_rankset = [0u16; 4];
         for &card in &flop_idx {
             let rank = card >> 2;
@@ -346,7 +348,6 @@ impl CardConfig {
 /// `node_arena: Vec<SlabNode>` 是唯一的節點容器;索引即 arena ID。
 pub struct SlabGame {
     // ── 配置 ──────────────────────────────────────────────────────────────
-
     /// 牌面配置(手牌範圍 + 公共牌)。
     /// 📌 來源 mod.rs:39
     pub card_config: CardConfig,
@@ -360,7 +361,6 @@ pub struct SlabGame {
     pub action_root: ActionTree,
 
     // ── 由配置推導的欄位 ──────────────────────────────────────────────────
-
     /// 有效對戰組合總數(用於正規化 EV)。
     /// 📌 來源 mod.rs:46
     pub num_combinations: f64,
@@ -398,7 +398,6 @@ pub struct SlabGame {
     pub hand_strength: Vec<[Vec<StrengthItem>; 2]>,
 
     // ── 節點 Arena ────────────────────────────────────────────────────────
-
     /// 節點競技場:所有 SlabNode 的線性容器。
     /// 索引 0 = 根節點。
     /// 📌 來源 mod.rs:95(node_arena: Vec<MutexLike<PostFlopNode>>)
@@ -421,6 +420,9 @@ pub struct SlabGame {
     /// `true` = block-FP int16(記憶體砍半 + 頻寬紓解,選用精度模式,容差 gate)。
     /// 須在 `allocate_memory` 前設定(決定配置 f32 還是壓縮陣列)。
     pub compression_enabled: bool,
+
+    /// DDLS-only build mode: turn-root boundary nodes are retained without descendants.
+    turn_subtrees_truncated: bool,
 
     /// 是否已求解完畢。
     /// 📌 來源 mod.rs:23-30(State enum → 簡化為 bool)
@@ -517,6 +519,10 @@ pub struct SlabGame {
     pub river_swap: Option<(u8, u8)>,
     /// 雙方累計下注額(`play` 維護;`total_bet_amount()` 讀)。📌 interpreter.rs:851。
     pub total_bet_amount: [i32; 2],
+    /// 此子賽局根已累積的下注額；`back_to_root` 會回到此基線。
+    pub root_bet_amount: [i32; 2],
+    /// 此子賽局根前的最後公開動作，供導覽端延續 raise 金額語意。
+    pub root_prev_action: Action,
 
     // ── 花色同構(M1-X2)──────────────────────────────────────────────────────
     // 由 `CardConfig::isomorphism` 在 `check_and_init` 算出(只讀 private_cards)。
@@ -565,11 +571,8 @@ impl SlabGame {
     /// 4. `allocate_memory`:resize 各決策節點的 Vec<f32>
     ///
     /// 📌 對應 oracle base.rs:143-172 (update_config 流程)
-    pub fn new(
-        card_config: CardConfig,
-        action_root: ActionTree,
-    ) -> Result<Self, String> {
-        Self::new_inner(card_config, action_root, false)
+    pub fn new(card_config: CardConfig, action_root: ActionTree) -> Result<Self, String> {
+        Self::new_inner(card_config, action_root, false, false, false)
     }
 
     /// 直接以 **int16 壓縮模式**建構(避免先配 f32 再 `set_compression` 釋放的記憶體 peak)。
@@ -578,15 +581,59 @@ impl SlabGame {
         card_config: CardConfig,
         action_root: ActionTree,
     ) -> Result<Self, String> {
-        Self::new_inner(card_config, action_root, true)
+        Self::new_inner(card_config, action_root, true, false, false)
+    }
+
+    /// 由既有動作歷史建立子賽局。
+    ///
+    /// 新根保留原樹該節點的行動者、累積下注額與剩餘子樹；`history` 只接受
+    /// `ActionTree` 可播放的玩家動作，跨街 chance 由 `CardConfig` 表示。
+    pub fn new_from_history(
+        card_config: CardConfig,
+        mut action_root: ActionTree,
+        history: &[Action],
+    ) -> Result<Self, String> {
+        action_root.apply_history(history)?;
+        Self::new_inner(card_config, action_root, false, true, false)
+    }
+
+    /// 建立供 DDLS flop turn-splice 使用的截枝 arena。
+    #[cfg(feature = "tier-b")]
+    pub fn new_ddls_flop_truncated(
+        card_config: CardConfig,
+        action_root: ActionTree,
+    ) -> Result<Self, String> {
+        if card_config.turn.is_some() || card_config.river.is_some() {
+            return Err("new_ddls_flop_truncated requires flop-initial cards".into());
+        }
+        if action_root.config().initial_state != BoardState::Flop {
+            return Err("new_ddls_flop_truncated requires BoardState::Flop".into());
+        }
+        Self::new_inner(card_config, action_root, false, false, true)
     }
 
     fn new_inner(
         card_config: CardConfig,
         action_root: ActionTree,
         compression: bool,
+        root_from_history: bool,
+        turn_subtrees_truncated: bool,
     ) -> Result<Self, String> {
         let tree_config = action_root.config().clone();
+        let root_bet_amount = if root_from_history {
+            action_root.total_bet_amount()
+        } else {
+            [0, 0]
+        };
+        let root_prev_action = if root_from_history {
+            action_root
+                .history()
+                .last()
+                .copied()
+                .unwrap_or(Action::None)
+        } else {
+            Action::None
+        };
 
         // 驗證初始狀態:River(river-only)/ Turn(M1-F,1 層 chance)/ Flop(M1-G,2 層 chance)
         if !matches!(
@@ -617,6 +664,7 @@ impl SlabGame {
             hs_dcfr_n: None,
             hs_gamma0: 15.0,
             compression_enabled: compression,
+            turn_subtrees_truncated,
             is_solved: false,
             locked_nodes: Vec::new(),
             locked_hand_masks: std::collections::BTreeMap::new(),
@@ -640,7 +688,9 @@ impl SlabGame {
             turn_swapped_suit: None,
             turn_swap: None,
             river_swap: None,
-            total_bet_amount: [0, 0],
+            total_bet_amount: root_bet_amount,
+            root_bet_amount,
+            root_prev_action,
             isomorphism_ref_turn: Vec::new(),
             isomorphism_card_turn: Vec::new(),
             isomorphism_swap_turn: Default::default(),
@@ -649,15 +699,92 @@ impl SlabGame {
             isomorphism_swap_river: Default::default(),
         };
 
-        game.check_and_init()?;
+        game.check_and_init(root_from_history)?;
         Ok(game)
+    }
+
+    pub(crate) fn turn_subtrees_truncated(&self) -> bool {
+        self.turn_subtrees_truncated
+    }
+
+    pub(crate) fn assert_full_tree_api(&self, api: &str) {
+        assert!(
+            !self.turn_subtrees_truncated,
+            "{api} is unavailable on a turn-truncated arena; use ddls_run_iterations_flop"
+        );
+    }
+
+    /// 替換目前私牌序的 reach 權重，並同步更新終端 CFV 所用的有效組合數。
+    ///
+    /// Phase 1c' 的 belief 更新只改權重，不改私牌宇宙；呼叫端仍須在既有策略
+    /// 已累積時自行選擇是否 `reset_for_resolve`。bunching 的權重表需另行重建，故拒絕混用。
+    pub fn set_initial_weights(&mut self, weights: [Vec<f32>; 2]) -> Result<(), String> {
+        if self.bunching_num_dead_cards != 0 {
+            return Err("set_initial_weights 不支援已啟用 bunching 的賽局".to_string());
+        }
+        for player in 0..2 {
+            if weights[player].len() != self.private_cards[player].len() {
+                return Err(format!(
+                    "player {player} 權重長度 {} 與私牌數 {} 不符",
+                    weights[player].len(),
+                    self.private_cards[player].len()
+                ));
+            }
+            if weights[player]
+                .iter()
+                .any(|weight| !weight.is_finite() || *weight < 0.0)
+            {
+                return Err(format!("player {player} 權重須為有限非負數"));
+            }
+        }
+        self.validate_isomorphism_weights(&weights)?;
+        let num_combinations = Self::num_combinations_for(&self.private_cards, &weights);
+        if !num_combinations.is_finite() || num_combinations <= 0.0 {
+            return Err("Valid card assignment does not exist".to_string());
+        }
+        self.initial_weights = weights;
+        self.num_combinations = num_combinations;
+        self.is_solved = false;
+        self.back_to_root();
+        Ok(())
+    }
+
+    fn validate_isomorphism_weights(&self, weights: &[Vec<f32>; 2]) -> Result<(), String> {
+        let check = |label: &str, swaps: &SwapList| -> Result<(), String> {
+            for player in 0..2 {
+                for &(a, b) in &swaps[player] {
+                    let (a, b) = (a as usize, b as usize);
+                    if a >= weights[player].len() || b >= weights[player].len() {
+                        return Err(format!("{label} player {player} orbit index out of range"));
+                    }
+                    if weights[player][a].to_bits() != weights[player][b].to_bits() {
+                        return Err(format!(
+                            "set_initial_weights requires active suit-isomorphism invariant weights: {label} player {player} hands {a}/{b} differ"
+                        ));
+                    }
+                }
+            }
+            Ok(())
+        };
+        for suit in 0..4 {
+            check("turn", &self.isomorphism_swap_turn[suit])?;
+        }
+        for turn_suit in 0..4 {
+            for removed_suit in 0..4 {
+                check(
+                    "river",
+                    &self.isomorphism_swap_river[turn_suit][removed_suit],
+                )?;
+            }
+        }
+        Ok(())
     }
 
     // ─────────────────────────────────────────────────────────────────────
     // check_and_init:驗證 + 全部初始化
     // 📌 對應 oracle base.rs:356-563 (check_card_config + init_card_fields + init_root)
     // ─────────────────────────────────────────────────────────────────────
-    fn check_and_init(&mut self) -> Result<(), String> {
+    fn check_and_init(&mut self, root_from_history: bool) -> Result<(), String> {
         // ── 1. 驗證 CardConfig ──────────────────────────────────────────────
         let flop = self.card_config.flop;
         let turn = self.card_config.turn;
@@ -704,25 +831,7 @@ impl SlabGame {
 
         // ── 3. 計算 num_combinations ────────────────────────────────────────
         // 📌 來源 base.rs:440-456
-        self.num_combinations = 0.0;
-        let oop = &self.private_cards[0];
-        let ip = &self.private_cards[1];
-        let oop_w = &self.initial_weights[0];
-        let ip_w = &self.initial_weights[1];
-
-        for (i, &(c1, c2)) in oop.iter().enumerate() {
-            let oop_mask: u64 = (1 << c1.index()) | (1 << c2.index());
-            for (j, &(c3, c4)) in ip.iter().enumerate() {
-                let ip_mask: u64 = (1 << c3.index()) | (1 << c4.index());
-                if oop_mask & ip_mask == 0 {
-                    self.num_combinations += oop_w[i] as f64 * ip_w[j] as f64;
-                }
-            }
-        }
-
-        if self.num_combinations == 0.0 {
-            return Err("Valid card assignment does not exist".to_string());
-        }
+        self.refresh_num_combinations()?;
 
         // ── 4. same_hand_index ──────────────────────────────────────────────
         // 📌 來源 base.rs:488-501 (init_card_fields 片段)
@@ -734,11 +843,7 @@ impl SlabGame {
             let opp_hands = &self.private_cards[p ^ 1];
             self.same_hand_index[p] = player_hands
                 .iter()
-                .map(|hand| {
-                    opp_hands
-                        .binary_search(hand)
-                        .map_or(u16::MAX, |i| i as u16)
-                })
+                .map(|hand| opp_hands.binary_search(hand).map_or(u16::MAX, |i| i as u16))
                 .collect();
         }
 
@@ -765,7 +870,7 @@ impl SlabGame {
         self.isomorphism_swap_river = swap_river;
 
         // ── 7. 建立 node_arena ──────────────────────────────────────────────
-        self.build_node_arena();
+        self.build_node_arena(root_from_history);
 
         // M1-X1:scratch pool 長度 = 樹最大深度 + 1(建樹後一次算出,solver 重用)。
         self.max_solve_depth = crate::solver::tree_depth(&self.node_arena, self.root_index);
@@ -787,9 +892,8 @@ impl SlabGame {
 
         // board_mask = flop ∪ turn ∪ river
         // 📌 來源 base.rs:472-476
-        let mut board_mask: u64 = (1 << flop[0].index())
-            | (1 << flop[1].index())
-            | (1 << flop[2].index());
+        let mut board_mask: u64 =
+            (1 << flop[0].index()) | (1 << flop[1].index()) | (1 << flop[2].index());
         if let Some(t) = turn {
             board_mask |= 1 << t.index();
         }
@@ -805,6 +909,33 @@ impl SlabGame {
         }
     }
 
+    fn refresh_num_combinations(&mut self) -> Result<(), String> {
+        let num_combinations =
+            Self::num_combinations_for(&self.private_cards, &self.initial_weights);
+        if !num_combinations.is_finite() || num_combinations <= 0.0 {
+            return Err("Valid card assignment does not exist".to_string());
+        }
+        self.num_combinations = num_combinations;
+        Ok(())
+    }
+
+    fn num_combinations_for(
+        private_cards: &[Vec<(Card, Card)>; 2],
+        weights: &[Vec<f32>; 2],
+    ) -> f64 {
+        let mut total = 0.0;
+        for (i, &(c1, c2)) in private_cards[0].iter().enumerate() {
+            let oop_mask = (1u64 << c1.index()) | (1u64 << c2.index());
+            for (j, &(c3, c4)) in private_cards[1].iter().enumerate() {
+                let ip_mask = (1u64 << c3.index()) | (1u64 << c4.index());
+                if oop_mask & ip_mask == 0 {
+                    total += weights[0][i] as f64 * weights[1][j] as f64;
+                }
+            }
+        }
+        total
+    }
+
     // ─────────────────────────────────────────────────────────────────────
     // init_valid_indices_river:(turn,river) pair 的不衝突私牌索引(統一三板態)
     // 📌 來源 card.rs:130-181。依 card_config 的 turn/river 是否給定加約束:
@@ -813,14 +944,11 @@ impl SlabGame {
     // ─────────────────────────────────────────────────────────────────────
     fn init_valid_indices_river(&mut self) {
         let table_size = 52 * 51 / 2;
-        self.valid_indices_river = (0..table_size)
-            .map(|_| [Vec::new(), Vec::new()])
-            .collect();
+        self.valid_indices_river = (0..table_size).map(|_| [Vec::new(), Vec::new()]).collect();
 
         let flop = self.card_config.flop;
-        let flop_mask: u64 = (1u64 << flop[0].index())
-            | (1u64 << flop[1].index())
-            | (1u64 << flop[2].index());
+        let flop_mask: u64 =
+            (1u64 << flop[0].index()) | (1u64 << flop[1].index()) | (1u64 << flop[2].index());
         let fixed_turn = self.card_config.turn.map(|c| c.index());
         let fixed_river = self.card_config.river.map(|c| c.index());
 
@@ -871,18 +999,15 @@ impl SlabGame {
     // ─────────────────────────────────────────────────────────────────────
     fn init_hand_strength(&mut self) {
         let table_size = 52 * 51 / 2;
-        self.hand_strength = (0..table_size)
-            .map(|_| [Vec::new(), Vec::new()])
-            .collect();
+        self.hand_strength = (0..table_size).map(|_| [Vec::new(), Vec::new()]).collect();
 
         let flop = self.card_config.flop;
         let board3 = Hand::new()
             .add_card(flop[0])
             .add_card(flop[1])
             .add_card(flop[2]);
-        let flop_mask: u64 = (1u64 << flop[0].index())
-            | (1u64 << flop[1].index())
-            | (1u64 << flop[2].index());
+        let flop_mask: u64 =
+            (1u64 << flop[0].index()) | (1u64 << flop[1].index()) | (1u64 << flop[2].index());
         let fixed_turn = self.card_config.turn.map(|c| c.index());
         let fixed_river = self.card_config.river.map(|c| c.index());
 
@@ -914,8 +1039,14 @@ impl SlabGame {
                     let mut strength: Vec<StrengthItem> =
                         Vec::with_capacity(self.private_cards[p].len() + 2);
                     // 哨兵:0(最弱)/ u16::MAX(最強),排序後分置首尾(📌 card.rs:208-216)
-                    strength.push(StrengthItem { strength: 0, index: 0 });
-                    strength.push(StrengthItem { strength: u16::MAX, index: u16::MAX });
+                    strength.push(StrengthItem {
+                        strength: 0,
+                        index: 0,
+                    });
+                    strength.push(StrengthItem {
+                        strength: u16::MAX,
+                        index: u16::MAX,
+                    });
                     for (i, &(c1, c2)) in self.private_cards[p].iter().enumerate() {
                         let hand_mask: u64 = (1u64 << c1.index()) | (1u64 << c2.index());
                         if hand_mask & board_mask5 != 0 {
@@ -946,9 +1077,8 @@ impl SlabGame {
     /// (turn/river-init 不會取用此表)。📌 card.rs:110-117 + evaluation.rs:54。
     fn init_valid_indices_flop(&mut self) {
         let flop = self.card_config.flop;
-        let board_mask: u64 = (1u64 << flop[0].index())
-            | (1u64 << flop[1].index())
-            | (1u64 << flop[2].index());
+        let board_mask: u64 =
+            (1u64 << flop[0].index()) | (1u64 << flop[1].index()) | (1u64 << flop[2].index());
         for p in 0..2 {
             self.valid_indices_flop[p] = self.private_cards[p]
                 .iter()
@@ -972,9 +1102,8 @@ impl SlabGame {
         self.valid_indices_turn = (0..52usize).map(|_| [Vec::new(), Vec::new()]).collect();
 
         let flop = self.card_config.flop;
-        let flop_mask: u64 = (1u64 << flop[0].index())
-            | (1u64 << flop[1].index())
-            | (1u64 << flop[2].index());
+        let flop_mask: u64 =
+            (1u64 << flop[0].index()) | (1u64 << flop[1].index()) | (1u64 << flop[2].index());
         let fixed_turn = self.card_config.turn.map(|c| c.index());
 
         for turn_index in 0u8..52 {
@@ -1009,13 +1138,12 @@ impl SlabGame {
     // turn-initial 在 river-deal chance 節點按未發牌展開)
     // 📌 對應 oracle base.rs:523-563 (init_root + build_tree_recursive + push_chances)
     // ─────────────────────────────────────────────────────────────────────
-    fn build_node_arena(&mut self) {
+    fn build_node_arena(&mut self, root_from_history: bool) {
         // board_mask = flop ∪ turn ∪ (river,若 river-initial)。
         // river-initial:含 river(樹無 chance 節點);turn-initial:不含 river(chance 發 river)。
         let flop = self.card_config.flop;
-        let mut board_mask: u64 = (1u64 << flop[0].index())
-            | (1u64 << flop[1].index())
-            | (1u64 << flop[2].index());
+        let mut board_mask: u64 =
+            (1u64 << flop[0].index()) | (1u64 << flop[1].index()) | (1u64 << flop[2].index());
         if let Some(t) = self.card_config.turn {
             board_mask |= 1u64 << t.index();
         }
@@ -1026,13 +1154,29 @@ impl SlabGame {
         // 計算總節點數(chance 節點按**代表花色**未發牌展開計入,跳過同構牌)並預分配。
         // 📌 來源 base.rs:524-535 + 589-615(count_num_nodes,含 chance fanout + 同構縮減)。
         // 借用:count/build 同時讀 isomorphism_card_*(immut)+ 寫 node_arena(mut)= 不相交欄位。
-        let total = count_action_nodes_with_board(
-            self.action_root.root_view(),
-            board_mask,
-            self.card_config.turn,
-            &self.isomorphism_card_turn,
-            &self.isomorphism_card_river,
-        );
+        let total = if root_from_history {
+            count_action_nodes_with_board(
+                self.action_root.current_view(),
+                board_mask,
+                self.card_config.turn,
+                self.card_config.river,
+                &self.isomorphism_card_turn,
+                &self.isomorphism_card_river,
+                self.turn_subtrees_truncated,
+                Action::None,
+            )
+        } else {
+            count_action_nodes_with_board(
+                self.action_root.root_view(),
+                board_mask,
+                self.card_config.turn,
+                self.card_config.river,
+                &self.isomorphism_card_turn,
+                &self.isomorphism_card_river,
+                self.turn_subtrees_truncated,
+                Action::None,
+            )
+        };
         self.node_arena = (0..total).map(|_| SlabNode::default()).collect();
         self.root_index = 0;
 
@@ -1044,17 +1188,35 @@ impl SlabGame {
         // 遞迴建樹(chance 節點按代表花色展開見 build_tree_recursive)
         // 📌 來源 base.rs:555 + 692-708 + push_chances 712-758
         let mut next_free = 1usize;
-        build_tree_recursive(
-            &mut self.node_arena,
-            0,
-            self.action_root.root_view(),
-            &mut next_free,
-            self.card_config.turn,
-            self.card_config.river,
-            board_mask,
-            &self.isomorphism_card_turn,
-            &self.isomorphism_card_river,
-        );
+        if root_from_history {
+            build_tree_recursive(
+                &mut self.node_arena,
+                0,
+                self.action_root.current_view(),
+                &mut next_free,
+                self.card_config.turn,
+                self.card_config.river,
+                board_mask,
+                &self.isomorphism_card_turn,
+                &self.isomorphism_card_river,
+                self.turn_subtrees_truncated,
+                Action::None,
+            );
+        } else {
+            build_tree_recursive(
+                &mut self.node_arena,
+                0,
+                self.action_root.root_view(),
+                &mut next_free,
+                self.card_config.turn,
+                self.card_config.river,
+                board_mask,
+                &self.isomorphism_card_turn,
+                &self.isomorphism_card_river,
+                self.turn_subtrees_truncated,
+                Action::None,
+            );
+        }
         // count 與 build 採同一 skip 邏輯 → 必相等。升 assert(建構期、開銷可忽略,release 亦護;
         // 同構讓 count 由「乘」改「逐代表加總」,assert 守住兩者一致,亦對齊架構審查 §6 建議)。
         assert_eq!(
@@ -1091,9 +1253,15 @@ impl SlabGame {
                 };
                 // Phase D:壓縮模式只配 cfvalues_c(i16);chance cfvalues 為 finalize-only。
                 if self.compression_enabled {
-                    self.node_arena[node_idx].cfvalues_c.data_mut().resize(size, 0);
+                    self.node_arena[node_idx]
+                        .cfvalues_c
+                        .data_mut()
+                        .resize(size, 0);
                 } else {
-                    self.node_arena[node_idx].cfvalues.vec_mut().resize(size, 0.0);
+                    self.node_arena[node_idx]
+                        .cfvalues
+                        .vec_mut()
+                        .resize(size, 0.0);
                 }
                 // M4-4 修正:chance 節點若 prev_action==Chance(all-in 後自動發牌鏈)→ slab `has_cfvalues_ip()`
                 //   (=`matches!(prev_action,None|Chance)`)為 true → 此處配 IP 節點級 CFV,使 finalize 末
@@ -1109,9 +1277,15 @@ impl SlabGame {
                     0
                 };
                 if self.compression_enabled {
-                    self.node_arena[node_idx].cfvalues_ip_c.data_mut().resize(ip_size, 0);
+                    self.node_arena[node_idx]
+                        .cfvalues_ip_c
+                        .data_mut()
+                        .resize(ip_size, 0);
                 } else {
-                    self.node_arena[node_idx].cfvalues_ip.vec_mut().resize(ip_size, 0.0);
+                    self.node_arena[node_idx]
+                        .cfvalues_ip
+                        .vec_mut()
+                        .resize(ip_size, 0.0);
                 }
                 continue;
             }
@@ -1126,24 +1300,45 @@ impl SlabGame {
             // Phase D:壓縮模式配 u16/i16 陣列(取代 f32);scale 初值 0(CompCell default)。
             // 首迭代 decode 讀 scale=0 → 0(累積初值正確);regret-matching 讀全 0 → 均勻策略(同 f32 路徑)。
             if self.compression_enabled {
-                self.node_arena[node_idx].strategy_c.data_mut().resize(size, 0u16);
-                self.node_arena[node_idx].regrets_c.data_mut().resize(size, 0i16);
+                self.node_arena[node_idx]
+                    .strategy_c
+                    .data_mut()
+                    .resize(size, 0u16);
+                self.node_arena[node_idx]
+                    .regrets_c
+                    .data_mut()
+                    .resize(size, 0i16);
                 // cfvalues_c:finalize-only(陷阱⑦),迭代中不碰。
-                self.node_arena[node_idx].cfvalues_c.data_mut().resize(size, 0i16);
+                self.node_arena[node_idx]
+                    .cfvalues_c
+                    .data_mut()
+                    .resize(size, 0i16);
                 // M4-4:subgame-root 配 IP 節點級 CFV 的 int16 變體(對齊 f32 路徑的 cfvalues_ip)。
                 let ip_size = if self.node_arena[node_idx].has_cfvalues_ip() {
                     self.num_private_hands(1) // IP = player 1
                 } else {
                     0
                 };
-                self.node_arena[node_idx].cfvalues_ip_c.data_mut().resize(ip_size, 0i16);
+                self.node_arena[node_idx]
+                    .cfvalues_ip_c
+                    .data_mut()
+                    .resize(ip_size, 0i16);
             } else {
-                self.node_arena[node_idx].strategy.vec_mut().resize(size, 0.0);
-                self.node_arena[node_idx].regrets.vec_mut().resize(size, 0.0);
+                self.node_arena[node_idx]
+                    .strategy
+                    .vec_mut()
+                    .resize(size, 0.0);
+                self.node_arena[node_idx]
+                    .regrets
+                    .vec_mut()
+                    .resize(size, 0.0);
                 // cfvalues:決策節點存「各動作 CFV」(= num_actions*num_hands),
                 // 由 finalize(cfvalue_recursive save=true)寫入,供 M4 查詢每動作 EV。
                 // 📌 來源 base.rs:795-797(num_elements for cfvalues)
-                self.node_arena[node_idx].cfvalues.vec_mut().resize(size, 0.0);
+                self.node_arena[node_idx]
+                    .cfvalues
+                    .vec_mut()
+                    .resize(size, 0.0);
                 // M4-2:subgame-root(prev_action ∈ {None, Chance})節點另配 IP(player 1)
                 // **節點級逐手 CFV**(= num IP hands,非 ×num_actions),供 interpreter
                 // expected_values(IP) 在「IP 非行動方」的 subgame-root 查到 IP EV。
@@ -1153,7 +1348,10 @@ impl SlabGame {
                 } else {
                     0
                 };
-                self.node_arena[node_idx].cfvalues_ip.vec_mut().resize(ip_size, 0.0);
+                self.node_arena[node_idx]
+                    .cfvalues_ip
+                    .vec_mut()
+                    .resize(ip_size, 0.0);
             }
         }
     }
@@ -1163,8 +1361,8 @@ impl SlabGame {
     pub fn set_compression(&mut self, enabled: bool) {
         self.compression_enabled = enabled;
         self.is_solved = false; // 清空累積量 → 回到未解狀態(防 solve 後切換使 finalize no-op)
-        // 清空兩種模式的 per-node 儲存 + scale,回收記憶體;allocate_memory 依新 flag 配置活躍陣列。
-        // scale 用 set_scale_mut(安全 &mut 路徑,非熱路徑 UnsafeCell)。
+                                // 清空兩種模式的 per-node 儲存 + scale,回收記憶體;allocate_memory 依新 flag 配置活躍陣列。
+                                // scale 用 set_scale_mut(安全 &mut 路徑,非熱路徑 UnsafeCell)。
         for node in &mut self.node_arena {
             node.strategy.vec_mut().clear();
             node.strategy.vec_mut().shrink_to_fit();
@@ -1301,10 +1499,7 @@ impl SlabGame {
 
     /// 把巢狀 `Vec<Vec<Vec<f32>>>` 推進 arena,回傳每段起始 offset(空段=0 哨兵)。
     /// 📌 base.rs:1286-1305(逐字)。
-    fn push_vec_to_arena_f32(
-        arena: &mut Vec<f32>,
-        vec: Vec<Vec<Vec<f32>>>,
-    ) -> Vec<Vec<usize>> {
+    fn push_vec_to_arena_f32(arena: &mut Vec<f32>, vec: Vec<Vec<Vec<f32>>>) -> Vec<Vec<usize>> {
         let mut ret = Vec::with_capacity(vec.len());
         for outer in vec.into_iter() {
             let mut indices = Vec::with_capacity(outer.len());
@@ -1330,10 +1525,7 @@ impl SlabGame {
     }
 
     /// 同 `push_vec_to_arena_f32`,但來源為 `f64`(推進時轉 `f32`)。📌 base.rs:1308-1327(逐字)。
-    fn push_vec_to_arena_f64(
-        arena: &mut Vec<f32>,
-        vec: Vec<Vec<Vec<f64>>>,
-    ) -> Vec<Vec<usize>> {
+    fn push_vec_to_arena_f64(arena: &mut Vec<f32>, vec: Vec<Vec<Vec<f64>>>) -> Vec<Vec<usize>> {
         let mut ret = Vec::with_capacity(vec.len());
         for outer in vec.into_iter() {
             let mut indices = Vec::with_capacity(outer.len());
@@ -1398,8 +1590,7 @@ impl SlabGame {
                     indices.push(arena.len());
                     let player_mask: u64 = (1u64 << c1.index()) | (1u64 << c2.index());
                     for &(c3, c4) in opponent_cards {
-                        let opponent_mask: u64 =
-                            (1u64 << c3.index()) | (1u64 << c4.index());
+                        let opponent_mask: u64 = (1u64 << c3.index()) | (1u64 << c4.index());
                         if player_mask & opponent_mask != 0 {
                             arena.push(0.0); // 英雄/對手手撞 → 權重 0
                         } else {
@@ -1429,11 +1620,7 @@ impl SlabGame {
         let fixed_turn = self.card_config.turn.map(|c| c.index());
         let fixed_river = self.card_config.river.map(|c| c.index());
         // 📌 base.rs:869。`isomorphism_card_turn` 由 check_and_init 算出(M1-X2)。
-        let skip_turn_mask: u64 = self
-            .isomorphism_card_turn
-            .iter()
-            .map(|&c| 1u64 << c)
-            .sum();
+        let skip_turn_mask: u64 = self.isomorphism_card_turn.iter().map(|&c| 1u64 << c).sum();
 
         // 3-f. turn 表(turn 層 fold 終端;turn-initial / flop-initial,river 未發才建)。
         //      外層 0..52 以**原始 turn card** 定址;非當前 turn / 被消去 turn / 撞 flop → 空。
@@ -1463,8 +1650,7 @@ impl SlabGame {
                         }
                         let mut inner = Vec::with_capacity(opponent_cards.len());
                         for &(c3, c4) in opponent_cards {
-                            let opponent_mask: u64 =
-                                (1u64 << c3.index()) | (1u64 << c4.index());
+                            let opponent_mask: u64 = (1u64 << c3.index()) | (1u64 << c4.index());
                             if (player_mask | bit_turn) & opponent_mask != 0 {
                                 inner.push(0.0); // 對手手撞 → 權重 0
                             } else {
@@ -1542,8 +1728,7 @@ impl SlabGame {
                         }
                         outer.push(arena.len());
                         for &(c3, c4) in opponent_cards {
-                            let opponent_mask: u64 =
-                                (1u64 << c3.index()) | (1u64 << c4.index());
+                            let opponent_mask: u64 = (1u64 << c3.index()) | (1u64 << c4.index());
                             if (player_mask | board_mask) & opponent_mask != 0 {
                                 arena.push(0.0); // 對手手衝突 → 權重 0(offset 仍有效)
                             } else {
@@ -1619,7 +1804,10 @@ impl SlabGame {
                     // 代表 river(非同構則自身、入 children;同構則查代表)。📌 base.rs:1034-1042
                     let pos = iso_card.iter().position(|&c| c == river);
                     let (river_ref, swap_option) = if let Some(pos) = pos {
-                        (children[iso_ref[pos] as usize], Some(&iso_swap[river as usize & 3]))
+                        (
+                            children[iso_ref[pos] as usize],
+                            Some(&iso_swap[river as usize & 3]),
+                        )
                     } else {
                         children.push(river);
                         (river, None)
@@ -1653,7 +1841,10 @@ impl SlabGame {
                             Self::apply_swap(&mut str_buf, &swap[player ^ 1]);
                             (&num_buf, &str_buf)
                         } else {
-                            (&arena[index..index + opponent_len], opponent_strength.as_slice())
+                            (
+                                &arena[index..index + opponent_len],
+                                opponent_strength.as_slice(),
+                            )
                         };
 
                         for ((dst, &num), &strength) in inner.iter_mut().zip(num_ref).zip(str_ref) {
@@ -1774,7 +1965,11 @@ impl SlabGame {
 
         if node.player & PLAYER_FOLD_FLAG == PLAYER_FOLD_FLAG {
             let folded_player = (node.player & PLAYER_MASK) as usize;
-            let payoff = if folded_player != player { amount_win } else { amount_lose };
+            let payoff = if folded_player != player {
+                amount_win
+            } else {
+                amount_lose
+            };
             // 📌 base.rs:279-285:river-fold → num_river;turn-fold → num_turn;flop-fold → num_flop。
             let indices = if let Some(river) = node.river {
                 let turn = node.turn.expect("river 已發 → turn 必已發");
@@ -1807,7 +2002,7 @@ impl SlabGame {
                 &self.bunching_arena,
                 opponent_len,
                 &self.bunching_strength[pair_idx][player ^ 1], // 對手強度向量
-                &self.bunching_strength[pair_idx][player],      // 英雄逐手強度
+                &self.bunching_strength[pair_idx][player],     // 英雄逐手強度
             );
         }
     }
@@ -1894,7 +2089,10 @@ impl SlabGame {
             let cur = self.current_node_idx();
             let node_turn = self.node_arena[cur].turn;
             let node_river = self.node_arena[cur].river;
-            let mut w_rep = [self.interp_weights[0].clone(), self.interp_weights[1].clone()];
+            let mut w_rep = [
+                self.interp_weights[0].clone(),
+                self.interp_weights[1].clone(),
+            ];
             self.apply_interp_swap(&mut w_rep[0], 0, true);
             self.apply_interp_swap(&mut w_rep[1], 1, true);
             for player in 0..2 {
@@ -2007,9 +2205,8 @@ impl SlabGame {
                 i += 1;
             }
             let (c1, c2) = player_cards[index as usize];
-            let opp_w = weight_sum
-                - weight_minus[c1.index() as usize]
-                - weight_minus[c2.index() as usize];
+            let opp_w =
+                weight_sum - weight_minus[c1.index() as usize] - weight_minus[c2.index() as usize];
             result[index as usize] += amount * opp_w;
         }
 
@@ -2028,9 +2225,8 @@ impl SlabGame {
                 i -= 1;
             }
             let (c1, c2) = player_cards[index as usize];
-            let opp_w = weight_sum
-                - weight_minus[c1.index() as usize]
-                - weight_minus[c2.index() as usize];
+            let opp_w =
+                weight_sum - weight_minus[c1.index() as usize] - weight_minus[c2.index() as usize];
             result[index as usize] -= amount * opp_w;
         }
     }
@@ -2165,7 +2361,11 @@ impl Game for SlabGame {
             // 有人棄牌(📌 evaluation.rs:41-93)。板態感知:river 終端用 (turn,river) 表;
             // turn-fold 終端(river=None)用 flop+turn 板的 valid_indices_turn(📌 evaluation.rs:49-55)。
             let folded_player = (node.player & PLAYER_MASK) as usize;
-            let payoff = if folded_player != player { amount_win } else { amount_lose };
+            let payoff = if folded_player != player {
+                amount_win
+            } else {
+                amount_lose
+            };
             let valid: &[Vec<u16>; 2] = if let Some(river) = node.river {
                 // river 終端:(turn,river) pair 表
                 let turn = node.turn.expect("river 已發 → turn 必已發");
@@ -2189,7 +2389,9 @@ impl Game for SlabGame {
             );
         } else {
             // showdown,無 rake,2-pass(📌 evaluation.rs:95-151)。showdown 恆在 river。
-            let river = node.river.expect("showdown 必在 river(turn 終端只會是 fold)");
+            let river = node
+                .river
+                .expect("showdown 必在 river(turn 終端只會是 fold)");
             let turn = node.turn.expect("river 已發 → turn 必已發");
             let hs = &self.hand_strength[card_pair_to_index(turn.index(), river.index())];
             slab_equity::terminal_showdown_norake(
@@ -2260,13 +2462,39 @@ fn chance_skip_mask(
 /// 同構下各代表子樹形狀可不同(river 子數依 turn 花色)→ **逐代表加總**(非乘),對齊 oracle
 /// count_num_nodes 的 turn_coef/river_coef(base.rs:589-615)。無同構時 skip 為空 → 等同舊「乘 N」。
 /// 📌 來源 base.rs:588-615
+fn should_truncate_turn_boundary(
+    player: u8,
+    turn: Option<Card>,
+    river: Option<Card>,
+    prev_action: Action,
+    cutoff: bool,
+) -> bool {
+    cutoff
+        && turn.is_some()
+        && river.is_none()
+        && player & (PLAYER_TERMINAL_FLAG | PLAYER_CHANCE_FLAG) == 0
+        && matches!(prev_action, Action::Chance(_))
+}
+
 pub(crate) fn count_action_nodes_with_board(
     node: NodeView,
     board_mask: u64,
     parent_turn: Option<Card>,
+    parent_river: Option<Card>,
     iso_card_turn: &[u8],
     iso_card_river: &[Vec<u8>; 4],
+    truncate_at_turn: bool,
+    prev_action: Action,
 ) -> usize {
+    if should_truncate_turn_boundary(
+        node.player(),
+        parent_turn,
+        parent_river,
+        prev_action,
+        truncate_at_turn,
+    ) {
+        return 1;
+    }
     if node.is_terminal() {
         1
     } else if node.is_chance() {
@@ -2289,21 +2517,31 @@ pub(crate) fn count_action_nodes_with_board(
                 node.child(0),
                 child_mask,
                 child_turn,
+                if dealing_turn {
+                    None
+                } else {
+                    Some(Card::from_index(card).unwrap())
+                },
                 iso_card_turn,
                 iso_card_river,
+                truncate_at_turn,
+                Action::Chance(Card::from_index(card).unwrap()),
             );
         }
         total
     } else {
         1 + node
             .actions_and_children()
-            .map(|(_, c)| {
+            .map(|(action, c)| {
                 count_action_nodes_with_board(
                     c,
                     board_mask,
                     parent_turn,
+                    parent_river,
                     iso_card_turn,
                     iso_card_river,
+                    truncate_at_turn,
+                    action,
                 )
             })
             .sum::<usize>()
@@ -2324,6 +2562,8 @@ fn build_tree_recursive(
     board_mask: u64,
     iso_card_turn: &[u8],
     iso_card_river: &[Vec<u8>; 4],
+    truncate_at_turn: bool,
+    prev_action: Action,
 ) {
     // 設定當前節點基礎屬性(turn/river 由 parent 傳入)
     // 📌 來源 base.rs:684-686
@@ -2331,6 +2571,18 @@ fn build_tree_recursive(
     arena[node_idx].amount = action_node.amount();
     arena[node_idx].turn = parent_turn;
     arena[node_idx].river = parent_river;
+
+    if should_truncate_turn_boundary(
+        action_node.player(),
+        parent_turn,
+        parent_river,
+        prev_action,
+        truncate_at_turn,
+    ) {
+        arena[node_idx].children = node_idx..node_idx;
+        arena[node_idx].num_actions = 0;
+        return;
+    }
 
     if arena[node_idx].is_terminal() {
         return;
@@ -2375,6 +2627,8 @@ fn build_tree_recursive(
                 child_mask,
                 iso_card_turn,
                 iso_card_river,
+                truncate_at_turn,
+                Action::Chance(card),
             );
         }
         return;
@@ -2407,6 +2661,8 @@ fn build_tree_recursive(
             board_mask,
             iso_card_turn,
             iso_card_river,
+            truncate_at_turn,
+            action,
         );
     }
 }
@@ -2426,6 +2682,40 @@ fn build_tree_recursive(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tb4_cutoff_predicate_requires_first_post_turn_decision_after_chance() {
+        let turn = Some(Card::new(Rank::Queen, Suit::Hearts));
+        let river = Some(Card::new(Rank::Two, Suit::Clubs));
+        let chance = Action::Chance(Card::new(Rank::Ace, Suit::Spades));
+
+        assert!(should_truncate_turn_boundary(0, turn, None, chance, true));
+        for action in [
+            Action::Check,
+            Action::Call,
+            Action::Bet(10),
+            Action::Raise(20),
+        ] {
+            assert!(!should_truncate_turn_boundary(0, turn, None, action, true));
+        }
+        assert!(!should_truncate_turn_boundary(
+            PLAYER_TERMINAL_FLAG,
+            turn,
+            None,
+            chance,
+            true
+        ));
+        assert!(!should_truncate_turn_boundary(
+            PLAYER_CHANCE_FLAG,
+            turn,
+            None,
+            chance,
+            true
+        ));
+        assert!(!should_truncate_turn_boundary(0, None, None, chance, true));
+        assert!(!should_truncate_turn_boundary(0, turn, river, chance, true));
+        assert!(!should_truncate_turn_boundary(0, turn, None, chance, false));
+    }
     use slab_core::{Action, Card, Rank, Suit};
     use slab_tree::action_tree::{ActionTree, BoardState, TreeConfig};
     use slab_tree::bet_size::{BetSizeOptions, DonkSizeOptions};
@@ -2494,8 +2784,7 @@ mod tests {
             river: None,
         };
         // private_cards:以 flop board_mask 過濾(isomorphism 僅用其建 swap 清單)。
-        let flop_mask =
-            (1u64 << qh.index()) | (1u64 << jh.index()) | (1u64 << two_h.index());
+        let flop_mask = (1u64 << qh.index()) | (1u64 << jh.index()) | (1u64 << two_h.index());
         let pc = [
             cfg.range[0].get_hands_weights(flop_mask).0,
             cfg.range[1].get_hands_weights(flop_mask).0,
@@ -2509,12 +2798,27 @@ mod tests {
         // 代表 turn 子 = 49 − 26 = 23(clubs 13 + hearts 10)。
         assert_eq!(49 - card_turn.len(), 23, "代表 turn 子應為 23");
         // 被消去牌的 ref 必指向合法代表索引(< 23)。
-        assert!(ref_turn.iter().all(|&r| (r as usize) < 23), "ref 應 < 代表數");
+        assert!(
+            ref_turn.iter().all(|&r| (r as usize) < 23),
+            "ref 應 < 代表數"
+        );
         // 被消去花色(1/3)有 swap 清單;代表花色(0/2)無。
-        assert!(!swap_turn[1].iter().all(|v| v.is_empty()), "diamonds(1) 應有 swap");
-        assert!(!swap_turn[3].iter().all(|v| v.is_empty()), "spades(3) 應有 swap");
-        assert!(swap_turn[0].iter().all(|v| v.is_empty()), "clubs(0) 代表 → 無 swap");
-        assert!(swap_turn[2].iter().all(|v| v.is_empty()), "hearts(2) 代表 → 無 swap");
+        assert!(
+            !swap_turn[1].iter().all(|v| v.is_empty()),
+            "diamonds(1) 應有 swap"
+        );
+        assert!(
+            !swap_turn[3].iter().all(|v| v.is_empty()),
+            "spades(3) 應有 swap"
+        );
+        assert!(
+            swap_turn[0].iter().all(|v| v.is_empty()),
+            "clubs(0) 代表 → 無 swap"
+        );
+        assert!(
+            swap_turn[2].iter().all(|v| v.is_empty()),
+            "hearts(2) 代表 → 無 swap"
+        );
     }
 
     // ── M1-X2:彩虹翻牌(無花色重複)→ 無 turn 同構 ────────────────────────
@@ -2570,10 +2874,22 @@ mod tests {
         assert_eq!(card_turn.len(), 13, "two-tone flop 應只消去 spades(13 張)");
         assert_eq!(ref_turn.len(), 13, "13 個被消去牌各對應一代表");
         // 被消去花色 spades(3)有 swap;diamonds(1,其代表)與 clubs(0)/hearts(2)無。
-        assert!(!swap_turn[3].iter().all(|v| v.is_empty()), "spades(3) 應有 swap");
-        assert!(swap_turn[1].iter().all(|v| v.is_empty()), "diamonds(1) 代表 → 無 swap");
-        assert!(swap_turn[0].iter().all(|v| v.is_empty()), "clubs(0) 代表 → 無 swap");
-        assert!(swap_turn[2].iter().all(|v| v.is_empty()), "hearts(2) 代表 → 無 swap");
+        assert!(
+            !swap_turn[3].iter().all(|v| v.is_empty()),
+            "spades(3) 應有 swap"
+        );
+        assert!(
+            swap_turn[1].iter().all(|v| v.is_empty()),
+            "diamonds(1) 代表 → 無 swap"
+        );
+        assert!(
+            swap_turn[0].iter().all(|v| v.is_empty()),
+            "clubs(0) 代表 → 無 swap"
+        );
+        assert!(
+            swap_turn[2].iter().all(|v| v.is_empty()),
+            "hearts(2) 代表 → 無 swap"
+        );
     }
 
     // ── solver smoke:在真實 river spot 跑 DCFR+ 迭代,端到端無 panic + 遺憾累積 ──
@@ -2589,7 +2905,11 @@ mod tests {
         assert!(any_nonzero, "迭代後應有累積策略(strategy 非全零)");
         // 全為有限值(無 NaN/Inf → regret-matching/fma/折扣更新數值穩定)
         let all_finite = game.node_arena.iter().all(|n| {
-            n.strategy.as_slice().iter().chain(n.regrets.as_slice().iter()).all(|&x| x.is_finite())
+            n.strategy
+                .as_slice()
+                .iter()
+                .chain(n.regrets.as_slice().iter())
+                .all(|&x| x.is_finite())
         });
         assert!(all_finite, "策略/遺憾應全為有限值(無 NaN/Inf)");
     }
@@ -2609,7 +2929,8 @@ mod tests {
         let ev0 = g0.current_ev();
 
         // int16 壓縮(直接建構,避免 f32 peak)
-        let mut g1 = SlabGame::new_compressed(make_river_card_config(), make_river_action_tree()).unwrap();
+        let mut g1 =
+            SlabGame::new_compressed(make_river_card_config(), make_river_action_tree()).unwrap();
         let m1 = g1.memory_usage();
         let e1_init = g1.compute_exploitability();
         g1.run_iterations(T);
@@ -2618,20 +2939,39 @@ mod tests {
 
         // ① 記憶體砍半
         let ratio = m1 as f64 / m0 as f64;
-        assert!((0.45..=0.55).contains(&ratio), "int16 記憶體應 ~50%:{m1}/{m0}={ratio:.3}");
+        assert!(
+            (0.45..=0.55).contains(&ratio),
+            "int16 記憶體應 ~50%:{m1}/{m0}={ratio:.3}"
+        );
 
         // ② 壓縮路徑真的更新了節點(strategy_c 有非零 → solve 的壓縮分支執行了)
-        let any_nonzero = g1.node_arena.iter().any(|n| n.strategy_c.as_slice().iter().any(|&x| x != 0));
+        let any_nonzero = g1
+            .node_arena
+            .iter()
+            .any(|n| n.strategy_c.as_slice().iter().any(|&x| x != 0));
         assert!(any_nonzero, "壓縮模式迭代後 strategy_c 應有非零值");
 
         // ③ EV 有限 + 零和 + 對 f32 容差內
         assert!(ev1[0].is_finite() && ev1[1].is_finite(), "int16 EV 應有限");
-        assert!((ev1[0] + ev1[1]).abs() < 0.05, "int16 EV 應零和:{}+{}", ev1[0], ev1[1]);
-        assert!((ev1[0] - ev0[0]).abs() < 0.1, "int16 EV 對 f32 容差:f32={} int16={}", ev0[0], ev1[0]);
+        assert!(
+            (ev1[0] + ev1[1]).abs() < 0.05,
+            "int16 EV 應零和:{}+{}",
+            ev1[0],
+            ev1[1]
+        );
+        assert!(
+            (ev1[0] - ev0[0]).abs() < 0.1,
+            "int16 EV 對 f32 容差:f32={} int16={}",
+            ev0[0],
+            ev1[0]
+        );
 
         // ④ exploitability 隨迭代下降(壓縮路徑收斂)
         assert!(e1 < e1_init, "int16 exploitability 應下降:{e1_init}→{e1}");
-        assert!(e1 >= 0.0 && e1.is_finite(), "int16 exploitability 應有限非負:{e1}");
+        assert!(
+            e1 >= 0.0 && e1.is_finite(),
+            "int16 exploitability 應有限非負:{e1}"
+        );
 
         // ⑤ root 平均策略是合法分佈(每手各動作機率和 ≈ 1)
         let strat = g1.root_average_strategy();
@@ -2639,7 +2979,10 @@ mod tests {
         let nh = g1.num_private_hands(0);
         for h in 0..nh {
             let s: f32 = (0..na).map(|a| strat[a * nh + h]).sum();
-            assert!((s - 1.0).abs() < 1e-3, "壓縮 root 策略 hand {h} 機率和={s} 應≈1");
+            assert!(
+                (s - 1.0).abs() < 1e-3,
+                "壓縮 root 策略 hand {h} 機率和={s} 應≈1"
+            );
         }
         eprintln!("int16 river smoke: expl f32 {e0_init:.4}→{e0:.4} / int16 {e1_init:.4}→{e1:.4}, mem {:.0}%", 100.0 * ratio);
     }
@@ -2652,7 +2995,11 @@ mod tests {
 
         // back_to_root:當前 = root、history 空、非終端
         game.back_to_root();
-        assert_eq!(game.current_node_idx(), game.root_index, "root_to_back 後當前=root");
+        assert_eq!(
+            game.current_node_idx(),
+            game.root_index,
+            "root_to_back 後當前=root"
+        );
         assert!(game.history().is_empty(), "root history 應空");
         assert!(!game.is_terminal_node(), "root 非終端");
         assert!(!game.is_chance_node(), "river spot root 非 chance");
@@ -2662,7 +3009,10 @@ mod tests {
         let s_root = game.root_average_strategy();
         assert_eq!(s_interp.len(), s_root.len(), "strategy 長度");
         for (a, b) in s_interp.iter().zip(&s_root) {
-            assert!((a - b).abs() < 1e-6, "interpreter strategy 應 = root_average_strategy");
+            assert!(
+                (a - b).abs() < 1e-6,
+                "interpreter strategy 應 = root_average_strategy"
+            );
         }
 
         // root 動作集非空(OOP 決策)
@@ -2677,15 +3027,26 @@ mod tests {
         assert_ne!(game.current_node_idx(), game.root_index, "play 後當前≠root");
         if na > 1 {
             let w_after: f32 = game.interp_weights[0].iter().sum();
-            assert!(w_after <= w_before + 1e-6, "play 後 OOP reach 應 ≤(策略 ∈[0,1] 乘進)");
+            assert!(
+                w_after <= w_before + 1e-6,
+                "play 後 OOP reach 應 ≤(策略 ∈[0,1] 乘進)"
+            );
         }
 
         // apply_history 冪等(重放同序列 → 同節點)
         let target = game.current_node_idx();
         let h = game.history().to_vec();
         game.apply_history(&h);
-        assert_eq!(game.history(), h.as_slice(), "apply_history 重放後 history 一致");
-        assert_eq!(game.current_node_idx(), target, "apply_history 重放後當前節點一致");
+        assert_eq!(
+            game.history(),
+            h.as_slice(),
+            "apply_history 重放後 history 一致"
+        );
+        assert_eq!(
+            game.current_node_idx(),
+            target,
+            "apply_history 重放後當前節點一致"
+        );
 
         // current_board:river spot = flop3 + turn + river = 5 張
         assert_eq!(game.current_board().len(), 5, "river spot board=5 張");
@@ -2699,8 +3060,14 @@ mod tests {
         // 早停關閉(target=0)→ 跑滿迭代
         let final_expl = game.solve(300, 0.0);
         eprintln!("exploitability: initial={initial:.4} final={final_expl:.4}");
-        assert!(initial > 0.0, "初始(均勻策略)exploitability 應為正,got {initial}");
-        assert!(final_expl >= -1e-2, "exploitability 不應為負,got {final_expl}");
+        assert!(
+            initial > 0.0,
+            "初始(均勻策略)exploitability 應為正,got {initial}"
+        );
+        assert!(
+            final_expl >= -1e-2,
+            "exploitability 不應為負,got {final_expl}"
+        );
         assert!(final_expl < initial, "exploitability 應隨迭代下降");
         // DCFR+ 河道收斂快:300 迭代應 ≥10× 下降
         assert!(
@@ -2727,7 +3094,10 @@ mod tests {
             let player_id = node.player() & (PLAYER_MASK as usize);
             let expected = node.num_actions * game.num_private_hands(player_id);
             assert_eq!(node.cfvalues.len(), expected, "cfvalues 長度應={expected}");
-            assert!(node.cfvalues.as_slice().iter().all(|&x| x.is_finite()), "cfvalues 應全有限");
+            assert!(
+                node.cfvalues.as_slice().iter().all(|&x| x.is_finite()),
+                "cfvalues 應全有限"
+            );
         }
         assert!(any_decision, "應至少有一個決策節點");
 
@@ -2750,10 +3120,7 @@ mod tests {
 
         for h in 0..num_hands {
             let sum: f32 = (0..num_actions).map(|a| strat[a * num_hands + h]).sum();
-            assert!(
-                (sum - 1.0).abs() < 1e-3,
-                "hand {h} 策略總和應≈1,got {sum}"
-            );
+            assert!((sum - 1.0).abs() < 1e-3, "hand {h} 策略總和應≈1,got {sum}");
         }
     }
 
@@ -2819,8 +3186,14 @@ mod tests {
         g.reset_for_resolve().unwrap();
         let expl_initial = g.compute_exploitability();
         let expl = g.solve(300, 0.0);
-        assert!(expl.is_finite() && expl >= -1e-2, "受限重解 expl 應有限非負,got {expl}");
-        assert!(expl < expl_initial, "受限重解 expl 應下降:{expl_initial}→{expl}");
+        assert!(
+            expl.is_finite() && expl >= -1e-2,
+            "受限重解 expl 應有限非負,got {expl}"
+        );
+        assert!(
+            expl < expl_initial,
+            "受限重解 expl 應下降:{expl_initial}→{expl}"
+        );
 
         // ① root 策略恆 = 鎖定分佈(凍結:solve 不更新鎖定節點)
         let s = g.root_average_strategy();
@@ -2845,7 +3218,10 @@ mod tests {
             .zip(&ip_locked)
             .map(|(a, b)| (a - b).abs())
             .fold(0.0f32, f32::max);
-        assert!(max_diff > 1e-3, "鎖定重解後 IP 回應應改變(max_diff={max_diff})");
+        assert!(
+            max_diff > 1e-3,
+            "鎖定重解後 IP 回應應改變(max_diff={max_diff})"
+        );
         eprintln!("lock gate: expl {expl_initial:.4}→{expl:.4}, IP max_diff={max_diff:.4}");
     }
 
@@ -2885,18 +3261,28 @@ mod tests {
         // 受限重解
         g.reset_for_resolve().unwrap();
         let expl = g.solve(300, 0.0);
-        assert!(expl.is_finite() && expl >= -1e-2, "部分鎖定重解 expl 應有限非負,got {expl}");
+        assert!(
+            expl.is_finite() && expl >= -1e-2,
+            "部分鎖定重解 expl 應有限非負,got {expl}"
+        );
 
         let s = g.root_average_strategy();
         // 鎖定手:恆 = 鎖定分佈
         for h in 0..half {
-            assert!((s[nh + h] - 1.0).abs() < 1e-6, "鎖定手 h{h} 應凍結 100% a1,got {}", s[nh + h]);
+            assert!(
+                (s[nh + h] - 1.0).abs() < 1e-6,
+                "鎖定手 h{h} 應凍結 100% a1,got {}",
+                s[nh + h]
+            );
         }
         // 未鎖手:合法分佈(總和≈1)且整體非全 a1(有訓練自由度)
         let mut any_free = false;
         for h in half..nh {
             let sum: f32 = (0..na).map(|a| s[a * nh + h]).sum();
-            assert!((sum - 1.0).abs() < 1e-3, "未鎖手 h{h} 應為合法分佈,sum={sum}");
+            assert!(
+                (sum - 1.0).abs() < 1e-3,
+                "未鎖手 h{h} 應為合法分佈,sum={sum}"
+            );
             if s[nh + h] < 0.99 {
                 any_free = true;
             }
@@ -2913,7 +3299,10 @@ mod tests {
             SlabGame::new_compressed(make_river_card_config(), make_river_action_tree()).unwrap();
         gc.run_iterations(10);
         gc.back_to_root();
-        assert!(gc.lock_current_node_strategy(&[]).is_err(), "壓縮模式應拒絕鎖定");
+        assert!(
+            gc.lock_current_node_strategy(&[]).is_err(),
+            "壓縮模式應拒絕鎖定"
+        );
 
         let mut g = SlabGame::new(make_river_card_config(), make_river_action_tree()).unwrap();
         g.run_iterations(10);
@@ -2921,7 +3310,11 @@ mod tests {
         let na = g.node_arena[g.root_index].num_actions;
         let nh = g.num_private_hands(0);
         // 長度錯誤
-        assert!(g.lock_current_node_strategy(&vec![1.0; na * nh - 1]).is_err(), "長度錯誤應拒絕");
+        assert!(
+            g.lock_current_node_strategy(&vec![1.0; na * nh - 1])
+                .is_err(),
+            "長度錯誤應拒絕"
+        );
         // 負值
         let mut bad = vec![1.0f32; na * nh];
         bad[0] = -0.5;
@@ -2936,8 +3329,15 @@ mod tests {
         for a in 0..na {
             zerocol[a * nh] = 0.0;
         }
-        assert!(g.lock_current_node_strategy(&zerocol).is_ok(), "零欄=部分鎖定應合法");
-        assert_eq!(g.current_node_locked_hand_count(), nh - 1, "部分鎖定手數 = nh-1");
+        assert!(
+            g.lock_current_node_strategy(&zerocol).is_ok(),
+            "零欄=部分鎖定應合法"
+        );
+        assert_eq!(
+            g.current_node_locked_hand_count(),
+            nh - 1,
+            "部分鎖定手數 = nh-1"
+        );
         assert!(g.unlock_current_node().is_ok());
         // 未鎖 unlock
         assert!(g.unlock_current_node().is_err(), "未鎖定節點 unlock 應拒絕");
@@ -2990,15 +3390,34 @@ mod tests {
             "IP EV slab={} oracle={ORACLE_EV_IP}",
             ev[1]
         );
-        assert!((ev[0] + ev[1]).abs() < 0.05, "EV 應零和,got {}+{}", ev[0], ev[1]);
+        assert!(
+            (ev[0] + ev[1]).abs() < 0.05,
+            "EV 應零和,got {}+{}",
+            ev[0],
+            ev[1]
+        );
 
         // ③ root 動作集一致:[Check, Bet(120), AllIn(900)]
         let root_children = game.node_arena[game.root_index].children.clone();
-        let actions: Vec<Action> = root_children.map(|c| game.node_arena[c].prev_action).collect();
+        let actions: Vec<Action> = root_children
+            .map(|c| game.node_arena[c].prev_action)
+            .collect();
         assert_eq!(actions.len(), 3, "root 動作數,got {actions:?}");
-        assert!(matches!(actions[0], Action::Check), "action0={:?}", actions[0]);
-        assert!(matches!(actions[1], Action::Bet(120)), "action1={:?}", actions[1]);
-        assert!(matches!(actions[2], Action::AllIn(900)), "action2={:?}", actions[2]);
+        assert!(
+            matches!(actions[0], Action::Check),
+            "action0={:?}",
+            actions[0]
+        );
+        assert!(
+            matches!(actions[1], Action::Bet(120)),
+            "action1={:?}",
+            actions[1]
+        );
+        assert!(
+            matches!(actions[2], Action::AllIn(900)),
+            "action2={:?}",
+            actions[2]
+        );
 
         // ④ root 動作頻率(原始權重加權)對 oracle 差 < 2%
         let num_hands = game.num_private_hands(0);
@@ -3050,13 +3469,22 @@ mod tests {
         // 摘要 helper(鏡像 oracle:weight = 玩家**導覽 reach** interp_weights)。
         let summ = |vals: &[f32], w: &[f32]| -> (f64, f32, f32, f32) {
             let wsum: f64 = w.iter().map(|&x| x as f64).sum();
-            let wmean =
-                vals.iter().zip(w.iter()).map(|(&v, &x)| v as f64 * x as f64).sum::<f64>() / wsum;
+            let wmean = vals
+                .iter()
+                .zip(w.iter())
+                .map(|(&v, &x)| v as f64 * x as f64)
+                .sum::<f64>()
+                / wsum;
             let n = vals.len();
             (wmean, vals[0], vals[n / 2], vals[n - 1])
         };
         let chk = |tag: &str, got: (f64, f32, f32, f32), exp: (f64, f32, f32, f32), tol: f64| {
-            assert!((got.0 - exp.0).abs() < tol, "{tag} wmean slab={} oracle={}", got.0, exp.0);
+            assert!(
+                (got.0 - exp.0).abs() < tol,
+                "{tag} wmean slab={} oracle={}",
+                got.0,
+                exp.0
+            );
             assert!(
                 (got.1 as f64 - exp.1 as f64).abs() < tol,
                 "{tag} v0 slab={} oracle={}",
@@ -3082,27 +3510,83 @@ mod tests {
         game.cache_normalized_weights();
         let w_oop = game.interp_weights[0].clone();
         let w_ip = game.interp_weights[1].clone();
-        chk("ROOT_EV_OOP", summ(&game.expected_values(0), &w_oop), ROOT_EV_OOP, EV_TOL);
-        chk("ROOT_EV_IP", summ(&game.expected_values(1), &w_ip), ROOT_EV_IP, EV_TOL); // cfvalues_ip
-        chk("ROOT_EQ_OOP", summ(&game.equity(0), &w_oop), ROOT_EQ_OOP, EQ_TOL);
-        chk("ROOT_EQ_IP", summ(&game.equity(1), &w_ip), ROOT_EQ_IP, EQ_TOL);
+        chk(
+            "ROOT_EV_OOP",
+            summ(&game.expected_values(0), &w_oop),
+            ROOT_EV_OOP,
+            EV_TOL,
+        );
+        chk(
+            "ROOT_EV_IP",
+            summ(&game.expected_values(1), &w_ip),
+            ROOT_EV_IP,
+            EV_TOL,
+        ); // cfvalues_ip
+        chk(
+            "ROOT_EQ_OOP",
+            summ(&game.equity(0), &w_oop),
+            ROOT_EQ_OOP,
+            EQ_TOL,
+        );
+        chk(
+            "ROOT_EQ_IP",
+            summ(&game.equity(1), &w_ip),
+            ROOT_EQ_IP,
+            EQ_TOL,
+        );
 
         // ── 導覽 root → Bet(120)(action index 1)→ IP 節點 ──
         game.apply_history(&[1]);
         game.cache_normalized_weights();
         assert_eq!(game.current_player(), 1, "導覽後應為 IP 行動");
         let nav_actions = game.available_actions();
-        assert_eq!(nav_actions.len(), 3, "IP 對 Bet 應 [Fold,Call,Raise],got {nav_actions:?}");
-        assert!(matches!(nav_actions[0], Action::Fold), "nav0={:?}", nav_actions[0]);
-        assert!(matches!(nav_actions[1], Action::Call), "nav1={:?}", nav_actions[1]);
-        assert!(matches!(nav_actions[2], Action::Raise(300)), "nav2={:?}", nav_actions[2]);
+        assert_eq!(
+            nav_actions.len(),
+            3,
+            "IP 對 Bet 應 [Fold,Call,Raise],got {nav_actions:?}"
+        );
+        assert!(
+            matches!(nav_actions[0], Action::Fold),
+            "nav0={:?}",
+            nav_actions[0]
+        );
+        assert!(
+            matches!(nav_actions[1], Action::Call),
+            "nav1={:?}",
+            nav_actions[1]
+        );
+        assert!(
+            matches!(nav_actions[2], Action::Raise(300)),
+            "nav2={:?}",
+            nav_actions[2]
+        );
 
         let nw_oop = game.interp_weights[0].clone();
         let nw_ip = game.interp_weights[1].clone();
-        chk("NAV_EV_IP", summ(&game.expected_values(1), &nw_ip), NAV_EV_IP, EV_TOL); // IP 行動方
-        chk("NAV_EV_OOP", summ(&game.expected_values(0), &nw_oop), NAV_EV_OOP, EV_TOL); // cfvalues_cache
-        chk("NAV_EQ_OOP", summ(&game.equity(0), &nw_oop), NAV_EQ_OOP, EQ_TOL);
-        chk("NAV_EQ_IP", summ(&game.equity(1), &nw_ip), NAV_EQ_IP, EQ_TOL);
+        chk(
+            "NAV_EV_IP",
+            summ(&game.expected_values(1), &nw_ip),
+            NAV_EV_IP,
+            EV_TOL,
+        ); // IP 行動方
+        chk(
+            "NAV_EV_OOP",
+            summ(&game.expected_values(0), &nw_oop),
+            NAV_EV_OOP,
+            EV_TOL,
+        ); // cfvalues_cache
+        chk(
+            "NAV_EQ_OOP",
+            summ(&game.equity(0), &nw_oop),
+            NAV_EQ_OOP,
+            EQ_TOL,
+        );
+        chk(
+            "NAV_EQ_IP",
+            summ(&game.equity(1), &nw_ip),
+            NAV_EQ_IP,
+            EQ_TOL,
+        );
     }
 
     // ── M4-4(a):chance 節點 EV 對 oracle 交叉驗收 ──────────────────────────────
@@ -3115,13 +3599,16 @@ mod tests {
         const CH_EV_OOP: (f64, f32, f32, f32) = (26.968263, 4.821163, 74.099396, 39.642517);
         const CH_EV_IP: (f64, f32, f32, f32) = (32.271088, 6.157373, 72.816025, 44.892338);
         const EV_TOL: f64 = 1.0;
-        let mut game =
-            SlabGame::new(make_flop_card_config(), make_flop_action_tree()).unwrap();
+        let mut game = SlabGame::new(make_flop_card_config(), make_flop_action_tree()).unwrap();
         game.solve(1000, 0.0);
         let summ = |vals: &[f32], w: &[f32]| -> (f64, f32, f32, f32) {
             let wsum: f64 = w.iter().map(|&x| x as f64).sum();
             let wmean = if wsum > 0.0 {
-                vals.iter().zip(w.iter()).map(|(&v, &x)| v as f64 * x as f64).sum::<f64>() / wsum
+                vals.iter()
+                    .zip(w.iter())
+                    .map(|(&v, &x)| v as f64 * x as f64)
+                    .sum::<f64>()
+                    / wsum
             } else {
                 0.0
             };
@@ -3129,15 +3616,38 @@ mod tests {
             (wmean, vals[0], vals[n / 2], vals[n - 1])
         };
         let chk = |tag: &str, got: (f64, f32, f32, f32), exp: (f64, f32, f32, f32)| {
-            assert!((got.0 - exp.0).abs() < EV_TOL, "{tag} wmean slab={} oracle={}", got.0, exp.0);
-            assert!((got.1 as f64 - exp.1 as f64).abs() < EV_TOL, "{tag} v0 slab={} oracle={}", got.1, exp.1);
-            assert!((got.2 as f64 - exp.2 as f64).abs() < EV_TOL, "{tag} vmid slab={} oracle={}", got.2, exp.2);
-            assert!((got.3 as f64 - exp.3 as f64).abs() < EV_TOL, "{tag} vlast slab={} oracle={}", got.3, exp.3);
+            assert!(
+                (got.0 - exp.0).abs() < EV_TOL,
+                "{tag} wmean slab={} oracle={}",
+                got.0,
+                exp.0
+            );
+            assert!(
+                (got.1 as f64 - exp.1 as f64).abs() < EV_TOL,
+                "{tag} v0 slab={} oracle={}",
+                got.1,
+                exp.1
+            );
+            assert!(
+                (got.2 as f64 - exp.2 as f64).abs() < EV_TOL,
+                "{tag} vmid slab={} oracle={}",
+                got.2,
+                exp.2
+            );
+            assert!(
+                (got.3 as f64 - exp.3 as f64).abs() < EV_TOL,
+                "{tag} vlast slab={} oracle={}",
+                got.3,
+                exp.3
+            );
         };
         game.back_to_root();
         game.play(0); // OOP Check
         game.play(0); // IP Check
-        assert!(game.is_chance_node(), "check→check 應為 turn-deal chance 節點");
+        assert!(
+            game.is_chance_node(),
+            "check→check 應為 turn-deal chance 節點"
+        );
         game.cache_normalized_weights();
         let w0 = game.interp_weights[0].clone();
         let w1 = game.interp_weights[1].clone();
@@ -3157,7 +3667,11 @@ mod tests {
         game.solve(2000, 0.0);
         let wmean = |vals: &[f32], w: &[f32]| -> f64 {
             let wsum: f64 = w.iter().map(|&x| x as f64).sum();
-            vals.iter().zip(w.iter()).map(|(&v, &x)| v as f64 * x as f64).sum::<f64>() / wsum
+            vals.iter()
+                .zip(w.iter())
+                .map(|(&v, &x)| v as f64 * x as f64)
+                .sum::<f64>()
+                / wsum
         };
         // ROOT:EV_IP 走 cfvalues_ip_c(int16 IP 節點級)、EV_OOP 走 node.cfvalues_c。
         game.back_to_root();
@@ -3166,8 +3680,14 @@ mod tests {
         let w_ip = game.interp_weights[1].clone();
         let ev_ip = wmean(&game.expected_values(1), &w_ip);
         let ev_oop = wmean(&game.expected_values(0), &w_oop);
-        assert!((ev_ip - 107.349649).abs() < TOL, "ROOT int16 EV_IP(cfvalues_ip_c)={ev_ip} vs f32 107.35");
-        assert!((ev_oop - 92.686199).abs() < TOL, "ROOT int16 EV_OOP={ev_oop} vs f32 92.69");
+        assert!(
+            (ev_ip - 107.349649).abs() < TOL,
+            "ROOT int16 EV_IP(cfvalues_ip_c)={ev_ip} vs f32 107.35"
+        );
+        assert!(
+            (ev_oop - 92.686199).abs() < TOL,
+            "ROOT int16 EV_OOP={ev_oop} vs f32 92.69"
+        );
         // NAV root→Bet120:IP 行動方=cfvalues_c、OOP 非行動方=cfvalues_cache。
         game.apply_history(&[1]);
         game.cache_normalized_weights();
@@ -3175,8 +3695,14 @@ mod tests {
         let nw_oop = game.interp_weights[0].clone();
         let ev_ip_nav = wmean(&game.expected_values(1), &nw_ip);
         let ev_oop_nav = wmean(&game.expected_values(0), &nw_oop);
-        assert!((ev_ip_nav - 79.878162).abs() < TOL, "NAV int16 EV_IP(cfvalues_c)={ev_ip_nav} vs f32 79.88");
-        assert!((ev_oop_nav - 241.725638).abs() < TOL, "NAV int16 EV_OOP(cfvalues_cache)={ev_oop_nav} vs f32 241.73");
+        assert!(
+            (ev_ip_nav - 79.878162).abs() < TOL,
+            "NAV int16 EV_IP(cfvalues_c)={ev_ip_nav} vs f32 79.88"
+        );
+        assert!(
+            (ev_oop_nav - 241.725638).abs() < TOL,
+            "NAV int16 EV_OOP(cfvalues_cache)={ev_oop_nav} vs f32 241.73"
+        );
     }
 
     // ── M4-4(c):all-in 鏈 chance 節點 IP cfvalues_ip 專屬 gate(follow-up) ──────────────
@@ -3224,12 +3750,19 @@ mod tests {
         // 基本結構
         assert_eq!(game.num_private_hands(0), 15, "OOP 手牌數");
         assert_eq!(game.num_private_hands(1), 15, "IP 手牌數");
-        assert!(expl < 0.05, "all-in spot exploitability={expl} 應收斂(<0.05)");
+        assert!(
+            expl < 0.05,
+            "all-in spot exploitability={expl} 應收斂(<0.05)"
+        );
 
         let wmean = |vals: &[f32], w: &[f32]| -> f64 {
             let wsum: f64 = w.iter().map(|&x| x as f64).sum();
             if wsum > 0.0 {
-                vals.iter().zip(w.iter()).map(|(&v, &x)| v as f64 * x as f64).sum::<f64>() / wsum
+                vals.iter()
+                    .zip(w.iter())
+                    .map(|(&v, &x)| v as f64 * x as f64)
+                    .sum::<f64>()
+                    / wsum
             } else {
                 0.0
             }
@@ -3242,8 +3775,14 @@ mod tests {
         let rw1 = game.interp_weights[1].clone();
         let root_oop = wmean(&game.expected_values(0), &rw0);
         let root_ip = wmean(&game.expected_values(1), &rw1);
-        assert!((root_oop - ROOT_EV_OOP).abs() < TOL, "ROOT_EV_OOP slab={root_oop} oracle={ROOT_EV_OOP}");
-        assert!((root_ip - ROOT_EV_IP).abs() < TOL, "ROOT_EV_IP slab={root_ip} oracle={ROOT_EV_IP}");
+        assert!(
+            (root_oop - ROOT_EV_OOP).abs() < TOL,
+            "ROOT_EV_OOP slab={root_oop} oracle={ROOT_EV_OOP}"
+        );
+        assert!(
+            (root_ip - ROOT_EV_IP).abs() < TOL,
+            "ROOT_EV_IP slab={root_ip} oracle={ROOT_EV_IP}"
+        );
 
         // ── (A2) 導覽到 all-in 進入點:OOP AllIn → IP Call(動態定位動作索引)──
         game.back_to_root();
@@ -3260,15 +3799,27 @@ mod tests {
             .expect("IP 面對 all-in 應有 Call");
         game.play(call);
         // 雙方全下 → amount==effective_stack → interpreter 視為終端、不可再 play(對齊 oracle)。
-        assert!(game.is_terminal_node(), "AllIn→Call 後 amount==effective_stack → is_terminal_node()==true");
-        assert!(!game.is_chance_node(), "all-in 進入點在 interpreter 不算 chance(終端短路)");
+        assert!(
+            game.is_terminal_node(),
+            "AllIn→Call 後 amount==effective_stack → is_terminal_node()==true"
+        );
+        assert!(
+            !game.is_chance_node(),
+            "all-in 進入點在 interpreter 不算 chance(終端短路)"
+        );
         game.cache_normalized_weights();
         let aw0 = game.interp_weights[0].clone();
         let aw1 = game.interp_weights[1].clone();
         let pt_oop = wmean(&game.expected_values(0), &aw0);
         let pt_ip = wmean(&game.expected_values(1), &aw1);
-        assert!((pt_oop - ALLIN_PT_EV_OOP).abs() < TOL, "ALLIN_PT_EV_OOP slab={pt_oop} oracle={ALLIN_PT_EV_OOP}");
-        assert!((pt_ip - ALLIN_PT_EV_IP).abs() < TOL, "ALLIN_PT_EV_IP slab={pt_ip} oracle={ALLIN_PT_EV_IP}");
+        assert!(
+            (pt_oop - ALLIN_PT_EV_OOP).abs() < TOL,
+            "ALLIN_PT_EV_OOP slab={pt_oop} oracle={ALLIN_PT_EV_OOP}"
+        );
+        assert!(
+            (pt_ip - ALLIN_PT_EV_IP).abs() < TOL,
+            "ALLIN_PT_EV_IP slab={pt_ip} oracle={ALLIN_PT_EV_IP}"
+        );
 
         // ── (B) 白箱回歸:all-in 鏈 chance 節點的 **allocate ⟺ save-guard 一致性不變量** ──
         // 修正前的 bug 本質 = **不一致**:has_cfvalues_ip()==true(slab 述詞)使 finalize 末
@@ -3299,13 +3850,20 @@ mod tests {
                         node.cfvalues_ip.as_slice().iter().all(|x| x.is_finite()),
                         "all-in 鏈 chance 節點 cfvalues_ip 應全為有限值"
                     );
-                    total_abs +=
-                        node.cfvalues_ip.as_slice().iter().map(|&x| x.abs() as f64).sum::<f64>();
+                    total_abs += node
+                        .cfvalues_ip
+                        .as_slice()
+                        .iter()
+                        .map(|&x| x.abs() as f64)
+                        .sum::<f64>();
                 }
                 count += 1;
             }
         }
-        assert!(count > 0, "應存在 all-in 鏈 chance 節點(is_chance && prev_action==Chance)");
+        assert!(
+            count > 0,
+            "應存在 all-in 鏈 chance 節點(is_chance && prev_action==Chance)"
+        );
         // 現行 slab(has_cfvalues_ip 對 chance==true)下,save_cfvalues_ip 應已寫入真實 CFV(非全零)。
         assert!(
             total_abs > 0.0,
@@ -3338,7 +3896,10 @@ mod tests {
                 );
                 if node.has_cfvalues_ip() {
                     let s = node.cfvalues_ip_c.scale();
-                    assert!(s.is_finite() && s >= 0.0, "cfvalues_ip_c scale 應為有限非負,got {s}");
+                    assert!(
+                        s.is_finite() && s >= 0.0,
+                        "cfvalues_ip_c scale 應為有限非負,got {s}"
+                    );
                     scale_sum += s as f64;
                 }
                 count += 1;
@@ -3383,7 +3944,10 @@ mod tests {
         data.process();
         game.set_bunching_effect(&data).unwrap();
         assert_eq!(game.bunching_num_dead_cards, 2, "1 家蓋牌 → dead=2");
-        assert!(game.bunching_num_combinations > 0.0, "bunching 組合數應為正");
+        assert!(
+            game.bunching_num_combinations > 0.0,
+            "bunching 組合數應為正"
+        );
 
         let expl = game.solve(2000, 0.0);
 
@@ -3402,7 +3966,12 @@ mod tests {
             "IP EV slab={} oracle={ORACLE_EV_IP}",
             ev[1]
         );
-        assert!((ev[0] + ev[1]).abs() < 0.05, "EV 應零和,got {}+{}", ev[0], ev[1]);
+        assert!(
+            (ev[0] + ev[1]).abs() < 0.05,
+            "EV 應零和,got {}+{}",
+            ev[0],
+            ev[1]
+        );
 
         // ③ 非退化:bunching EV 與 M1(無 bunching)明顯不同 → 證明 bunching 真的生效
         assert!(
@@ -3463,7 +4032,10 @@ mod tests {
         data.process();
         game.set_bunching_effect(&data).unwrap();
         assert_eq!(game.bunching_num_dead_cards, 2, "1 家蓋牌 → dead=2");
-        assert!(game.bunching_num_combinations > 0.0, "bunching 組合數應為正");
+        assert!(
+            game.bunching_num_combinations > 0.0,
+            "bunching 組合數應為正"
+        );
         // turn-initial:固定 turn(Qc)的 bunching_num_turn 格子應非空(turn 層 fold 終端用)。
         let qc = Card::new(Rank::Queen, Suit::Clubs).index() as usize;
         assert!(
@@ -3488,7 +4060,12 @@ mod tests {
             "IP EV slab={} oracle={ORACLE_EV_IP}",
             ev[1]
         );
-        assert!((ev[0] + ev[1]).abs() < 0.05, "EV 應零和,got {}+{}", ev[0], ev[1]);
+        assert!(
+            (ev[0] + ev[1]).abs() < 0.05,
+            "EV 應零和,got {}+{}",
+            ev[0],
+            ev[1]
+        );
 
         // ③ 非退化:bunching EV 與 M1(無 bunching)明顯不同 → 證明 dispatch 走 bunching 路徑
         assert!(
@@ -3546,7 +4123,10 @@ mod tests {
         data.process();
         game.set_bunching_effect(&data).unwrap();
         assert_eq!(game.bunching_num_dead_cards, 2, "1 家蓋牌 → dead=2");
-        assert!(game.bunching_num_combinations > 0.0, "bunching 組合數應為正");
+        assert!(
+            game.bunching_num_combinations > 0.0,
+            "bunching 組合數應為正"
+        );
         // flop-initial:每英雄手一段 → bunching_num_flop[0] 長度 = OOP 手牌數(15)。
         assert_eq!(
             game.bunching_num_flop[0].len(),
@@ -3571,7 +4151,12 @@ mod tests {
             "IP EV slab={} oracle={ORACLE_EV_IP}",
             ev[1]
         );
-        assert!((ev[0] + ev[1]).abs() < 0.05, "EV 應零和,got {}+{}", ev[0], ev[1]);
+        assert!(
+            (ev[0] + ev[1]).abs() < 0.05,
+            "EV 應零和,got {}+{}",
+            ev[0],
+            ev[1]
+        );
 
         // ③ 非退化:bunching EV 與 M1 不同(小 spot,實測 ~0.00215;門檻 0.0005 = 50× 浮點噪訊)
         assert!(
@@ -3632,10 +4217,16 @@ mod tests {
         data.process();
         game.set_bunching_effect(&data).unwrap();
         assert_eq!(game.bunching_num_dead_cards, 6, "3 家蓋牌 → dead=6");
-        assert!(game.bunching_num_combinations > 0.0, "bunching 組合數應為正");
+        assert!(
+            game.bunching_num_combinations > 0.0,
+            "bunching 組合數應為正"
+        );
 
         let expl = game.solve(1000, 0.0);
-        assert!(expl < tol, "3-fold flop bunching exploitability={expl} 應 < {tol}");
+        assert!(
+            expl < tol,
+            "3-fold flop bunching exploitability={expl} 應 < {tol}"
+        );
 
         let ev = game.current_ev();
         assert!(
@@ -3648,7 +4239,12 @@ mod tests {
             "IP EV slab={} oracle={ORACLE_EV_IP}",
             ev[1]
         );
-        assert!((ev[0] + ev[1]).abs() < 0.05, "EV 應零和,got {}+{}", ev[0], ev[1]);
+        assert!(
+            (ev[0] + ev[1]).abs() < 0.05,
+            "EV 應零和,got {}+{}",
+            ev[0],
+            ev[1]
+        );
         assert!(
             (ev[0] - M1_EV_OOP).abs() > 0.005,
             "3 家 bunching EV 應與 M1 明顯不同,bunching={} M1={M1_EV_OOP}",
@@ -3700,7 +4296,10 @@ mod tests {
         let flop = cfg.flop;
         let mut game = SlabGame::new(cfg, make_flop_action_tree()).unwrap();
 
-        let ranges: Vec<Range> = [F1, F2, F3, F4].iter().map(|s| s.parse().unwrap()).collect();
+        let ranges: Vec<Range> = [F1, F2, F3, F4]
+            .iter()
+            .map(|s| s.parse().unwrap())
+            .collect();
         let mut data = match slab_bunching::BunchingData::new(&ranges, flop) {
             Ok(d) => d,
             // try_reserve 守衛:記憶體不足時不視為測試失敗(環境限制)。
@@ -3712,10 +4311,16 @@ mod tests {
         data.process();
         game.set_bunching_effect(&data).unwrap();
         assert_eq!(game.bunching_num_dead_cards, 8, "4 家蓋牌 → dead=8");
-        assert!(game.bunching_num_combinations > 0.0, "bunching 組合數應為正");
+        assert!(
+            game.bunching_num_combinations > 0.0,
+            "bunching 組合數應為正"
+        );
 
         let expl = game.solve(1000, 0.0);
-        assert!(expl < tol, "4-fold flop bunching exploitability={expl} 應 < {tol}");
+        assert!(
+            expl < tol,
+            "4-fold flop bunching exploitability={expl} 應 < {tol}"
+        );
 
         let ev = game.current_ev();
         assert!(
@@ -3728,7 +4333,12 @@ mod tests {
             "IP EV slab={} oracle={ORACLE_EV_IP}",
             ev[1]
         );
-        assert!((ev[0] + ev[1]).abs() < 0.05, "EV 應零和,got {}+{}", ev[0], ev[1]);
+        assert!(
+            (ev[0] + ev[1]).abs() < 0.05,
+            "EV 應零和,got {}+{}",
+            ev[0],
+            ev[1]
+        );
         assert!(
             (ev[0] - M1_EV_OOP).abs() > 0.005,
             "4 家 bunching EV 應與 M1 明顯不同,bunching={} M1={M1_EV_OOP}",
@@ -3760,8 +4370,12 @@ mod tests {
         let eq = game.equity(player);
         let w = &game.normalized_weights[player];
         let wsum: f64 = w.iter().map(|&x| x as f64).sum();
-        let wmean =
-            eq.iter().zip(w.iter()).map(|(&e, &x)| e as f64 * x as f64).sum::<f64>() / wsum;
+        let wmean = eq
+            .iter()
+            .zip(w.iter())
+            .map(|(&e, &x)| e as f64 * x as f64)
+            .sum::<f64>()
+            / wsum;
         let n = eq.len();
         (wmean, eq[0], eq[n / 2], eq[n - 1])
     }
@@ -3792,7 +4406,8 @@ mod tests {
         let cfg = make_flop_card_config();
         let flop = cfg.flop;
         let mut game = SlabGame::new(cfg, make_flop_action_tree()).unwrap();
-        let mut data = slab_bunching::BunchingData::new(&[FOLD_RANGE.parse().unwrap()], flop).unwrap();
+        let mut data =
+            slab_bunching::BunchingData::new(&[FOLD_RANGE.parse().unwrap()], flop).unwrap();
         data.process();
         game.set_bunching_effect(&data).unwrap();
         game.back_to_root(); // M4-2:初始化導覽狀態=root
@@ -3821,7 +4436,8 @@ mod tests {
         let cfg = make_turn_card_config();
         let flop = cfg.flop;
         let mut game = SlabGame::new(cfg, make_turn_action_tree()).unwrap();
-        let mut data = slab_bunching::BunchingData::new(&[FOLD_RANGE.parse().unwrap()], flop).unwrap();
+        let mut data =
+            slab_bunching::BunchingData::new(&[FOLD_RANGE.parse().unwrap()], flop).unwrap();
         data.process();
         game.set_bunching_effect(&data).unwrap();
         game.back_to_root(); // M4-2:初始化導覽狀態=root
@@ -3829,10 +4445,22 @@ mod tests {
         for player in 0..2 {
             let (wmean, e0, emid, elast) = equity_summary(&game, player);
             let (xw, x0, xm, xl) = EXP[player];
-            assert!((wmean - xw).abs() < 0.005, "P{player} WMEAN slab={wmean} oracle={xw}");
-            assert!((e0 - x0).abs() < 0.005, "P{player} E0 slab={e0} oracle={x0}");
-            assert!((emid - xm).abs() < 0.005, "P{player} EMID slab={emid} oracle={xm}");
-            assert!((elast - xl).abs() < 0.005, "P{player} ELAST slab={elast} oracle={xl}");
+            assert!(
+                (wmean - xw).abs() < 0.005,
+                "P{player} WMEAN slab={wmean} oracle={xw}"
+            );
+            assert!(
+                (e0 - x0).abs() < 0.005,
+                "P{player} E0 slab={e0} oracle={x0}"
+            );
+            assert!(
+                (emid - xm).abs() < 0.005,
+                "P{player} EMID slab={emid} oracle={xm}"
+            );
+            assert!(
+                (elast - xl).abs() < 0.005,
+                "P{player} ELAST slab={elast} oracle={xl}"
+            );
         }
     }
 
@@ -3846,7 +4474,8 @@ mod tests {
         let cfg = make_mono_flop_card_config();
         let flop = cfg.flop;
         let mut game = SlabGame::new(cfg, make_mono_flop_action_tree()).unwrap();
-        let mut data = slab_bunching::BunchingData::new(&[FOLD_RANGE.parse().unwrap()], flop).unwrap();
+        let mut data =
+            slab_bunching::BunchingData::new(&[FOLD_RANGE.parse().unwrap()], flop).unwrap();
         data.process();
         game.set_bunching_effect(&data).unwrap();
         // 確認此 spot 真的觸發同構(否則沒驗到 swap 分支)。
@@ -4034,13 +4663,23 @@ mod tests {
         assert_eq!(river_chance.num_actions, 48, "river-chance 應 48 子");
 
         // valid_indices_flop 非空(flop-fold 終端用)
-        assert!(!game.valid_indices_flop[0].is_empty(), "valid_indices_flop[OOP] 不應為空");
-        assert!(!game.valid_indices_flop[1].is_empty(), "valid_indices_flop[IP] 不應為空");
+        assert!(
+            !game.valid_indices_flop[0].is_empty(),
+            "valid_indices_flop[OOP] 不應為空"
+        );
+        assert!(
+            !game.valid_indices_flop[1].is_empty(),
+            "valid_indices_flop[IP] 不應為空"
+        );
 
         // 3 迭代 non-panic + 全有限(完整收斂/oracle 驗收見 ignored release 測試)
         game.run_iterations(3);
         let all_finite = game.node_arena.iter().all(|n| {
-            n.strategy.as_slice().iter().chain(n.regrets.as_slice().iter()).all(|&x| x.is_finite())
+            n.strategy
+                .as_slice()
+                .iter()
+                .chain(n.regrets.as_slice().iter())
+                .all(|&x| x.is_finite())
         });
         assert!(all_finite, "3 迭代後策略/遺憾應全為有限值");
     }
@@ -4114,14 +4753,27 @@ mod tests {
             "IP EV slab={} oracle={ORACLE_EV_IP}",
             ev[1]
         );
-        assert!((ev[0] + ev[1]).abs() < 0.05, "EV 應零和,got {}+{}", ev[0], ev[1]);
+        assert!(
+            (ev[0] + ev[1]).abs() < 0.05,
+            "EV 應零和,got {}+{}",
+            ev[0],
+            ev[1]
+        );
 
         // root 動作集 [Check, Bet(45)]
         let children = game.node_arena[game.root_index].children.clone();
         let actions: Vec<Action> = children.map(|c| game.node_arena[c].prev_action).collect();
         assert_eq!(actions.len(), 2, "root 動作數,got {actions:?}");
-        assert!(matches!(actions[0], Action::Check), "action0={:?}", actions[0]);
-        assert!(matches!(actions[1], Action::Bet(45)), "action1={:?}", actions[1]);
+        assert!(
+            matches!(actions[0], Action::Check),
+            "action0={:?}",
+            actions[0]
+        );
+        assert!(
+            matches!(actions[1], Action::Bet(45)),
+            "action1={:?}",
+            actions[1]
+        );
 
         // root 動作頻率(混合)對 oracle 差 < 2%
         let num_hands = game.num_private_hands(0);
@@ -4158,7 +4810,12 @@ mod tests {
             }
             let mem = game.memory_usage();
             game.run_iterations(T);
-            (game.compute_exploitability(), game.current_ev(), game.root_average_strategy(), mem)
+            (
+                game.compute_exploitability(),
+                game.current_ev(),
+                game.root_average_strategy(),
+                mem,
+            )
         };
 
         let (e_f32, ev_f32, s_f32, m_f32) = solve_mode(false);
@@ -4172,16 +4829,33 @@ mod tests {
         );
 
         // ② EV 對 f32 容差內(ΔEV < 0.05 籌碼)+ 零和
-        assert!((ev_i16[0] - ev_f32[0]).abs() < 0.05, "ΔEV_OOP f32={} int16={}", ev_f32[0], ev_i16[0]);
-        assert!((ev_i16[0] + ev_i16[1]).abs() < 0.05, "int16 EV 應零和:{}+{}", ev_i16[0], ev_i16[1]);
+        assert!(
+            (ev_i16[0] - ev_f32[0]).abs() < 0.05,
+            "ΔEV_OOP f32={} int16={}",
+            ev_f32[0],
+            ev_i16[0]
+        );
+        assert!(
+            (ev_i16[0] + ev_i16[1]).abs() < 0.05,
+            "int16 EV 應零和:{}+{}",
+            ev_i16[0],
+            ev_i16[1]
+        );
 
         // ③ root 策略偏差 < T-aware worst-case 界 max(5e-3, (2/3)·T·2⁻¹⁵)
         let sigma_bound = (2.0 / 3.0 * T as f32 / 32768.0).max(5e-3);
-        let sdev = s_f32.iter().zip(&s_i16).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        let sdev = s_f32
+            .iter()
+            .zip(&s_i16)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
         assert!(sdev < sigma_bound, "max|Δσ_root|={sdev} 應 < {sigma_bound}");
 
         // ④ int16 仍收斂到有效解(exploitability 小;不要求嚴格 ≤ f32,因量化地板)
-        assert!((0.0..0.5).contains(&e_i16), "int16 exploitability={e_i16} 應收斂");
+        assert!(
+            (0.0..0.5).contains(&e_i16),
+            "int16 exploitability={e_i16} 應收斂"
+        );
         eprintln!(
             "int16 vs f32(T={T}):expl {e_f32:.5}→{e_i16:.5}  ΔEV={:.5}  σdev={sdev:.5}  mem {:.0}%",
             (ev_i16[0] - ev_f32[0]).abs(),
@@ -4247,14 +4921,27 @@ mod tests {
             "IP EV slab={} oracle={ORACLE_EV_IP}",
             ev[1]
         );
-        assert!((ev[0] + ev[1]).abs() < 0.05, "EV 應零和,got {}+{}", ev[0], ev[1]);
+        assert!(
+            (ev[0] + ev[1]).abs() < 0.05,
+            "EV 應零和,got {}+{}",
+            ev[0],
+            ev[1]
+        );
 
         // root 動作集 [Check, Bet(45)](pot 60 × 75%)
         let children = game.node_arena[game.root_index].children.clone();
         let actions: Vec<Action> = children.map(|c| game.node_arena[c].prev_action).collect();
         assert_eq!(actions.len(), 2, "root 動作數,got {actions:?}");
-        assert!(matches!(actions[0], Action::Check), "action0={:?}", actions[0]);
-        assert!(matches!(actions[1], Action::Bet(45)), "action1={:?}", actions[1]);
+        assert!(
+            matches!(actions[0], Action::Check),
+            "action0={:?}",
+            actions[0]
+        );
+        assert!(
+            matches!(actions[1], Action::Bet(45)),
+            "action1={:?}",
+            actions[1]
+        );
 
         // root 動作頻率(混合)對 oracle 差 < 2%
         let num_hands = game.num_private_hands(0);
@@ -4313,7 +5000,11 @@ mod tests {
         let summ = |vals: &[f32], w: &[f32]| -> (f64, f32, f32, f32) {
             let wsum: f64 = w.iter().map(|&x| x as f64).sum();
             let wmean = if wsum > 0.0 {
-                vals.iter().zip(w.iter()).map(|(&v, &x)| v as f64 * x as f64).sum::<f64>() / wsum
+                vals.iter()
+                    .zip(w.iter())
+                    .map(|(&v, &x)| v as f64 * x as f64)
+                    .sum::<f64>()
+                    / wsum
             } else {
                 0.0
             };
@@ -4321,10 +5012,30 @@ mod tests {
             (wmean, vals[0], vals[n / 2], vals[n - 1])
         };
         let chk = |tag: &str, got: (f64, f32, f32, f32), exp: (f64, f32, f32, f32), tol: f64| {
-            assert!((got.0 - exp.0).abs() < tol, "{tag} wmean slab={} oracle={}", got.0, exp.0);
-            assert!((got.1 as f64 - exp.1 as f64).abs() < tol, "{tag} v0 slab={} oracle={}", got.1, exp.1);
-            assert!((got.2 as f64 - exp.2 as f64).abs() < tol, "{tag} vmid slab={} oracle={}", got.2, exp.2);
-            assert!((got.3 as f64 - exp.3 as f64).abs() < tol, "{tag} vlast slab={} oracle={}", got.3, exp.3);
+            assert!(
+                (got.0 - exp.0).abs() < tol,
+                "{tag} wmean slab={} oracle={}",
+                got.0,
+                exp.0
+            );
+            assert!(
+                (got.1 as f64 - exp.1 as f64).abs() < tol,
+                "{tag} v0 slab={} oracle={}",
+                got.1,
+                exp.1
+            );
+            assert!(
+                (got.2 as f64 - exp.2 as f64).abs() < tol,
+                "{tag} vmid slab={} oracle={}",
+                got.2,
+                exp.2
+            );
+            assert!(
+                (got.3 as f64 - exp.3 as f64).abs() < tol,
+                "{tag} vlast slab={} oracle={}",
+                got.3,
+                exp.3
+            );
         };
 
         // ── 導覽:OOP Check → IP Check → turn 2d(index 1,消去牌)──
@@ -4334,50 +5045,114 @@ mod tests {
         game.play(1); // turn = 2d(card index 1,diamonds 同構消去 → turn_swap)
 
         // 導覽狀態硬證據:turn_swap 觸發、board 含 actual 牌 2d(index 1)。
-        assert_eq!(game.turn_swap, Some(1), "2d(diamonds)應觸發 turn_swap=Some(1)");
+        assert_eq!(
+            game.turn_swap,
+            Some(1),
+            "2d(diamonds)應觸發 turn_swap=Some(1)"
+        );
         assert_eq!(game.turn_swapped_suit, Some((1, 0)), "diamonds→clubs swap");
         let board = game.current_board();
         assert_eq!(board.len(), 4, "post-turn board 應 4 張,got {board:?}");
-        assert!(board.contains(&1), "board 應含 actual turn 2d(index 1),got {board:?}");
+        assert!(
+            board.contains(&1),
+            "board 應含 actual turn 2d(index 1),got {board:?}"
+        );
         assert_eq!(game.current_player(), 0, "post-turn 應 OOP 行動");
         let pt_actions = game.available_actions();
-        assert_eq!(pt_actions.len(), 2, "post-turn 應 [Check,Bet],got {pt_actions:?}");
+        assert_eq!(
+            pt_actions.len(),
+            2,
+            "post-turn 應 [Check,Bet],got {pt_actions:?}"
+        );
 
         game.cache_normalized_weights();
         let w_oop = game.interp_weights[0].clone();
         let w_ip = game.interp_weights[1].clone();
-        chk("PT_EV_OOP", summ(&game.expected_values(0), &w_oop), PT_EV_OOP, EV_TOL);
-        chk("PT_EV_IP", summ(&game.expected_values(1), &w_ip), PT_EV_IP, EV_TOL); // cfvalues_ip + swap
-        chk("PT_EQ_OOP", summ(&game.equity(0), &w_oop), PT_EQ_OOP, EQ_TOL);
+        chk(
+            "PT_EV_OOP",
+            summ(&game.expected_values(0), &w_oop),
+            PT_EV_OOP,
+            EV_TOL,
+        );
+        chk(
+            "PT_EV_IP",
+            summ(&game.expected_values(1), &w_ip),
+            PT_EV_IP,
+            EV_TOL,
+        ); // cfvalues_ip + swap
+        chk(
+            "PT_EQ_OOP",
+            summ(&game.equity(0), &w_oop),
+            PT_EQ_OOP,
+            EQ_TOL,
+        );
         chk("PT_EQ_IP", summ(&game.equity(1), &w_ip), PT_EQ_IP, EQ_TOL);
 
         // ── 續導覽穿過 river:OOP Check → IP Check → river 2s(card index 3,spades 同構消去 → river_swap)──
         game.play(0); // OOP Check (post-turn)
         game.play(0); // IP Check
         game.play(3); // river = 2s(card index 3,spades 消去 → river_swap)
-        assert!(game.river_swap.is_some(), "2s(spades 消去)應觸發 river_swap");
+        assert!(
+            game.river_swap.is_some(),
+            "2s(spades 消去)應觸發 river_swap"
+        );
         let pr_board = game.current_board();
-        assert_eq!(pr_board.len(), 5, "post-river board 應 5 張,got {pr_board:?}");
-        assert!(pr_board.contains(&3), "board 應含 actual river 2s(index 3),got {pr_board:?}");
+        assert_eq!(
+            pr_board.len(),
+            5,
+            "post-river board 應 5 張,got {pr_board:?}"
+        );
+        assert!(
+            pr_board.contains(&3),
+            "board 應含 actual river 2s(index 3),got {pr_board:?}"
+        );
         assert_eq!(game.current_player(), 0, "post-river 應 OOP 行動");
         game.cache_normalized_weights();
         let rw_oop = game.interp_weights[0].clone();
         let rw_ip = game.interp_weights[1].clone();
-        chk("PR_EV_OOP", summ(&game.expected_values(0), &rw_oop), PR_EV_OOP, EV_TOL);
-        chk("PR_EV_IP", summ(&game.expected_values(1), &rw_ip), PR_EV_IP, EV_TOL);
-        chk("PR_EQ_OOP", summ(&game.equity(0), &rw_oop), PR_EQ_OOP, EQ_TOL);
+        chk(
+            "PR_EV_OOP",
+            summ(&game.expected_values(0), &rw_oop),
+            PR_EV_OOP,
+            EV_TOL,
+        );
+        chk(
+            "PR_EV_IP",
+            summ(&game.expected_values(1), &rw_ip),
+            PR_EV_IP,
+            EV_TOL,
+        );
+        chk(
+            "PR_EQ_OOP",
+            summ(&game.equity(0), &rw_oop),
+            PR_EQ_OOP,
+            EQ_TOL,
+        );
         chk("PR_EQ_IP", summ(&game.equity(1), &rw_ip), PR_EQ_IP, EQ_TOL);
 
         // ── 續導覽到 showdown 終端:OOP Check → IP Check(測終端 showdown evaluate + cfreach apply_interp_swap
         //    reverse=true,turn+river 雙 swap)──
         game.play(0); // OOP Check (post-river)
         game.play(0); // IP Check → showdown 終端
-        assert!(game.is_terminal_node(), "river check-check 應為 showdown 終端");
+        assert!(
+            game.is_terminal_node(),
+            "river check-check 應為 showdown 終端"
+        );
         game.cache_normalized_weights();
         let sw_oop = game.interp_weights[0].clone();
         let sw_ip = game.interp_weights[1].clone();
-        chk("SD_EV_OOP", summ(&game.expected_values(0), &sw_oop), SD_EV_OOP, EV_TOL);
-        chk("SD_EV_IP", summ(&game.expected_values(1), &sw_ip), SD_EV_IP, EV_TOL);
+        chk(
+            "SD_EV_OOP",
+            summ(&game.expected_values(0), &sw_oop),
+            SD_EV_OOP,
+            EV_TOL,
+        );
+        chk(
+            "SD_EV_IP",
+            summ(&game.expected_values(1), &sw_ip),
+            SD_EV_IP,
+            EV_TOL,
+        );
     }
 
     // ── M4-3b:同構 + **bunching** 導覽對 oracle 交叉驗收 ──────────────────────────
@@ -4392,8 +5167,7 @@ mod tests {
     #[test]
     #[ignore = "heavy: bunching process C(49,6) + flop-init 2 層 chance 同構,1000 迭代;--release -- --ignored"]
     fn m4_3b_oracle_bunching_iso_cross_validation() {
-        const FOLD_RANGE: &str =
-            "22+,A2s+,A8o+,K9s+,KTo+,Q9s+,QJo,J9s+,T9s,98s,87s,76s,65s,54s";
+        const FOLD_RANGE: &str = "22+,A2s+,A8o+,K9s+,KTo+,Q9s+,QJo,J9s+,T9s,98s,87s,76s,65s,54s";
         const PT_EV_OOP: (f64, f32, f32, f32) = (29.865256, 3.040235, 19.225815, 77.820953);
         const PT_EV_IP: (f64, f32, f32, f32) = (32.368388, 3.323778, 24.541712, 77.406754);
         const PT_EQ_OOP: (f64, f32, f32, f32) = (0.513184, 0.202548, 0.517333, 0.960930);
@@ -4413,13 +5187,21 @@ mod tests {
         data.process();
         game.set_bunching_effect(&data).unwrap();
         assert!(game.bunching_num_dead_cards > 0, "應啟用 bunching");
-        assert_eq!(game.isomorphism_card_turn.len(), 26, "turn 應消去 26 張(同構)");
+        assert_eq!(
+            game.isomorphism_card_turn.len(),
+            26,
+            "turn 應消去 26 張(同構)"
+        );
         game.solve(1000, 0.0);
 
         let summ = |vals: &[f32], w: &[f32]| -> (f64, f32, f32, f32) {
             let wsum: f64 = w.iter().map(|&x| x as f64).sum();
             let wmean = if wsum > 0.0 {
-                vals.iter().zip(w.iter()).map(|(&v, &x)| v as f64 * x as f64).sum::<f64>() / wsum
+                vals.iter()
+                    .zip(w.iter())
+                    .map(|(&v, &x)| v as f64 * x as f64)
+                    .sum::<f64>()
+                    / wsum
             } else {
                 0.0
             };
@@ -4427,10 +5209,30 @@ mod tests {
             (wmean, vals[0], vals[n / 2], vals[n - 1])
         };
         let chk = |tag: &str, got: (f64, f32, f32, f32), exp: (f64, f32, f32, f32), tol: f64| {
-            assert!((got.0 - exp.0).abs() < tol, "{tag} wmean slab={} oracle={}", got.0, exp.0);
-            assert!((got.1 as f64 - exp.1 as f64).abs() < tol, "{tag} v0 slab={} oracle={}", got.1, exp.1);
-            assert!((got.2 as f64 - exp.2 as f64).abs() < tol, "{tag} vmid slab={} oracle={}", got.2, exp.2);
-            assert!((got.3 as f64 - exp.3 as f64).abs() < tol, "{tag} vlast slab={} oracle={}", got.3, exp.3);
+            assert!(
+                (got.0 - exp.0).abs() < tol,
+                "{tag} wmean slab={} oracle={}",
+                got.0,
+                exp.0
+            );
+            assert!(
+                (got.1 as f64 - exp.1 as f64).abs() < tol,
+                "{tag} v0 slab={} oracle={}",
+                got.1,
+                exp.1
+            );
+            assert!(
+                (got.2 as f64 - exp.2 as f64).abs() < tol,
+                "{tag} vmid slab={} oracle={}",
+                got.2,
+                exp.2
+            );
+            assert!(
+                (got.3 as f64 - exp.3 as f64).abs() < tol,
+                "{tag} vlast slab={} oracle={}",
+                got.3,
+                exp.3
+            );
         };
 
         // ── 導覽穿過 iso turn 2d ──
@@ -4443,8 +5245,18 @@ mod tests {
         game.cache_normalized_weights();
         let w0 = game.interp_weights[0].clone();
         let w1 = game.interp_weights[1].clone();
-        chk("PT_EV_OOP", summ(&game.expected_values(0), &w0), PT_EV_OOP, EV_TOL);
-        chk("PT_EV_IP", summ(&game.expected_values(1), &w1), PT_EV_IP, EV_TOL);
+        chk(
+            "PT_EV_OOP",
+            summ(&game.expected_values(0), &w0),
+            PT_EV_OOP,
+            EV_TOL,
+        );
+        chk(
+            "PT_EV_IP",
+            summ(&game.expected_values(1), &w1),
+            PT_EV_IP,
+            EV_TOL,
+        );
         chk("PT_EQ_OOP", summ(&game.equity(0), &w0), PT_EQ_OOP, EQ_TOL);
         chk("PT_EQ_IP", summ(&game.equity(1), &w1), PT_EQ_IP, EQ_TOL);
 
@@ -4456,8 +5268,18 @@ mod tests {
         game.cache_normalized_weights();
         let rw0 = game.interp_weights[0].clone();
         let rw1 = game.interp_weights[1].clone();
-        chk("PR_EV_OOP", summ(&game.expected_values(0), &rw0), PR_EV_OOP, EV_TOL);
-        chk("PR_EV_IP", summ(&game.expected_values(1), &rw1), PR_EV_IP, EV_TOL);
+        chk(
+            "PR_EV_OOP",
+            summ(&game.expected_values(0), &rw0),
+            PR_EV_OOP,
+            EV_TOL,
+        );
+        chk(
+            "PR_EV_IP",
+            summ(&game.expected_values(1), &rw1),
+            PR_EV_IP,
+            EV_TOL,
+        );
         chk("PR_EQ_OOP", summ(&game.equity(0), &rw0), PR_EQ_OOP, EQ_TOL);
         chk("PR_EQ_IP", summ(&game.equity(1), &rw1), PR_EQ_IP, EQ_TOL);
     }
@@ -4525,7 +5347,10 @@ mod tests {
             .iter()
             .find(|n| n.is_chance())
             .expect("turn-init 應有 river-deal chance 節點");
-        assert!(river_deal.turn.is_some(), "turn-init 的 chance 應為 river-deal(turn=Some)");
+        assert!(
+            river_deal.turn.is_some(),
+            "turn-init 的 chance 應為 river-deal(turn=Some)"
+        );
         assert_eq!(
             river_deal.num_actions, 22,
             "river-deal 同構後代表子應為 22(無同構為 48),got {}",
@@ -4533,11 +5358,15 @@ mod tests {
         );
         // ② turn 花色 hearts(2)的 swap_river 對被消去花色 diamonds(1)/spades(3) 非空(river-deal swap 路徑已建)。
         assert!(
-            !game.isomorphism_swap_river[2][1].iter().all(|v| v.is_empty()),
+            !game.isomorphism_swap_river[2][1]
+                .iter()
+                .all(|v| v.is_empty()),
             "isomorphism_swap_river[hearts][diamonds] 應非空"
         );
         assert!(
-            !game.isomorphism_swap_river[2][3].iter().all(|v| v.is_empty()),
+            !game.isomorphism_swap_river[2][3]
+                .iter()
+                .all(|v| v.is_empty()),
             "isomorphism_swap_river[hearts][spades] 應非空"
         );
 
@@ -4545,7 +5374,10 @@ mod tests {
 
         assert_eq!(game.num_private_hands(0), 22, "OOP 手牌數");
         assert_eq!(game.num_private_hands(1), 22, "IP 手牌數");
-        assert!(expl < tol, "turn-river-iso exploitability={expl} 應 < {tol}");
+        assert!(
+            expl < tol,
+            "turn-river-iso exploitability={expl} 應 < {tol}"
+        );
 
         // 賽局價值對 oracle(差 < pot×0.005)且零和
         let ev = game.current_ev();
@@ -4559,14 +5391,27 @@ mod tests {
             "IP EV slab={} oracle={ORACLE_EV_IP}",
             ev[1]
         );
-        assert!((ev[0] + ev[1]).abs() < 0.05, "EV 應零和,got {}+{}", ev[0], ev[1]);
+        assert!(
+            (ev[0] + ev[1]).abs() < 0.05,
+            "EV 應零和,got {}+{}",
+            ev[0],
+            ev[1]
+        );
 
         // root 動作集 [Check, Bet(45)] + 頻率對 oracle 差 < 2%
         let children = game.node_arena[game.root_index].children.clone();
         let actions: Vec<Action> = children.map(|c| game.node_arena[c].prev_action).collect();
         assert_eq!(actions.len(), 2, "root 動作數,got {actions:?}");
-        assert!(matches!(actions[0], Action::Check), "action0={:?}", actions[0]);
-        assert!(matches!(actions[1], Action::Bet(45)), "action1={:?}", actions[1]);
+        assert!(
+            matches!(actions[0], Action::Check),
+            "action0={:?}",
+            actions[0]
+        );
+        assert!(
+            matches!(actions[1], Action::Bet(45)),
+            "action1={:?}",
+            actions[1]
+        );
 
         let num_hands = game.num_private_hands(0);
         let strat = game.root_average_strategy();
@@ -4659,16 +5504,37 @@ mod tests {
             "IP EV slab={} oracle={ORACLE_EV_IP}",
             ev[1]
         );
-        assert!((ev[0] + ev[1]).abs() < 0.05, "EV 應零和,got {}+{}", ev[0], ev[1]);
+        assert!(
+            (ev[0] + ev[1]).abs() < 0.05,
+            "EV 應零和,got {}+{}",
+            ev[0],
+            ev[1]
+        );
 
         // root 動作集 [Check, Bet(120), Bet(216), AllIn(900)]
         let children = game.node_arena[game.root_index].children.clone();
         let actions: Vec<Action> = children.map(|c| game.node_arena[c].prev_action).collect();
         assert_eq!(actions.len(), 4, "root 動作數,got {actions:?}");
-        assert!(matches!(actions[0], Action::Check), "action0={:?}", actions[0]);
-        assert!(matches!(actions[1], Action::Bet(120)), "action1={:?}", actions[1]);
-        assert!(matches!(actions[2], Action::Bet(216)), "action2={:?}", actions[2]);
-        assert!(matches!(actions[3], Action::AllIn(900)), "action3={:?}", actions[3]);
+        assert!(
+            matches!(actions[0], Action::Check),
+            "action0={:?}",
+            actions[0]
+        );
+        assert!(
+            matches!(actions[1], Action::Bet(120)),
+            "action1={:?}",
+            actions[1]
+        );
+        assert!(
+            matches!(actions[2], Action::Bet(216)),
+            "action2={:?}",
+            actions[2]
+        );
+        assert!(
+            matches!(actions[3], Action::AllIn(900)),
+            "action3={:?}",
+            actions[3]
+        );
 
         // root 動作頻率對 oracle 差 < 2%
         let num_hands = game.num_private_hands(0);
@@ -4695,17 +5561,25 @@ mod tests {
         let action_tree = make_river_action_tree();
         let game = SlabGame::new(card_config.clone(), action_tree).unwrap();
 
-        let board_mask: u64 = card_config.flop.iter().fold(0u64, |m, c| m | (1 << c.index()))
+        let board_mask: u64 = card_config
+            .flop
+            .iter()
+            .fold(0u64, |m, c| m | (1 << c.index()))
             | (1u64 << card_config.turn.unwrap().index())
             | (1u64 << card_config.river.unwrap().index());
 
         for p in 0..2 {
-            assert!(!game.private_cards[p].is_empty(),
-                "private_cards[{p}] 不應為空");
+            assert!(
+                !game.private_cards[p].is_empty(),
+                "private_cards[{p}] 不應為空"
+            );
             for &(c1, c2) in &game.private_cards[p] {
                 let hand_mask = (1u64 << c1.index()) | (1u64 << c2.index());
-                assert_eq!(hand_mask & board_mask, 0,
-                    "hand ({c1:?},{c2:?}) 與 board 衝突");
+                assert_eq!(
+                    hand_mask & board_mask,
+                    0,
+                    "hand ({c1:?},{c2:?}) 與 board 衝突"
+                );
             }
         }
     }
@@ -4726,8 +5600,11 @@ mod tests {
         assert!(!root.is_terminal());
         assert!(!root.is_chance());
         // river-only root = OOP 首先行動,至少有 Check 與 Bet
-        assert!(root.num_actions() >= 2,
-            "root num_actions={} 太少", root.num_actions());
+        assert!(
+            root.num_actions() >= 2,
+            "root num_actions={} 太少",
+            root.num_actions()
+        );
     }
 
     // ── allocate_memory:玩家節點 strategy/regrets 長度正確 ─────────────────
@@ -4741,10 +5618,99 @@ mod tests {
             }
             let player_id = node.player() & (PLAYER_MASK as usize);
             let expected = node.num_actions * game.num_private_hands(player_id);
-            assert_eq!(node.strategy.len(), expected,
-                "strategy 長度應={expected},實際={}", node.strategy.len());
-            assert_eq!(node.regrets.len(), expected,
-                "regrets 長度應={expected},實際={}", node.regrets.len());
+            assert_eq!(
+                node.strategy.len(),
+                expected,
+                "strategy 長度應={expected},實際={}",
+                node.strategy.len()
+            );
+            assert_eq!(
+                node.regrets.len(),
+                expected,
+                "regrets 長度應={expected},實際={}",
+                node.regrets.len()
+            );
         }
+    }
+
+    #[test]
+    fn new_from_history_preserves_true_subgame_state_and_weights() {
+        let history = [Action::Bet(120)];
+        let full = SlabGame::new(make_river_card_config(), make_river_action_tree()).unwrap();
+        let expected_idx = full.node_arena[full.root_index]
+            .children
+            .clone()
+            .find(|&idx| full.node_arena[idx].prev_action == history[0])
+            .expect("river root 應有 Bet(120)");
+        let expected = &full.node_arena[expected_idx];
+        let expected_player = expected.player;
+        let expected_amount = expected.amount;
+        let expected_actions = expected.num_actions;
+
+        let mut sub = SlabGame::new_from_history(
+            make_river_card_config(),
+            make_river_action_tree(),
+            &history,
+        )
+        .unwrap();
+        let root = &sub.node_arena[sub.root_index];
+        assert_eq!(sub.action_root.history(), &history);
+        assert_eq!(root.player, expected_player, "下游根行動者須相同");
+        assert_eq!(root.amount, expected_amount, "下游根累積下注額須相同");
+        assert_eq!(root.num_actions, expected_actions, "下游根可用動作須相同");
+        assert!(
+            sub.node_arena.len() < full.node_arena.len(),
+            "子樹應小於完整樹"
+        );
+        assert_eq!(sub.root_bet_amount, sub.action_root.total_bet_amount());
+        sub.back_to_root();
+        assert_eq!(sub.total_bet_amount(), sub.root_bet_amount);
+
+        let mut full_nav =
+            SlabGame::new(make_river_card_config(), make_river_action_tree()).unwrap();
+        full_nav.back_to_root();
+        let bet_idx = full_nav
+            .available_actions()
+            .iter()
+            .position(|&action| action == history[0])
+            .expect("完整樹須可導覽至 Bet(120)");
+        full_nav.play(bet_idx);
+        let raise_idx = full_nav
+            .available_actions()
+            .iter()
+            .position(|&action| action == Action::Raise(300))
+            .expect("IP 須可 Raise(300)");
+        full_nav.play(raise_idx);
+        sub.back_to_root();
+        let sub_raise_idx = sub
+            .available_actions()
+            .iter()
+            .position(|&action| action == Action::Raise(300))
+            .expect("子賽局 IP 須可 Raise(300)");
+        sub.play(sub_raise_idx);
+        assert_eq!(
+            sub.total_bet_amount(),
+            full_nav.total_bet_amount(),
+            "子賽局導覽後的 raise 累積下注額須與完整樹一致"
+        );
+
+        let old_combinations = sub.num_combinations;
+        let mut weights = sub.initial_weights.clone();
+        for player_weights in &mut weights {
+            for weight in player_weights {
+                *weight *= 0.5;
+            }
+        }
+        sub.set_initial_weights(weights).unwrap();
+        assert!(
+            (sub.num_combinations - old_combinations * 0.25).abs() <= old_combinations * 1e-6,
+            "替換雙方 reach 後有效組合數須同步縮放"
+        );
+        sub.run_iterations(8);
+        sub.finalize();
+        assert!(
+            sub.compute_exploitability().is_finite(),
+            "下游子賽局應可正常求解"
+        );
     }
 }

@@ -22,15 +22,21 @@
 )]
 
 pub mod compress;
-pub mod node;
 pub mod game;
+pub mod node;
 // Spike B(2026-06-15):顯式 SIMD node-CFV reduction(繞 LLVM 別名牆;逐位元安全,僅 no-lock 熱路徑)。
 pub mod simd;
 pub mod solver;
+
 pub mod storage;
 // M3 Phase 1(S1):從 SlabGame 抽取 river GPU CFR 上傳資料(僅 gpu feature;純讀、不改既有引擎)。
 #[cfg(feature = "gpu")]
 pub mod gpu_export;
+#[cfg(feature = "gpu")]
+pub use gpu_export::{
+    validate_gpu_host_sleep_ms, GpuCudaEventProfiler, GpuCudaEventWaveRecord, GpuWeightBatchTiming,
+    DEFAULT_GPU_HOST_SLEEP_MS, GPU_CUDA_EVENT_PROFILE_ERROR,
+};
 // M3 M1:dense 終端(thread-per-row-transposed)上傳資料建構 + 對齊 gate(純讀、不改既有引擎)。
 #[cfg(feature = "gpu")]
 pub mod gpu_dense_terminal;
@@ -41,6 +47,6 @@ pub mod gpu_dense_terminal;
 #[cfg(feature = "tier-b")]
 pub mod ddls;
 
-pub use node::SlabNode;
 pub use game::{CardConfig, SlabGame};
+pub use node::SlabNode;
 pub use storage::STORAGE_MODEL;

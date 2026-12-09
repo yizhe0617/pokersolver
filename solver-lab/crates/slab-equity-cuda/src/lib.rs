@@ -19,9 +19,71 @@
 pub mod gpu_types;
 pub use gpu_types::{GpuNode, GpuStrengthItem, GpuUploadData};
 
+/// Whether this crate was built with the opt-in static showdown bucket path.
+pub const fn static_card_buckets_enabled() -> bool {
+    cfg!(slab_gpu_static_card_buckets)
+}
+
+pub const fn card_bucket_prefix_enabled() -> bool {
+    cfg!(slab_gpu_card_bucket_prefix)
+}
+
+pub const fn fused_card_prefix_enabled() -> bool {
+    cfg!(slab_gpu_fused_card_prefix)
+}
+
+pub const FUSED_CARD_PREFIX_COMPILED: bool = cfg!(slab_gpu_fused_card_prefix);
+
+/// Whether this crate was built with dynamic shared showdown scratch enabled.
+pub const fn dynamic_shared_showdown_enabled() -> bool {
+    cfg!(slab_gpu_dynamic_shared_showdown)
+}
+
+pub const DYNAMIC_SHARED_SHOWDOWN_COMPILED: bool = cfg!(slab_gpu_dynamic_shared_showdown);
+
+pub const fn cache_bucket_off_enabled() -> bool {
+    cfg!(slab_gpu_cache_bucket_off)
+}
+
+pub const CACHE_BUCKET_OFF_COMPILED: bool = cfg!(slab_gpu_cache_bucket_off);
+
+pub const fn up_na2_fastpath_enabled() -> bool {
+    cfg!(slab_gpu_up_na2_fastpath)
+}
+
+pub const UP_NA2_FASTPATH_COMPILED: bool = cfg!(slab_gpu_up_na2_fastpath);
+
+pub const fn up_na3_fastpath_enabled() -> bool {
+    cfg!(slab_gpu_up_na3_fastpath)
+}
+
+pub const UP_NA3_FASTPATH_COMPILED: bool = cfg!(slab_gpu_up_na3_fastpath);
+
+/// Stage5 contract: global showdown dynamic shared layout is pref[sd_cap]
+/// followed by cardCfr[2 * sd_cap], both f64.
+pub const fn dynamic_shared_showdown_bytes(sd_cap: u32) -> Option<u32> {
+    if sd_cap <= 256 {
+        Some(0)
+    } else {
+        match sd_cap.checked_mul(24) {
+            Some(bytes) if bytes < 48 * 1024 => Some(bytes),
+            _ => None,
+        }
+    }
+}
+
+pub const fn static_hero_bounds_enabled() -> bool {
+    cfg!(slab_gpu_static_hero_bounds)
+}
+
+pub const STATIC_HERO_BOUNDS_COMPILED: bool = cfg!(slab_gpu_static_hero_bounds);
+
 // Phase 1:river 全-CFR-on-GPU 的 RAII 封裝 + FFI(S2 生命週期;S5/S6 加 kernel 驅動)。
 pub mod river_cfr;
-pub use river_cfr::{bench_dense_terminal, dense_terminal_eval, wave_occupancy, GpuRiverSolver};
+pub use river_cfr::{
+    bench_dense_terminal, dense_terminal_eval, wave_occupancy, GpuRiverSolver, GpuWaveEventTiming,
+    GpuWaveOccupancy, CUDA_EVENT_PROFILE_ERROR,
+};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Phase G:trivial kernel FFI(toolchain 證明)
@@ -48,9 +110,8 @@ pub fn trivial_vector_add(a: &[f32], b: &[f32]) -> Result<Vec<f32>, i32> {
         let n = a.len();
         let mut out = vec![0.0f32; n];
         // SAFETY:三個切片長度皆 n(out 剛配置),指標有效;C 端只在 [0,n) 範圍存取。
-        let rc = unsafe {
-            slab_trivial_vector_add(a.as_ptr(), b.as_ptr(), out.as_mut_ptr(), n as i32)
-        };
+        let rc =
+            unsafe { slab_trivial_vector_add(a.as_ptr(), b.as_ptr(), out.as_mut_ptr(), n as i32) };
         if rc == 0 {
             Ok(out)
         } else {
@@ -83,7 +144,11 @@ pub fn cuda_mem_info() -> Result<(u64, u64), i32> {
         let (mut f, mut t) = (0u64, 0u64);
         // SAFETY:兩個出參皆為有效可寫指標;C 端僅寫入。
         let rc = unsafe { slab_cuda_mem_info(&mut f, &mut t) };
-        if rc == 0 { Ok((f, t)) } else { Err(rc) }
+        if rc == 0 {
+            Ok((f, t))
+        } else {
+            Err(rc)
+        }
     }
     #[cfg(no_cuda)]
     {
@@ -98,7 +163,12 @@ pub fn cuda_mem_info() -> Result<(u64, u64), i32> {
 #[cfg(not(no_cuda))]
 extern "C" {
     /// 對應 `cuda/coop_probe.cu::slab_coop_probe`。
-    fn slab_coop_probe(req_blocks: i32, block_threads: i32, out_sum: *mut i32, out_blocks: *mut i32) -> i32;
+    fn slab_coop_probe(
+        req_blocks: i32,
+        block_threads: i32,
+        out_sum: *mut i32,
+        out_blocks: *mut i32,
+    ) -> i32;
 }
 
 /// **P0 de-risk**:驗本機(WDDM/Blackwell)是否支援多 block `grid.sync()`(Phase 2 逐層持久 kernel 的前置)。
@@ -141,7 +211,11 @@ mod tests {
         assert_eq!(out.len(), n);
         for i in 0..n {
             let want = a[i] + b[i];
-            assert!((out[i] - want).abs() < 1e-4, "i={i} got {} want {want}", out[i]);
+            assert!(
+                (out[i] - want).abs() < 1e-4,
+                "i={i} got {} want {want}",
+                out[i]
+            );
         }
     }
 

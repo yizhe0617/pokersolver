@@ -7,6 +7,482 @@ use crate::game::{SlabGame, SwapList};
 use slab_core::game::{GameNode, PLAYER_FOLD_FLAG, PLAYER_MASK};
 use slab_equity_cuda::{GpuStrengthItem, GpuUploadData};
 
+#[cfg(feature = "gpu")]
+pub const DEFAULT_GPU_HOST_SLEEP_MS: u64 = 15;
+#[cfg(feature = "gpu")]
+pub const GPU_REUSE_WAVE_WORKSPACE_ENV: &str = "SLAB_GPU_REUSE_WAVE_WORKSPACE";
+#[cfg(feature = "gpu")]
+const MIN_GPU_HOST_SLEEP_MS: u64 = 1;
+#[cfg(feature = "gpu")]
+const MAX_GPU_HOST_SLEEP_MS: u64 = 30;
+
+#[cfg(feature = "gpu")]
+pub fn validate_gpu_host_sleep_ms(value: u64) -> Result<u64, String> {
+    if (MIN_GPU_HOST_SLEEP_MS..=MAX_GPU_HOST_SLEEP_MS).contains(&value) {
+        Ok(value)
+    } else {
+        Err(format!(
+            "GPU host sleep must be between {MIN_GPU_HOST_SLEEP_MS} and {MAX_GPU_HOST_SLEEP_MS} ms"
+        ))
+    }
+}
+
+#[cfg(feature = "gpu")]
+pub fn parse_gpu_reuse_wave_workspace(value: Option<&str>) -> Result<bool, String> {
+    match value.map(str::trim) {
+        None => Ok(false),
+        Some("0") | Some("off") | Some("false") => Ok(false),
+        Some("1") | Some("on") | Some("true") => Ok(true),
+        Some(raw) => Err(format!(
+            "{GPU_REUSE_WAVE_WORKSPACE_ENV} must be one of 0/1/off/on/false/true, got {raw}"
+        )),
+    }
+}
+
+/// GPU wave 的 WDDM-safe 分塊執行器。裝置狀態跨 launch 保留，因此切塊不改 DCFR 序列。
+fn run_gpu_wave_chunks(
+    solver: &slab_equity_cuda::GpuRiverSolver,
+    iters: u32,
+    progress: impl FnMut(u32),
+) -> Result<(), i32> {
+    run_gpu_wave_chunks_inner(
+        solver,
+        iters,
+        progress,
+        None,
+        None,
+        DEFAULT_GPU_HOST_SLEEP_MS,
+    )
+}
+
+#[cfg(feature = "gpu")]
+fn run_gpu_wave_chunks_profiled(
+    solver: &slab_equity_cuda::GpuRiverSolver,
+    iters: u32,
+    timing: &mut GpuWeightBatchTiming,
+    host_sleep_ms: u64,
+) -> Result<(), i32> {
+    run_gpu_wave_chunks_inner(solver, iters, |_| {}, Some(timing), None, host_sleep_ms)
+}
+
+#[cfg(feature = "gpu")]
+fn run_gpu_wave_chunks_profiled_with_event_profile(
+    solver: &slab_equity_cuda::GpuRiverSolver,
+    iters: u32,
+    timing: &mut GpuWeightBatchTiming,
+    event_profile: &mut GpuCudaEventProfiler,
+    host_sleep_ms: u64,
+) -> Result<(), i32> {
+    run_gpu_wave_chunks_inner(
+        solver,
+        iters,
+        |_| {},
+        Some(timing),
+        Some(event_profile),
+        host_sleep_ms,
+    )
+}
+
+fn run_gpu_wave_chunks_inner(
+    solver: &slab_equity_cuda::GpuRiverSolver,
+    iters: u32,
+    mut progress: impl FnMut(u32),
+    mut timing: Option<&mut GpuWeightBatchTiming>,
+    mut event_profile: Option<&mut GpuCudaEventProfiler>,
+    host_sleep_ms: u64,
+) -> Result<(), i32> {
+    use crate::solver::DiscountParams;
+
+    let orchestration_start = timing.as_ref().map(|_| std::time::Instant::now());
+    let orchestration_before = timing
+        .as_ref()
+        .map_or(0.0, |profile| profile.solve_orchestration_wall_s);
+    let discount_before = timing
+        .as_ref()
+        .map_or(0.0, |profile| profile.discount_prep_wall_s);
+    let cuda_before = timing
+        .as_ref()
+        .map_or(0.0, |profile| profile.cuda_wave_call_wall_s);
+    let sleep_before = timing
+        .as_ref()
+        .map_or(0.0, |profile| profile.host_sleep_wall_s);
+    let discount_prep_start = timing.as_ref().map(|_| std::time::Instant::now());
+    let disc: Vec<f32> = (0..iters)
+        .flat_map(|t| {
+            let p = DiscountParams::new(t);
+            [p.alpha_t, p.beta_t, p.gamma_t]
+        })
+        .collect();
+    if let (Some(start), Some(profile)) = (discount_prep_start, timing.as_deref_mut()) {
+        profile.discount_prep_wall_s += start.elapsed().as_secs_f64();
+    }
+    let mut done = 0u32;
+    let mut chunk = 1u32; // 首塊量單迭代，避免未知大樹首 launch 觸 TDR。
+    const TARGET_S: f64 = 0.1;
+    while done < iters {
+        let n = chunk.min(iters - done);
+        let t0 = std::time::Instant::now();
+        let wave_start = timing.as_ref().map(|_| std::time::Instant::now());
+        let capture_wave = event_profile
+            .as_ref()
+            .is_some_and(|profile| profile.should_capture());
+        if capture_wave {
+            let raw = solver.run_persistent_wave_profiled(
+                &disc[(done as usize) * 3..((done + n) as usize) * 3],
+            )?;
+            if let (Some(start), Some(profile)) = (wave_start, event_profile.as_deref_mut()) {
+                profile.record(raw, start.elapsed().as_secs_f64())?;
+            }
+        } else {
+            solver.run_persistent_wave(&disc[(done as usize) * 3..((done + n) as usize) * 3])?;
+        }
+        if let Some(profile) = event_profile.as_deref_mut() {
+            profile.advance();
+        }
+        if let (Some(start), Some(profile)) = (wave_start, timing.as_deref_mut()) {
+            profile.cuda_wave_call_wall_s += start.elapsed().as_secs_f64();
+        }
+        done += n;
+        progress(done);
+        let per_iter = t0.elapsed().as_secs_f64() / n as f64;
+        chunk = ((TARGET_S / per_iter.max(1e-6)) as u32).clamp(1, 2000);
+        if done < iters {
+            let sleep_start = timing.as_ref().map(|_| std::time::Instant::now());
+            std::thread::sleep(std::time::Duration::from_millis(host_sleep_ms));
+            if let (Some(start), Some(profile)) = (sleep_start, timing.as_deref_mut()) {
+                profile.host_sleep_wall_s += start.elapsed().as_secs_f64();
+                profile.wddm_sleep_count += 1;
+            }
+        }
+    }
+    if let (Some(start), Some(profile)) = (orchestration_start, timing.as_deref_mut()) {
+        profile.solve_orchestration_wall_s += start.elapsed().as_secs_f64();
+        let component_delta = (profile.discount_prep_wall_s - discount_before)
+            + (profile.cuda_wave_call_wall_s - cuda_before)
+            + (profile.host_sleep_wall_s - sleep_before);
+        let orchestration_delta = profile.solve_orchestration_wall_s - orchestration_before;
+        profile.control_wall_s += orchestration_delta - component_delta;
+    }
+    Ok(())
+}
+
+#[cfg(feature = "gpu")]
+#[derive(Debug, Default, Clone)]
+pub struct GpuWeightBatchTiming {
+    pub host_prep_s: f64,
+    pub gpu_init_upload_s: f64,
+    pub solve_orchestration_wall_s: f64,
+    pub discount_prep_wall_s: f64,
+    pub cuda_wave_call_wall_s: f64,
+    pub host_sleep_wall_s: f64,
+    pub wddm_sleep_count: u32,
+    pub control_wall_s: f64,
+    pub gpu_download_s: f64,
+    pub workspace_reuse_enabled: bool,
+    pub workspace_allocation_count: u64,
+    pub workspace_grow_count: u64,
+    pub workspace_reuse_count: u64,
+    pub workspace_peak_bytes: u64,
+    pub workspace_wave_count: u64,
+    pub workspace_showdown_scratch_enabled: bool,
+    pub hero_bounds_len: [u64; 2],
+    pub hero_bounds_host_bytes: [u64; 2],
+    pub hero_bounds_device_bytes: [u64; 2],
+}
+
+#[cfg(feature = "gpu")]
+#[derive(Debug, Clone)]
+pub struct GpuCudaEventWaveRecord {
+    pub global_wave_index: u64,
+    pub batch_index: usize,
+    pub host_wave_call_wall_s: f64,
+    pub alloc_h2d_prep_wall_s: f64,
+    pub device_event_elapsed_s: f64,
+    pub host_residual_s: f64,
+    pub launch_count: u32,
+    pub grid_x: u32,
+    pub block_x: u32,
+    pub dynamic_shared_bytes: u32,
+    pub static_shared_bytes: u32,
+    pub total_shared_bytes: u32,
+    pub registers_per_thread: u32,
+    pub max_threads_per_block: u32,
+    pub active_blocks_per_sm: u32,
+    pub theoretical_occupancy_pct: f32,
+    pub thread_block_limit: u32,
+    pub register_block_limit: u32,
+    pub shared_block_limit: u32,
+    pub limiter_mask: u32,
+    pub sd_cap: u32,
+    pub showdown_global_scratch: bool,
+    pub global_showdown_cycles: u64,
+    pub global_showdown_total_cycles: u64,
+    pub global_showdown_call_count: u64,
+    pub global_showdown_block_count: u32,
+    pub global_showdown_buffer_blocks: u32,
+    pub global_showdown_ratio: f32,
+    pub global_showdown_profile_enabled: bool,
+    pub phase_block_count: u32,
+    pub phase_buffer_blocks: u32,
+    pub phase_mean_share: [f64; 4],
+    pub phase_min_share: [f64; 4],
+    pub phase_max_share: [f64; 4],
+    pub phase_profile_enabled: bool,
+}
+
+#[cfg(feature = "gpu")]
+pub struct GpuCudaEventProfiler {
+    skip: u64,
+    count: usize,
+    next_wave_index: u64,
+    current_batch: usize,
+    records: Vec<GpuCudaEventWaveRecord>,
+    global_showdown_enabled: bool,
+    phase_profile_enabled: bool,
+}
+
+#[cfg(feature = "gpu")]
+#[derive(Debug, Clone)]
+pub struct GpuCudaPhaseAggregate {
+    pub device_event_elapsed_s: f64,
+    pub weighted_mean_share: [f64; 4],
+    pub block_count: u32,
+    pub buffer_blocks: u32,
+    pub enabled: bool,
+}
+
+#[cfg(feature = "gpu")]
+pub const GPU_CUDA_EVENT_PROFILE_ERROR: i32 = slab_equity_cuda::CUDA_EVENT_PROFILE_ERROR;
+
+#[cfg(feature = "gpu")]
+impl GpuCudaEventProfiler {
+    pub fn from_env(active: bool) -> Result<Option<Self>, String> {
+        const MODE_ENV: &str = "SLAB_GPU_CUDA_EVENT_PROFILE_MODE";
+        const SKIP_ENV: &str = "SLAB_GPU_CUDA_EVENT_PROFILE_SKIP";
+        const COUNT_ENV: &str = "SLAB_GPU_CUDA_EVENT_PROFILE_COUNT";
+        const GLOBAL_ENV: &str = "SLAB_GPU_PROFILE_GLOBAL_SHOWDOWN";
+        const PHASE_ENV: &str = "SLAB_GPU_PROFILE_WAVE_PHASES";
+        const MAX_SKIP: u64 = 1_000_000;
+        let mode = std::env::var(MODE_ENV).unwrap_or_else(|_| "off".to_string());
+        if mode != "on" && mode != "off" {
+            return Err(format!("{MODE_ENV} must be on or off"));
+        }
+        let global_showdown_enabled = match std::env::var(GLOBAL_ENV)
+            .unwrap_or_else(|_| "0".to_string())
+            .as_str()
+        {
+            "0" => false,
+            "1" => true,
+            _ => return Err(format!("{GLOBAL_ENV} must be 0 or 1")),
+        };
+        let phase_profile_enabled = match std::env::var(PHASE_ENV)
+            .unwrap_or_else(|_| "0".to_string())
+            .as_str()
+        {
+            "0" => false,
+            "1" => true,
+            _ => return Err(format!("{PHASE_ENV} must be 0 or 1")),
+        };
+        if global_showdown_enabled && phase_profile_enabled {
+            return Err(format!("{GLOBAL_ENV}=1 and {PHASE_ENV}=1 are mutually exclusive"));
+        }
+        if !active {
+            if mode == "on" || global_showdown_enabled || phase_profile_enabled {
+                return Err(format!("{MODE_ENV}=on requires B16 profile mode=on"));
+            }
+            return Ok(None);
+        }
+        if mode == "off" {
+            if global_showdown_enabled || phase_profile_enabled {
+                return Err(format!("profile compile-time opt-in requires {MODE_ENV}=on"));
+            }
+            return Ok(None);
+        }
+        let parse = |name: &str, default: u64| -> Result<u64, String> {
+            std::env::var(name)
+                .unwrap_or_else(|_| default.to_string())
+                .parse::<u64>()
+                .map_err(|error| format!("{name} must be a non-negative integer: {error}"))
+        };
+        let skip = parse(SKIP_ENV, 223)?;
+        if skip > MAX_SKIP {
+            return Err(format!("{SKIP_ENV} must be <= {MAX_SKIP}"));
+        }
+        let count = parse(COUNT_ENV, 4)? as usize;
+        if count != 4 {
+            return Err(format!("{COUNT_ENV} must remain 4"));
+        }
+        Ok(Some(Self {
+            skip,
+            count,
+            next_wave_index: 0,
+            current_batch: 0,
+            records: Vec::with_capacity(count),
+            global_showdown_enabled,
+            phase_profile_enabled,
+        }))
+    }
+
+    pub fn begin_batch(&mut self, batch_index: usize) {
+        self.current_batch = batch_index;
+    }
+
+    pub fn next_wave_index(&self) -> u64 {
+        self.next_wave_index
+    }
+
+    pub fn should_capture(&self) -> bool {
+        self.next_wave_index >= self.skip && self.next_wave_index < self.skip + self.count as u64
+    }
+
+    pub fn advance(&mut self) {
+        self.next_wave_index += 1;
+    }
+
+    pub fn record(
+        &mut self,
+        raw: slab_equity_cuda::GpuWaveEventTiming,
+        host_wall_s: f64,
+    ) -> Result<(), i32> {
+        if self.records.len() >= self.count {
+            return Ok(());
+        }
+        if raw.global_showdown_profile_enabled != self.global_showdown_enabled as i32
+            || raw.phase_profile_enabled != self.phase_profile_enabled as i32
+        {
+            return Err(GPU_CUDA_EVENT_PROFILE_ERROR);
+        }
+        if self.phase_profile_enabled {
+            if raw.phase_block_count == 0 || raw.phase_buffer_blocks != raw.phase_block_count {
+                return Err(GPU_CUDA_EVENT_PROFILE_ERROR);
+            }
+            for i in 0..4 {
+                let mean = raw.phase_mean_share[i];
+                let min = raw.phase_min_share[i];
+                let max = raw.phase_max_share[i];
+                if !mean.is_finite()
+                    || !min.is_finite()
+                    || !max.is_finite()
+                    || !(0.0..=1.0).contains(&mean)
+                    || !(0.0..=1.0).contains(&min)
+                    || !(0.0..=1.0).contains(&max)
+                    || min > mean
+                    || mean > max
+                {
+                    return Err(GPU_CUDA_EVENT_PROFILE_ERROR);
+                }
+            }
+            let closure: f32 = raw.phase_mean_share.iter().sum();
+            if !closure.is_finite() || (closure - 1.0).abs() > 1e-4 {
+                return Err(GPU_CUDA_EVENT_PROFILE_ERROR);
+            }
+        }
+        let alloc_h2d_prep_wall_s = raw.alloc_h2d_host_ms as f64 / 1000.0;
+        let device_event_elapsed_s = raw.kernel_event_ms as f64 / 1000.0;
+        let host_residual_s =
+            (host_wall_s - alloc_h2d_prep_wall_s - device_event_elapsed_s).max(0.0);
+        self.records.push(GpuCudaEventWaveRecord {
+            global_wave_index: self.next_wave_index,
+            batch_index: self.current_batch,
+            host_wave_call_wall_s: host_wall_s,
+            alloc_h2d_prep_wall_s,
+            device_event_elapsed_s,
+            host_residual_s,
+            launch_count: raw.launch_count,
+            grid_x: raw.grid_x,
+            block_x: raw.block_x,
+            dynamic_shared_bytes: raw.dynamic_shared_bytes,
+            static_shared_bytes: raw.static_shared_bytes,
+            total_shared_bytes: raw.total_shared_bytes,
+            registers_per_thread: raw.registers_per_thread,
+            max_threads_per_block: raw.max_threads_per_block,
+            active_blocks_per_sm: raw.active_blocks_per_sm,
+            theoretical_occupancy_pct: raw.theoretical_occupancy_pct,
+            thread_block_limit: raw.thread_block_limit,
+            register_block_limit: raw.register_block_limit,
+            shared_block_limit: raw.shared_block_limit,
+            limiter_mask: raw.limiter_mask,
+            sd_cap: raw.sd_cap,
+            showdown_global_scratch: raw.showdown_global_scratch != 0,
+            global_showdown_cycles: raw.global_showdown_cycles,
+            global_showdown_total_cycles: raw.global_showdown_total_cycles,
+            global_showdown_call_count: raw.global_showdown_call_count,
+            global_showdown_block_count: raw.global_showdown_block_count,
+            global_showdown_buffer_blocks: raw.global_showdown_buffer_blocks,
+            global_showdown_ratio: raw.global_showdown_ratio,
+            global_showdown_profile_enabled: raw.global_showdown_profile_enabled != 0,
+            phase_block_count: raw.phase_block_count,
+            phase_buffer_blocks: raw.phase_buffer_blocks,
+            phase_mean_share: raw.phase_mean_share.map(f64::from),
+            phase_min_share: raw.phase_min_share.map(f64::from),
+            phase_max_share: raw.phase_max_share.map(f64::from),
+            phase_profile_enabled: raw.phase_profile_enabled != 0,
+        });
+        Ok(())
+    }
+
+    pub fn skip(&self) -> u64 {
+        self.skip
+    }
+    pub fn count(&self) -> usize {
+        self.count
+    }
+    pub fn records(&self) -> &[GpuCudaEventWaveRecord] {
+        &self.records
+    }
+
+    pub fn global_showdown_enabled(&self) -> bool {
+        self.global_showdown_enabled
+    }
+
+    pub fn phase_profile_enabled(&self) -> bool {
+        self.phase_profile_enabled
+    }
+
+    pub fn phase_aggregate(&self) -> Result<GpuCudaPhaseAggregate, i32> {
+        if !self.phase_profile_enabled || self.records.len() != 4 || self.count != 4 {
+            return Err(GPU_CUDA_EVENT_PROFILE_ERROR);
+        }
+        let total_s: f64 = self.records.iter().map(|record| record.device_event_elapsed_s).sum();
+        if !total_s.is_finite() || total_s <= 0.0 {
+            return Err(GPU_CUDA_EVENT_PROFILE_ERROR);
+        }
+        let mut weighted = [0.0; 4];
+        let mut block_count = None;
+        let mut buffer_blocks = None;
+        for record in &self.records {
+            if !record.phase_profile_enabled
+                || record.device_event_elapsed_s <= 0.0
+                || !record.device_event_elapsed_s.is_finite()
+                || record.phase_block_count == 0
+                || record.phase_buffer_blocks != record.phase_block_count
+            {
+                return Err(GPU_CUDA_EVENT_PROFILE_ERROR);
+            }
+            if block_count.replace(record.phase_block_count).is_some_and(|v| v != record.phase_block_count)
+                || buffer_blocks.replace(record.phase_buffer_blocks).is_some_and(|v| v != record.phase_buffer_blocks)
+            {
+                return Err(GPU_CUDA_EVENT_PROFILE_ERROR);
+            }
+            let weight = record.device_event_elapsed_s / total_s;
+            for (out, share) in weighted.iter_mut().zip(record.phase_mean_share) {
+                *out += weight * share;
+            }
+        }
+        let closure: f64 = weighted.iter().sum();
+        if !closure.is_finite() || (closure - 1.0).abs() > 1e-4 {
+            return Err(GPU_CUDA_EVENT_PROFILE_ERROR);
+        }
+        Ok(GpuCudaPhaseAggregate {
+            device_event_elapsed_s: total_s,
+            weighted_mean_share: weighted,
+            block_count: block_count.unwrap(),
+            buffer_blocks: buffer_blocks.unwrap(),
+            enabled: true,
+        })
+    }
+}
+
 impl SlabGame {
     /// 抽取 river-only 全-CFR-on-GPU 的上傳資料(節點拓樸 + 單一 (turn,river) 牌對靜態表)。
     ///
@@ -123,7 +599,10 @@ impl SlabGame {
                 valid_indices[p] = vi[p].clone();
                 strength[p] = hs[p]
                     .iter()
-                    .map(|s| GpuStrengthItem { strength: s.strength, index: s.index })
+                    .map(|s| GpuStrengthItem {
+                        strength: s.strength,
+                        index: s.index,
+                    })
                     .collect();
             }
         }
@@ -146,13 +625,16 @@ impl SlabGame {
             for pi in 0..pair_table_len {
                 term_valid_river_off[p].push(term_valid_river[p].len() as u32);
                 term_strength_river_off[p].push(term_strength_river[p].len() as u32);
-                if pi < self.valid_indices_river.len() && !self.valid_indices_river[pi][p].is_empty() {
+                if pi < self.valid_indices_river.len()
+                    && !self.valid_indices_river[pi][p].is_empty()
+                {
                     term_valid_river[p].extend_from_slice(&self.valid_indices_river[pi][p]);
-                    term_strength_river[p].extend(
-                        self.hand_strength[pi][p]
-                            .iter()
-                            .map(|s| GpuStrengthItem { strength: s.strength, index: s.index }),
-                    );
+                    term_strength_river[p].extend(self.hand_strength[pi][p].iter().map(|s| {
+                        GpuStrengthItem {
+                            strength: s.strength,
+                            index: s.index,
+                        }
+                    }));
                 }
             }
             term_valid_river_off[p].push(term_valid_river[p].len() as u32);
@@ -160,7 +642,8 @@ impl SlabGame {
             // turn-fold by turn card 0..52(CSR;off len 53;showdown 不在 turn → 無 strength)。
             for tc in 0..52usize {
                 term_valid_turn_off[p].push(term_valid_turn[p].len() as u32);
-                if tc < self.valid_indices_turn.len() && !self.valid_indices_turn[tc][p].is_empty() {
+                if tc < self.valid_indices_turn.len() && !self.valid_indices_turn[tc][p].is_empty()
+                {
                     term_valid_turn[p].extend_from_slice(&self.valid_indices_turn[tc][p]);
                 }
             }
@@ -174,6 +657,104 @@ impl SlabGame {
         //   transposed 區塊 `arena_t[v*H_hero+h] = bunching_arena[off[h]+v]`(off=0→0)+ `bunching_strength[pair][player]`
         //   (full-H by-hand 強度);佈局已由 gpu_dense_terminal M1a/M1b 對 CPU evaluate_*_bunching 逐手對拍驗證。
         //   off CSR 長 1327(同 term_valid_river_off);showdown 終端正確性靠 GPU bunching 收斂 gate 把關。
+        let mut showdown_bucket_off: [Vec<u32>; 2] = Default::default();
+        let mut showdown_bucket_rank: [Vec<u16>; 2] = Default::default();
+        let mut hero_bounds: [Vec<u16>; 2] = Default::default();
+        if slab_equity_cuda::static_card_buckets_enabled() {
+            const RIVER_PAIR_COUNT: usize = 52 * 51 / 2;
+            const CARD_BUCKET_COUNT: usize = 52;
+            for p in 0..2 {
+                showdown_bucket_off[p].reserve(RIVER_PAIR_COUNT * (CARD_BUCKET_COUNT + 1));
+                for pi in 0..RIVER_PAIR_COUNT {
+                    let base = term_strength_river_off[p][pi] as usize;
+                    let seg = term_strength_river_off[p][pi + 1] as usize - base;
+                    let m = seg.saturating_sub(2);
+                    assert!(
+                        m <= u16::MAX as usize,
+                        "static showdown bucket rank overflow: player={p} pair={pi} M={m}"
+                    );
+                    let mut buckets: [Vec<u16>; CARD_BUCKET_COUNT] =
+                        std::array::from_fn(|_| Vec::new());
+                    for rank in 0..m {
+                        let item = term_strength_river[p][base + 1 + rank];
+                        let hand = item.index as usize;
+                        let card_base = hand.checked_mul(2).expect("private card index overflow");
+                        assert!(
+                            card_base + 1 < private_cards[p].len(),
+                            "static showdown bucket private-card index out of bounds: player={p} pair={pi} rank={rank} hand={hand}"
+                        );
+                        let c1 = private_cards[p][card_base] as usize;
+                        let c2 = private_cards[p][card_base + 1] as usize;
+                        assert!(c1 < CARD_BUCKET_COUNT && c2 < CARD_BUCKET_COUNT);
+                        let rank = rank as u16;
+                        buckets[c1].push(rank);
+                        buckets[c2].push(rank);
+                    }
+                    for card in 0..CARD_BUCKET_COUNT {
+                        showdown_bucket_off[p].push(showdown_bucket_rank[p].len() as u32);
+                        showdown_bucket_rank[p].extend(std::mem::take(&mut buckets[card]));
+                    }
+                    showdown_bucket_off[p].push(showdown_bucket_rank[p].len() as u32);
+                }
+            }
+        }
+        if slab_equity_cuda::static_hero_bounds_enabled() {
+            const BUCKETS_PER_PAIR: usize = 53;
+            for p in 0..2 {
+                hero_bounds[p].resize(term_strength_river[p].len() * 6, 0);
+                let opp = p ^ 1;
+                for pi in 0..pair_table_len {
+                    let h_start = term_strength_river_off[p][pi] as usize;
+                    let h_seg = (term_strength_river_off[p][pi + 1] as usize) - h_start;
+                    let h_count = h_seg.saturating_sub(2);
+                    let o_start = term_strength_river_off[opp][pi] as usize;
+                    let o_seg = (term_strength_river_off[opp][pi + 1] as usize) - o_start;
+                    let o_count = o_seg.saturating_sub(2);
+                    assert!(h_count <= u16::MAX as usize && o_count <= u16::MAX as usize);
+                    let opponents: &[GpuStrengthItem] = if o_count == 0 {
+                        &[]
+                    } else {
+                        &term_strength_river[opp][o_start + 1..o_start + 1 + o_count]
+                    };
+                    let bucket_pair = pi * BUCKETS_PER_PAIR;
+                    for rank in 0..h_count {
+                        let hero_abs = h_start + 1 + rank;
+                        let hero = term_strength_river[p][hero_abs];
+                        let strength = hero.strength;
+                        let overall_lower =
+                            opponents.partition_point(|item| item.strength < strength);
+                        let overall_upper =
+                            opponents.partition_point(|item| item.strength <= strength);
+                        let hand = hero.index as usize;
+                        let card_base = hand.checked_mul(2).expect("hero card index overflow");
+                        assert!(card_base + 1 < private_cards[p].len());
+                        let mut values = [overall_lower, overall_upper, 0, 0, 0, 0];
+                        for card_slot in 0..2 {
+                            let card = private_cards[p][card_base + card_slot] as usize;
+                            assert!(card < 52);
+                            let bucket_start =
+                                showdown_bucket_off[opp][bucket_pair + card] as usize;
+                            let bucket_end =
+                                showdown_bucket_off[opp][bucket_pair + card + 1] as usize;
+                            let bucket = &showdown_bucket_rank[opp][bucket_start..bucket_end];
+                            let lower = bucket.partition_point(|&opponent_rank| {
+                                opponents[opponent_rank as usize].strength < strength
+                            });
+                            let upper = bucket.partition_point(|&opponent_rank| {
+                                opponents[opponent_rank as usize].strength <= strength
+                            });
+                            values[2 + card_slot * 2] = lower;
+                            values[3 + card_slot * 2] = upper;
+                        }
+                        for (slot, &value) in values.iter().enumerate() {
+                            assert!(value <= u16::MAX as usize);
+                            hero_bounds[p][hero_abs * 6 + slot] = value as u16;
+                        }
+                    }
+                }
+            }
+        }
+
         let bunching_enabled = self.bunching_num_dead_cards > 0;
         // 寬範圍 Part 2:先建 f32 compact arena(_f32 暫存),再量化成 int16 + per-arena scale(下方)。
         let mut bunch_arena_f32: [Vec<f32>; 2] = Default::default();
@@ -197,7 +778,10 @@ impl SlabGame {
             let max = f32a.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
             let scale = if max <= 32767.0 { 1.0 } else { max / 32767.0 };
             let inv = 1.0 / scale;
-            let q: Vec<i16> = f32a.iter().map(|&w| (w * inv).round().clamp(-32767.0, 32767.0) as i16).collect();
+            let q: Vec<i16> = f32a
+                .iter()
+                .map(|&w| (w * inv).round().clamp(-32767.0, 32767.0) as i16)
+                .collect();
             (q, scale)
         };
         // **compact valid-set 展開**(寬範圍 Part 1):只枚舉有效手(off!=0,= valid_indices_* = term_valid_* 同源同序),
@@ -205,17 +789,23 @@ impl SlabGame {
         //   kernel 端以 tt.vr/vt/vf(= term_valid_*,同源)bridge:compact 位置 → range 位置讀 cfr_row / 寫 cfv → 對齊。
         //   **bit-identical 於 full-H**:丟掉的是 off==0(公牌阻擋)hero 列(其 cfv 本就 0/未用)與 reach=0 的對手項
         //   (+0.0,IEEE x+0.0==x;valid_* 升序 → 非零項順序不變)→ Σ 位元不變。記憶體 ~×(valid/full)²。
-        let build_block_compact =
-            |off: &[usize], arena: &[f32], valid_hero: &[u16], valid_opp: &[u16], out: &mut Vec<f32>| {
-                for &vo in valid_opp.iter() {
-                    let v = vo as usize;
-                    for &vh in valid_hero.iter() {
-                        let o = off[vh as usize];
-                        debug_assert!(o != 0, "compact:valid_hero 位置的 off 應非 0(valid_indices ⟺ off!=0 不變式)");
-                        out.push(if o != 0 { arena[o + v] } else { 0.0 });
-                    }
+        let build_block_compact = |off: &[usize],
+                                   arena: &[f32],
+                                   valid_hero: &[u16],
+                                   valid_opp: &[u16],
+                                   out: &mut Vec<f32>| {
+            for &vo in valid_opp.iter() {
+                let v = vo as usize;
+                for &vh in valid_hero.iter() {
+                    let o = off[vh as usize];
+                    debug_assert!(
+                        o != 0,
+                        "compact:valid_hero 位置的 off 應非 0(valid_indices ⟺ off!=0 不變式)"
+                    );
+                    out.push(if o != 0 { arena[o + v] } else { 0.0 });
                 }
-            };
+            }
+        };
         if bunching_enabled {
             for p in 0..2 {
                 let h_hero = h[p];
@@ -231,7 +821,13 @@ impl SlabGame {
                     if has {
                         let valid_hero = &self.valid_indices_river[pi][p];
                         let valid_opp = &self.valid_indices_river[pi][p ^ 1];
-                        build_block_compact(&self.bunching_num_river[p][pi], &self.bunching_arena, valid_hero, valid_opp, &mut bunch_arena_f32[p]);
+                        build_block_compact(
+                            &self.bunching_num_river[p][pi],
+                            &self.bunching_arena,
+                            valid_hero,
+                            valid_opp,
+                            &mut bunch_arena_f32[p],
+                        );
                         // 強度 compact:只取 valid_hero 位置,順序同 arena 的 hero 維 → kernel hstr_cmp[th] 對齊。
                         for &vh in valid_hero.iter() {
                             bunch_strength[p].push(self.bunching_strength[pi][p][vh as usize]);
@@ -249,17 +845,29 @@ impl SlabGame {
                     if has {
                         let valid_hero = &self.valid_indices_turn[tc][p];
                         let valid_opp = &self.valid_indices_turn[tc][p ^ 1];
-                        build_block_compact(&self.bunching_num_turn[p][tc], &self.bunching_arena, valid_hero, valid_opp, &mut bunch_arena_turn_f32[p]);
+                        build_block_compact(
+                            &self.bunching_num_turn[p][tc],
+                            &self.bunching_arena,
+                            valid_hero,
+                            valid_opp,
+                            &mut bunch_arena_turn_f32[p],
+                        );
                     }
                 }
                 bunch_arena_turn_off[p].push(bunch_arena_turn_f32[p].len() as u32); // 共 53 offset
-                // ── flop-fold:單表(flop 固定)。compact valid_opp×valid_hero ──
+                                                                                    // ── flop-fold:單表(flop 固定)。compact valid_opp×valid_hero ──
                 let flop_has = self.bunching_num_flop[p].len() == h_hero
                     && self.bunching_num_flop[p].iter().any(|&o| o != 0);
                 if flop_has {
                     let valid_hero = &self.valid_indices_flop[p];
                     let valid_opp = &self.valid_indices_flop[p ^ 1];
-                    build_block_compact(&self.bunching_num_flop[p], &self.bunching_arena, valid_hero, valid_opp, &mut bunch_arena_flop_f32[p]);
+                    build_block_compact(
+                        &self.bunching_num_flop[p],
+                        &self.bunching_arena,
+                        valid_hero,
+                        valid_opp,
+                        &mut bunch_arena_flop_f32[p],
+                    );
                 }
                 // **防靜默**:arena 現為 compact valid-set(~valid²,寬範圍已大幅縮),但 off 表仍 u32 →
                 //   >u32::MAX 元素靜默截斷,且總量過大仍 OOM。保留可定位 panic 而非靜默截斷/OOM。
@@ -270,16 +878,24 @@ impl SlabGame {
                     bunch_arena_f32[p].len()
                 );
                 const ARENA_CAP_ELEMS: usize = 2_000_000_000; // ~4GB int16 / player(compact 後寬範圍應遠低於此)
-                let arena_elems = bunch_arena_f32[p].len() + bunch_arena_turn_f32[p].len() + bunch_arena_flop_f32[p].len();
+                let arena_elems = bunch_arena_f32[p].len()
+                    + bunch_arena_turn_f32[p].len()
+                    + bunch_arena_flop_f32[p].len();
                 assert!(
                     arena_elems <= ARENA_CAP_ELEMS,
                     "bunching arena[{p}] = {arena_elems} 元素(~{} GB int16,compact)超上限 → 需更窄範圍",
                     arena_elems * 2 / (1 << 30)
                 );
                 // **int16 量化**(per-player,per-arena-type):scale=1 時位元等同。量化後釋放 f32 暫存(降峰值 host RAM)。
-                let (q, s) = quantize(&bunch_arena_f32[p]); bunch_arena[p] = q; bunch_arena_scale[p] = s;
-                let (qt, st) = quantize(&bunch_arena_turn_f32[p]); bunch_arena_turn[p] = qt; bunch_arena_turn_scale[p] = st;
-                let (qf, sf) = quantize(&bunch_arena_flop_f32[p]); bunch_arena_flop[p] = qf; bunch_arena_flop_scale[p] = sf;
+                let (q, s) = quantize(&bunch_arena_f32[p]);
+                bunch_arena[p] = q;
+                bunch_arena_scale[p] = s;
+                let (qt, st) = quantize(&bunch_arena_turn_f32[p]);
+                bunch_arena_turn[p] = qt;
+                bunch_arena_turn_scale[p] = st;
+                let (qf, sf) = quantize(&bunch_arena_flop_f32[p]);
+                bunch_arena_flop[p] = qf;
+                bunch_arena_flop_scale[p] = sf;
                 bunch_arena_f32[p] = Vec::new();
                 bunch_arena_turn_f32[p] = Vec::new();
                 bunch_arena_flop_f32[p] = Vec::new();
@@ -297,8 +913,14 @@ impl SlabGame {
             num_combinations: self.num_combinations as f32,
             root_index: self.root_index as u32,
             private_cards,
-            initial_weights: [self.initial_weights[0].clone(), self.initial_weights[1].clone()],
-            same_hand_index: [self.same_hand_index[0].clone(), self.same_hand_index[1].clone()],
+            initial_weights: [
+                self.initial_weights[0].clone(),
+                self.initial_weights[1].clone(),
+            ],
+            same_hand_index: [
+                self.same_hand_index[0].clone(),
+                self.same_hand_index[1].clone(),
+            ],
             valid_indices,
             strength,
             iso_rep,
@@ -309,6 +931,9 @@ impl SlabGame {
             term_valid_river_off,
             term_strength_river,
             term_strength_river_off,
+            showdown_bucket_off,
+            showdown_bucket_rank,
+            hero_bounds,
             term_valid_turn,
             term_valid_turn_off,
             term_valid_flop,
@@ -351,9 +976,8 @@ impl SlabGame {
         &self,
         iters: u32,
         fp16: bool,
-        mut progress: impl FnMut(u32),
+        progress: impl FnMut(u32),
     ) -> Result<Vec<f32>, i32> {
-        use crate::solver::DiscountParams;
         let u = self.extract_gpu_upload_data();
         let solver = slab_equity_cuda::GpuRiverSolver::new_batched_opts(&u, 1, fp16)?;
         // 節點鎖定(study UI lock/re-solve):有鎖 → 上傳鎖定表(strategy_blob 同佈局,-1=未鎖)。
@@ -364,30 +988,187 @@ impl SlabGame {
             solver.upload_locked(Some(&locked))?;
         }
         // 全程折扣表(絕對迭代 t → 分塊切片仍是同一序列)
-        let disc: Vec<f32> = (0..iters)
-            .flat_map(|t| {
-                let p = DiscountParams::new(t);
-                [p.alpha_t, p.beta_t, p.gamma_t]
-            })
-            .collect();
-        let mut done = 0u32;
-        let mut chunk = 1u32; // 首塊 1 迭代:樹大小未知,先量單迭代耗時再自適應放大(防首塊 >2s TDR)
-        const TARGET_S: f64 = 0.1; // 每塊目標時長(<< TDR 2s;塊長越短桌面/瀏覽器越流暢)
-        const YIELD_MS: u64 = 15; // 塊間讓渡 ~1 影格:背靠背分塊仍 ~100% 佔用 → 合成器搶不到 GPU
-        while done < iters {
-            let n = chunk.min(iters - done);
-            let t0 = std::time::Instant::now();
-            solver.run_persistent_wave(&disc[(done as usize) * 3..((done + n) as usize) * 3])?;
-            done += n;
-            progress(done);
-            let per_iter = t0.elapsed().as_secs_f64() / n as f64;
-            chunk = ((TARGET_S / per_iter.max(1e-6)) as u32).clamp(1, 2000);
-            if done < iters {
-                std::thread::sleep(std::time::Duration::from_millis(YIELD_MS));
-            }
-        }
+        run_gpu_wave_chunks(&solver, iters, progress)?;
         let (g_strat, _) = solver.download_strategy_regrets()?;
         Ok(g_strat) // 累積策略,strat_offset 序 = strategy_blob 佈局
+    }
+
+    /// 用同一張牌面與手牌宇宙批次解多組 root reach，回各 slot 的累積策略 blob。
+    ///
+    /// P0 的 GPU state 只允許 per-slot initial_weights；樹、終端表與私牌集合均取自 self。
+    /// 共用的 num_combinations 只會把每個 slot 的終端效用乘上正的常數，Regret Matching 的
+    /// 平均策略不變。呼叫端若要算 CFV 標籤，仍須以各 slot 的真實權重重新計算
+    /// num_combinations。目前不支援 locked strategy，且固定 f32 scratch。
+    ///
+    /// 回 Err(992) 表示權重長度不符，Err(993) 表示有 locked strategy。
+    pub fn solve_gpu_weight_batch_blobs(
+        &self,
+        initial_weights: &[[Vec<f32>; 2]],
+        iters: u32,
+    ) -> Result<Vec<Vec<f32>>, i32> {
+        self.solve_gpu_weight_batch_blobs_inner(
+            initial_weights,
+            iters,
+            None,
+            None,
+            DEFAULT_GPU_HOST_SLEEP_MS,
+        )
+    }
+
+    #[cfg(feature = "gpu")]
+    pub fn solve_gpu_weight_batch_blobs_profiled(
+        &self,
+        initial_weights: &[[Vec<f32>; 2]],
+        iters: u32,
+        timing: &mut GpuWeightBatchTiming,
+    ) -> Result<Vec<Vec<f32>>, i32> {
+        self.solve_gpu_weight_batch_blobs_profiled_with_sleep(
+            initial_weights,
+            iters,
+            timing,
+            DEFAULT_GPU_HOST_SLEEP_MS,
+        )
+    }
+
+    #[cfg(feature = "gpu")]
+    pub fn solve_gpu_weight_batch_blobs_profiled_with_sleep(
+        &self,
+        initial_weights: &[[Vec<f32>; 2]],
+        iters: u32,
+        timing: &mut GpuWeightBatchTiming,
+        host_sleep_ms: u64,
+    ) -> Result<Vec<Vec<f32>>, i32> {
+        if validate_gpu_host_sleep_ms(host_sleep_ms).is_err() {
+            return Err(994);
+        }
+        self.solve_gpu_weight_batch_blobs_inner(
+            initial_weights,
+            iters,
+            Some(timing),
+            None,
+            host_sleep_ms,
+        )
+    }
+
+    #[cfg(feature = "gpu")]
+    pub fn solve_gpu_weight_batch_blobs_profiled_with_sleep_and_event_profile(
+        &self,
+        initial_weights: &[[Vec<f32>; 2]],
+        iters: u32,
+        timing: &mut GpuWeightBatchTiming,
+        event_profile: &mut GpuCudaEventProfiler,
+        host_sleep_ms: u64,
+    ) -> Result<Vec<Vec<f32>>, i32> {
+        if validate_gpu_host_sleep_ms(host_sleep_ms).is_err() {
+            return Err(994);
+        }
+        self.solve_gpu_weight_batch_blobs_inner(
+            initial_weights,
+            iters,
+            Some(timing),
+            Some(event_profile),
+            host_sleep_ms,
+        )
+    }
+
+    #[cfg(feature = "gpu")]
+    fn solve_gpu_weight_batch_blobs_inner(
+        &self,
+        initial_weights: &[[Vec<f32>; 2]],
+        iters: u32,
+        mut timing: Option<&mut GpuWeightBatchTiming>,
+        mut event_profile: Option<&mut GpuCudaEventProfiler>,
+        host_sleep_ms: u64,
+    ) -> Result<Vec<Vec<f32>>, i32> {
+        if initial_weights.is_empty() {
+            return Ok(Vec::new());
+        }
+        if self.locked_strategy_blob().is_some() {
+            return Err(993);
+        }
+        let reuse_wave_workspace = parse_gpu_reuse_wave_workspace(
+            std::env::var(GPU_REUSE_WAVE_WORKSPACE_ENV).ok().as_deref(),
+        )
+        .map_err(|_| 994)?;
+
+        let host_prep_start = timing.as_ref().map(|_| std::time::Instant::now());
+        let structure = self.extract_gpu_upload_data();
+        if let Some(profile) = timing.as_deref_mut() {
+            for p in 0..2 {
+                profile.hero_bounds_len[p] = structure.hero_bounds[p].len() as u64;
+                profile.hero_bounds_host_bytes[p] =
+                    structure.hero_bounds[p].len() as u64 * core::mem::size_of::<u16>() as u64;
+                profile.hero_bounds_device_bytes[p] =
+                    if slab_equity_cuda::static_hero_bounds_enabled() {
+                        profile.hero_bounds_host_bytes[p]
+                    } else {
+                        0
+                    };
+            }
+        }
+        let mut slots = Vec::with_capacity(initial_weights.len());
+        for weights in initial_weights {
+            if weights[0].len() != structure.hand_counts[0] as usize
+                || weights[1].len() != structure.hand_counts[1] as usize
+            {
+                return Err(992);
+            }
+            let mut slot = structure.clone();
+            slot.initial_weights = weights.clone();
+            slots.push(slot);
+        }
+        if let (Some(start), Some(profile)) = (host_prep_start, timing.as_deref_mut()) {
+            profile.host_prep_s += start.elapsed().as_secs_f64();
+        }
+
+        let gpu_init_upload_start = timing.as_ref().map(|_| std::time::Instant::now());
+        let solver = slab_equity_cuda::GpuRiverSolver::new_batched_spots_with_workspace_reuse(
+            &slots,
+            reuse_wave_workspace,
+        )?;
+        if let (Some(start), Some(profile)) = (gpu_init_upload_start, timing.as_deref_mut()) {
+            profile.gpu_init_upload_s += start.elapsed().as_secs_f64();
+        }
+
+        if let Some(profile) = timing.as_deref_mut() {
+            if let Some(event_profile) = event_profile.as_deref_mut() {
+                run_gpu_wave_chunks_profiled_with_event_profile(
+                    &solver,
+                    iters,
+                    profile,
+                    event_profile,
+                    host_sleep_ms,
+                )?;
+            } else {
+                run_gpu_wave_chunks_profiled(&solver, iters, profile, host_sleep_ms)?;
+            }
+        } else {
+            run_gpu_wave_chunks(&solver, iters, |_| {})?;
+        }
+
+        if let Some(profile) = timing.as_deref_mut() {
+            let stats = solver.workspace_stats()?;
+            profile.workspace_reuse_enabled = stats.enabled != 0;
+            profile.workspace_allocation_count += stats.allocation_count;
+            profile.workspace_grow_count += stats.grow_count;
+            profile.workspace_reuse_count += stats.reuse_count;
+            profile.workspace_peak_bytes = profile.workspace_peak_bytes.max(stats.peak_bytes);
+            profile.workspace_wave_count += stats.wave_count;
+            profile.workspace_showdown_scratch_enabled |= stats.showdown_scratch_enabled != 0;
+        }
+
+        let gpu_download_start = timing.as_ref().map(|_| std::time::Instant::now());
+        let result = (0..slots.len())
+            .map(|slot| {
+                solver
+                    .download_strategy_regrets_slot(slot as u32)
+                    .map(|(strategy, _)| strategy)
+            })
+            .collect();
+        if let (Some(start), Some(profile)) = (gpu_download_start, timing.as_deref_mut()) {
+            profile.gpu_download_s += start.elapsed().as_secs_f64();
+        }
+        result
     }
 
     /// **GPU 記憶體預估**(study UI 解算前提示;**不**跑昂貴的 [`extract_gpu_upload_data`]
@@ -406,7 +1187,10 @@ impl SlabGame {
     /// 為「數量級正確」的預估(非逐 byte):未含 CUDA context/碎片開銷,呼叫端應留 ~10% 餘裕。
     pub fn estimate_gpu_mem(&self, fp16: bool, bunching: bool) -> GpuMemEstimate {
         use std::mem::size_of;
-        let h = [self.private_cards[0].len() as u64, self.private_cards[1].len() as u64];
+        let h = [
+            self.private_cards[0].len() as u64,
+            self.private_cards[1].len() as u64,
+        ];
         let max_h = h[0].max(h[1]);
         let num_nodes = self.node_arena.len() as u64;
         let esz: u64 = if fp16 { 2 } else { 4 };
@@ -428,6 +1212,17 @@ impl SlabGame {
 
         let strategy_regrets = 2 * 4 * strat_total;
         let scratch = 2 * esz * num_nodes * max_h;
+        let hero_bounds = if slab_equity_cuda::static_hero_bounds_enabled() {
+            self.hand_strength
+                .iter()
+                .flat_map(|pair| pair.iter())
+                .map(|strength| strength.len() as u64)
+                .sum::<u64>()
+                * 6
+                * size_of::<u16>() as u64
+        } else {
+            0
+        };
 
         // 終端表 + sd_cap(showdown strength 段長 − 2 哨兵,同 slab_river_init)
         let (mut terminal, mut sd_cap) = (0u64, 0u64);
@@ -441,7 +1236,11 @@ impl SlabGame {
                     sd_cap = sd_cap.max(s - 2);
                 }
             }
-            let tvt: u64 = self.valid_indices_turn.iter().map(|t| t[p].len() as u64).sum();
+            let tvt: u64 = self
+                .valid_indices_turn
+                .iter()
+                .map(|t| t[p].len() as u64)
+                .sum();
             let tvf = self.valid_indices_flop[p].len() as u64;
             // valid u16 + strength 4B + CSR off(1327×2 + 53)×u32 + 單表 valid/strength/cards/weights/same-hand
             terminal += tvr * 2 + tsr * 4 + tvt * 2 + tvf * 2 + (1327 + 1327 + 53) * 4 + h[p] * 14;
@@ -452,11 +1251,26 @@ impl SlabGame {
         // 節點/topo/terminal-ids/tile 表(tiles ≤ terminals → start+count 各 ≤ terminals×4)
         let mut other = num_nodes * (size_of::<GpuNode>() as u64 + 4) + num_terminal * 12 + iso;
         // showdown global scratch(sd_cap > RCFR_MAX_SD=256 才配):grid×sd_cap×(8+16+2+4)
+        if slab_equity_cuda::static_card_buckets_enabled() {
+            let mut bucket_rank_entries = 0u64;
+            for p in 0..2 {
+                for pi in 0..self.hand_strength.len() {
+                    let m = self.hand_strength[pi][p].len().saturating_sub(2) as u64;
+                    bucket_rank_entries += 2 * m;
+                }
+            }
+            other += 2 * (1326 * 53 * 4) + bucket_rank_entries * 2;
+        }
         if sd_cap > 256 {
-            let grid = slab_equity_cuda::wave_occupancy()
-                .map(|(bpsm, _, _, sm)| (bpsm as u64) * (sm as u64))
+            let grid = slab_equity_cuda::wave_occupancy(sd_cap as u32)
+                .map(|occupancy| occupancy.grid_x as u64)
                 .unwrap_or(4096); // 查詢失敗 → 高估保守值
-            other += grid * sd_cap * 30;
+            let scratch_bytes = if slab_equity_cuda::static_card_buckets_enabled() {
+                24
+            } else {
+                30
+            };
+            other += grid * sd_cap * scratch_bytes;
         }
 
         // bunching compact int16 arena 投影(= extract 的 valid_o×valid_h 段,2B/元素)
@@ -475,19 +1289,20 @@ impl SlabGame {
                     .iter()
                     .map(|t| t[p].len() as u64 * t[p ^ 1].len() as u64)
                     .sum();
-                let arena_f =
-                    self.valid_indices_flop[p].len() as u64 * self.valid_indices_flop[p ^ 1].len() as u64;
+                let arena_f = self.valid_indices_flop[p].len() as u64
+                    * self.valid_indices_flop[p ^ 1].len() as u64;
                 bunch += 2 * (arena + arena_t + arena_f) + 2 * strength + (1327 + 1327 + 53) * 4;
             }
         }
 
         GpuMemEstimate {
-            bytes: strategy_regrets + scratch + terminal + other + bunch,
+            bytes: strategy_regrets + scratch + terminal + other + bunch + hero_bounds,
             strategy_regrets,
             scratch,
             terminal_tables: terminal,
             bunching: bunch,
             other,
+            hero_bounds,
             num_nodes: num_nodes as usize,
             strat_total,
             max_hands: max_h as usize,
@@ -511,6 +1326,8 @@ pub struct GpuMemEstimate {
     pub bunching: u64,
     /// 節點/topo/tiles/iso/showdown scratch 等其餘。
     pub other: u64,
+    /// Stage3 static hero bounds device upload; hero0/default = 0.
+    pub hero_bounds: u64,
     pub num_nodes: usize,
     pub strat_total: u64,
     pub max_hands: usize,
@@ -519,16 +1336,231 @@ pub struct GpuMemEstimate {
 
 /// 裝置查詢/型別 re-export(slab-cli 不直接依賴 slab-equity-cuda;
 /// `GpuNode` 供分析式預估取節點 meta 大小、`wave_occupancy` 算 showdown scratch grid)。
-pub use slab_equity_cuda::{cuda_mem_info, wave_occupancy, GpuNode};
+pub use slab_equity_cuda::{
+    cuda_mem_info, dynamic_shared_showdown_bytes, wave_occupancy, GpuNode, GpuWaveOccupancy,
+};
 
 #[cfg(test)]
 mod tests {
+    use super::{
+        parse_gpu_reuse_wave_workspace, validate_gpu_host_sleep_ms, GpuCudaEventProfiler,
+        DEFAULT_GPU_HOST_SLEEP_MS,
+    };
     use crate::{CardConfig, SlabGame};
-    use slab_equity_cuda::GpuUploadData;
     use slab_core::game::{Game, GameNode, PLAYER_MASK};
     use slab_core::{Card, Range, Rank, Suit};
+    use slab_equity_cuda::GpuUploadData;
     use slab_tree::action_tree::{ActionTree, BoardState, TreeConfig};
     use slab_tree::bet_size::{BetSizeOptions, DonkSizeOptions};
+
+    #[test]
+    fn gpu_host_sleep_default_is_15ms() {
+        assert_eq!(DEFAULT_GPU_HOST_SLEEP_MS, 15);
+        assert_eq!(
+            validate_gpu_host_sleep_ms(DEFAULT_GPU_HOST_SLEEP_MS),
+            Ok(15)
+        );
+    }
+
+    #[test]
+    fn gpu_host_sleep_accepts_10ms_candidate() {
+        assert_eq!(validate_gpu_host_sleep_ms(10), Ok(10));
+    }
+
+    #[test]
+    fn gpu_host_sleep_rejects_invalid_values() {
+        assert!(validate_gpu_host_sleep_ms(0).is_err());
+        assert!(validate_gpu_host_sleep_ms(31).is_err());
+    }
+
+    #[test]
+    fn gpu_wave_workspace_reuse_defaults_off_and_accepts_on() {
+        assert_eq!(parse_gpu_reuse_wave_workspace(None), Ok(false));
+        assert_eq!(parse_gpu_reuse_wave_workspace(Some("0")), Ok(false));
+        assert_eq!(parse_gpu_reuse_wave_workspace(Some("on")), Ok(true));
+        assert_eq!(parse_gpu_reuse_wave_workspace(Some("1")), Ok(true));
+    }
+
+    #[test]
+    fn gpu_wave_workspace_reuse_rejects_invalid() {
+        assert!(parse_gpu_reuse_wave_workspace(Some("maybe")).is_err());
+        assert!(parse_gpu_reuse_wave_workspace(Some("")).is_err());
+    }
+
+    #[test]
+    fn gpu_cuda_event_profile_validates_skip_and_preserves_off_defaults() {
+        const MODE: &str = "SLAB_GPU_CUDA_EVENT_PROFILE_MODE";
+        const SKIP: &str = "SLAB_GPU_CUDA_EVENT_PROFILE_SKIP";
+        const COUNT: &str = "SLAB_GPU_CUDA_EVENT_PROFILE_COUNT";
+        const GLOBAL: &str = "SLAB_GPU_PROFILE_GLOBAL_SHOWDOWN";
+        const PHASE: &str = "SLAB_GPU_PROFILE_WAVE_PHASES";
+        let saved = [
+            (MODE, std::env::var(MODE).ok()),
+            (SKIP, std::env::var(SKIP).ok()),
+            (COUNT, std::env::var(COUNT).ok()),
+            (GLOBAL, std::env::var(GLOBAL).ok()),
+            (PHASE, std::env::var(PHASE).ok()),
+        ];
+        let restore = || {
+            for (name, value) in &saved {
+                if let Some(value) = value {
+                    std::env::set_var(name, value);
+                } else {
+                    std::env::remove_var(name);
+                }
+            }
+        };
+        std::env::set_var(MODE, "on");
+        std::env::set_var(GLOBAL, "0");
+        std::env::set_var(PHASE, "0");
+        std::env::remove_var(COUNT);
+        for skip in ["223", "236"] {
+            std::env::set_var(SKIP, skip);
+            let profile = GpuCudaEventProfiler::from_env(true).unwrap();
+            assert_eq!(
+                profile.as_ref().map(|value| value.skip()),
+                skip.parse().ok()
+            );
+            assert_eq!(profile.as_ref().map(|value| value.count()), Some(4));
+        }
+        for skip in ["-1", "not-a-number", "1000001"] {
+            std::env::set_var(SKIP, skip);
+            assert!(GpuCudaEventProfiler::from_env(true).is_err(), "skip={skip}");
+        }
+        std::env::set_var(MODE, "off");
+        std::env::set_var(SKIP, "236");
+        std::env::set_var(COUNT, "4");
+        assert!(GpuCudaEventProfiler::from_env(true).unwrap().is_none());
+        std::env::set_var(MODE, "on");
+        std::env::set_var(GLOBAL, "2");
+        assert!(GpuCudaEventProfiler::from_env(true).is_err());
+        std::env::set_var(GLOBAL, "1");
+        let mut profile = GpuCudaEventProfiler::from_env(true).unwrap().unwrap();
+        assert!(profile.global_showdown_enabled());
+        assert_eq!(profile.count(), 4);
+        for _ in 0..5 {
+            let mut raw = slab_equity_cuda::GpuWaveEventTiming::default();
+            raw.global_showdown_profile_enabled = 1;
+            profile.record(raw, 0.0).unwrap();
+            profile.advance();
+        }
+        assert_eq!(profile.records().len(), 4);
+        let first = &profile.records()[0];
+        assert_eq!(first.global_showdown_cycles, 0);
+        assert_eq!(first.global_showdown_total_cycles, 0);
+        assert_eq!(first.global_showdown_call_count, 0);
+        assert_eq!(first.global_showdown_block_count, 0);
+        assert_eq!(first.global_showdown_buffer_blocks, 0);
+        assert_eq!(first.global_showdown_ratio, 0.0);
+        assert!(first.global_showdown_profile_enabled);
+        restore();
+    }
+
+    #[test]
+    fn gpu_cuda_event_phase_profile_validates_four_waves_and_aggregate() {
+        const MODE: &str = "SLAB_GPU_CUDA_EVENT_PROFILE_MODE";
+        const SKIP: &str = "SLAB_GPU_CUDA_EVENT_PROFILE_SKIP";
+        const COUNT: &str = "SLAB_GPU_CUDA_EVENT_PROFILE_COUNT";
+        const GLOBAL: &str = "SLAB_GPU_PROFILE_GLOBAL_SHOWDOWN";
+        const PHASE: &str = "SLAB_GPU_PROFILE_WAVE_PHASES";
+        let saved = [
+            (MODE, std::env::var(MODE).ok()),
+            (SKIP, std::env::var(SKIP).ok()),
+            (COUNT, std::env::var(COUNT).ok()),
+            (GLOBAL, std::env::var(GLOBAL).ok()),
+            (PHASE, std::env::var(PHASE).ok()),
+        ];
+        let restore = || {
+            for (name, value) in &saved {
+                if let Some(value) = value {
+                    std::env::set_var(name, value);
+                } else {
+                    std::env::remove_var(name);
+                }
+            }
+        };
+        std::env::set_var(MODE, "on");
+        std::env::set_var(SKIP, "223");
+        std::env::set_var(COUNT, "4");
+        std::env::set_var(GLOBAL, "0");
+        std::env::set_var(PHASE, "1");
+
+        let mut profile = GpuCudaEventProfiler::from_env(true).unwrap().unwrap();
+        assert!(!profile.global_showdown_enabled());
+        assert!(profile.phase_profile_enabled());
+        for _ in 0..223 {
+            profile.advance();
+        }
+        let means = [
+            [0.7, 0.1, 0.1, 0.1],
+            [0.1, 0.7, 0.1, 0.1],
+            [0.1, 0.1, 0.7, 0.1],
+            [0.1, 0.1, 0.1, 0.7],
+        ];
+        for wave in 0..4 {
+            let mut raw = slab_equity_cuda::GpuWaveEventTiming::default();
+            raw.kernel_event_ms = 100.0 * (wave as f32 + 1.0);
+            raw.grid_x = 140;
+            raw.phase_block_count = 140;
+            raw.phase_buffer_blocks = 140;
+            raw.phase_mean_share = means[wave];
+            raw.phase_min_share = means[wave].map(|value| value - 0.01);
+            raw.phase_max_share = means[wave].map(|value| value + 0.01);
+            raw.phase_profile_enabled = 1;
+            profile.record(raw, 0.2).unwrap();
+            profile.advance();
+        }
+        assert_eq!(
+            profile
+                .records()
+                .iter()
+                .map(|record| record.global_wave_index)
+                .collect::<Vec<_>>(),
+            vec![223, 224, 225, 226]
+        );
+        assert!(profile.records().iter().all(|record| {
+            record.grid_x == 140
+                && record.phase_block_count == 140
+                && record.phase_buffer_blocks == 140
+                && record.phase_profile_enabled
+                && (record.phase_mean_share.iter().sum::<f64>() - 1.0).abs() < 1e-6
+        }));
+        let aggregate = profile.phase_aggregate().unwrap();
+        assert_eq!(aggregate.block_count, 140);
+        assert_eq!(aggregate.buffer_blocks, 140);
+        assert!(aggregate.enabled);
+        let expected = [0.16, 0.22, 0.28, 0.34];
+        for (actual, expected) in aggregate.weighted_mean_share.iter().zip(expected) {
+            assert!((*actual - expected).abs() < 1e-6);
+        }
+        assert!(aggregate.weighted_mean_share != [0.25; 4]);
+        assert!(aggregate.weighted_mean_share != means[0].map(f64::from));
+        assert!((aggregate.weighted_mean_share.iter().sum::<f64>() - 1.0).abs() < 1e-6);
+
+        let mut invalid = slab_equity_cuda::GpuWaveEventTiming::default();
+        invalid.phase_profile_enabled = 1;
+        invalid.phase_block_count = 140;
+        invalid.phase_buffer_blocks = 140;
+        invalid.phase_mean_share = [0.4, 0.2, 0.3, 0.2];
+        invalid.phase_min_share = [0.4; 4];
+        invalid.phase_max_share = [0.4; 4];
+        invalid.kernel_event_ms = 1.0;
+        let mut invalid_profile = GpuCudaEventProfiler::from_env(true).unwrap().unwrap();
+        assert_eq!(
+            invalid_profile.record(invalid, 0.0),
+            Err(super::GPU_CUDA_EVENT_PROFILE_ERROR)
+        );
+
+        std::env::set_var(GLOBAL, "1");
+        assert!(GpuCudaEventProfiler::from_env(true).is_err());
+        std::env::set_var(GLOBAL, "0");
+        std::env::set_var(PHASE, "2");
+        assert!(GpuCudaEventProfiler::from_env(true).is_err());
+        std::env::set_var(PHASE, "1");
+        std::env::set_var(MODE, "off");
+        assert!(GpuCudaEventProfiler::from_env(true).is_err());
+        restore();
+    }
 
     // 與 e2_river 範例 / e2_oracle_river_cross_validation 同 spot(river Td9d6h/Qc/2c)。
     fn e2_river_game() -> SlabGame {
@@ -678,7 +1710,11 @@ mod tests {
         // ── e2_turn:river-deal chance、48 子、NO iso ──
         let u = e2_turn_game().extract_gpu_upload_data();
         assert!(u.num_chance > 0, "turn-initial 應有 chance 節點");
-        assert_eq!(u.hand_counts, [167, 250], "turn OOP/IP 手數(river 2c 未消去 → IP 250)");
+        assert_eq!(
+            u.hand_counts,
+            [167, 250],
+            "turn OOP/IP 手數(river 2c 未消去 → IP 250)"
+        );
         let mut chance_seen = 0u32;
         for nd in &u.nodes {
             if nd.is_chance == 1 {
@@ -692,7 +1728,10 @@ mod tests {
             }
         }
         assert_eq!(chance_seen, u.num_chance);
-        assert!(u.iso_rep.is_empty() && u.iso_perm.is_empty(), "e2_turn 無 iso → 空");
+        assert!(
+            u.iso_rep.is_empty() && u.iso_perm.is_empty(),
+            "e2_turn 無 iso → 空"
+        );
         // 終端表延後 P2b(turn-initial 此處留空)。
         assert!(u.valid_indices[0].is_empty(), "turn-initial 單表延後 P2b");
 
@@ -720,7 +1759,11 @@ mod tests {
         }
         assert!(x2_chance > 0, "x2 應有 chance 節點");
         assert_eq!(ux.iso_rep.len(), ux.iso_card_suit.len());
-        assert_eq!(ux.iso_perm.len(), ux.iso_rep.len() * 2 * stride, "perm = 每被消去牌 × 2 player × stride");
+        assert_eq!(
+            ux.iso_perm.len(),
+            ux.iso_rep.len() * 2 * stride,
+            "perm = 每被消去牌 × 2 player × stride"
+        );
         // perm 非 identity(同構 swap 生效):至少一個 (e,p) 有 perm[h]!=h。
         let any_nonident = (0..ux.iso_rep.len()).any(|e| {
             (0..2).any(|p| {
@@ -744,22 +1787,54 @@ mod tests {
         // e2_turn(turn-init,turn=Qc):48 個 river pair board + 1 個 turn-fold board(Qc)、無 flop-fold。
         let u = e2_turn_game().extract_gpu_upload_data();
         for p in 0..2 {
-            assert_eq!(u.term_valid_river_off[p].len(), 1327, "river off = pair index(len 1327)");
+            assert_eq!(
+                u.term_valid_river_off[p].len(),
+                1327,
+                "river off = pair index(len 1327)"
+            );
             assert_eq!(u.term_strength_river_off[p].len(), 1327);
-            assert_eq!(u.term_valid_turn_off[p].len(), 53, "turn-fold off = turn card(len 53)");
-            assert_eq!(nonempty(&u.term_valid_river_off[p]), 48, "e2_turn 48 river pair board(p{p})");
-            assert_eq!(nonempty(&u.term_strength_river_off[p]), 48, "e2_turn 48 river strength(p{p})");
-            assert_eq!(nonempty(&u.term_valid_turn_off[p]), 1, "e2_turn 1 turn-fold board(p{p})");
+            assert_eq!(
+                u.term_valid_turn_off[p].len(),
+                53,
+                "turn-fold off = turn card(len 53)"
+            );
+            assert_eq!(
+                nonempty(&u.term_valid_river_off[p]),
+                48,
+                "e2_turn 48 river pair board(p{p})"
+            );
+            assert_eq!(
+                nonempty(&u.term_strength_river_off[p]),
+                48,
+                "e2_turn 48 river strength(p{p})"
+            );
+            assert_eq!(
+                nonempty(&u.term_valid_turn_off[p]),
+                1,
+                "e2_turn 1 turn-fold board(p{p})"
+            );
             // flop 表恆建(flop 固定);turn-init 無 flop-fold 終端 → 表存在但不被任何終端引用(良性)。
             assert!(!u.term_valid_flop[p].is_empty(), "flop 表恆建非空(p{p})");
             // CSR 末端 == 資料長度。
-            assert_eq!(*u.term_valid_river_off[p].last().unwrap() as usize, u.term_valid_river[p].len());
-            assert_eq!(*u.term_strength_river_off[p].last().unwrap() as usize, u.term_strength_river[p].len());
-            assert_eq!(*u.term_valid_turn_off[p].last().unwrap() as usize, u.term_valid_turn[p].len());
+            assert_eq!(
+                *u.term_valid_river_off[p].last().unwrap() as usize,
+                u.term_valid_river[p].len()
+            );
+            assert_eq!(
+                *u.term_strength_river_off[p].last().unwrap() as usize,
+                u.term_strength_river[p].len()
+            );
+            assert_eq!(
+                *u.term_valid_turn_off[p].last().unwrap() as usize,
+                u.term_valid_turn[p].len()
+            );
         }
         // turn-fold 槽就是 Qc。
         let qc = Card::new(Rank::Queen, Suit::Clubs).index() as usize;
-        assert!(u.term_valid_turn_off[0][qc + 1] > u.term_valid_turn_off[0][qc], "Qc turn-fold 槽非空");
+        assert!(
+            u.term_valid_turn_off[0][qc + 1] > u.term_valid_turn_off[0][qc],
+            "Qc turn-fold 槽非空"
+        );
 
         // river-only e2(turn=Qc,river=2c):僅 1 個 river pair board(Qc,2c),且 pair-indexed 資料 == 單表 accessor。
         let ur = e2_river_game().extract_gpu_upload_data();
@@ -768,12 +1843,248 @@ mod tests {
             Card::new(Rank::Two, Suit::Clubs).index() as usize,
         );
         for p in 0..2 {
-            assert_eq!(nonempty(&ur.term_valid_river_off[p]), 1, "river-only 1 river pair board(p{p})");
+            assert_eq!(
+                nonempty(&ur.term_valid_river_off[p]),
+                1,
+                "river-only 1 river pair board(p{p})"
+            );
             // 唯一非空槽 = (Qc,2c) pair,且全部 river 資料 = 單表 accessor。
             let lo = ur.term_valid_river_off[p][pi_qc2c] as usize;
             let hi = ur.term_valid_river_off[p][pi_qc2c + 1] as usize;
-            assert_eq!(&ur.term_valid_river[p][lo..hi], &ur.valid_indices[p][..], "pair-indexed == 單表 valid");
-            assert_eq!(ur.term_valid_river[p].len(), ur.valid_indices[p].len(), "river-only 僅 (Qc,2c) pair 有資料");
+            assert_eq!(
+                &ur.term_valid_river[p][lo..hi],
+                &ur.valid_indices[p][..],
+                "pair-indexed == 單表 valid"
+            );
+            assert_eq!(
+                ur.term_valid_river[p].len(),
+                ur.valid_indices[p].len(),
+                "river-only 僅 (Qc,2c) pair 有資料"
+            );
+        }
+    }
+
+    #[test]
+    fn static_showdown_bucket_descriptor_matches_csr() {
+        let u = wide_river_game().extract_gpu_upload_data();
+        let enabled = slab_equity_cuda::static_card_buckets_enabled();
+        let max_m = max_opp_strength_m(&u);
+        assert!(
+            max_m > 256,
+            "descriptor fixture must exercise global M>256, got {max_m}"
+        );
+        for p in 0..2 {
+            if !enabled {
+                assert!(u.showdown_bucket_off[p].is_empty());
+                assert!(u.showdown_bucket_rank[p].is_empty());
+                continue;
+            }
+            let final_pair_base = 1325 * 53;
+            assert_eq!(final_pair_base + 52, u.showdown_bucket_off[p].len() - 1);
+            assert_eq!(
+                u.showdown_bucket_off[p][final_pair_base + 52] as usize,
+                u.showdown_bucket_rank[p].len(),
+                "final pair card 51 is the last offset; no next offset is read"
+            );
+            assert_eq!(u.showdown_bucket_off[p].len(), 1326 * 53);
+            for pi in 0..1326usize {
+                let off_base = pi * 53;
+                let csr_base = u.term_strength_river_off[p][pi] as usize;
+                let m =
+                    (u.term_strength_river_off[p][pi + 1] as usize - csr_base).saturating_sub(2);
+                assert_eq!(
+                    (u.showdown_bucket_off[p][off_base + 52] - u.showdown_bucket_off[p][off_base])
+                        as usize,
+                    2 * m,
+                    "bucket length player={p} pair={pi}"
+                );
+                let mut counts = vec![0usize; m];
+                for card in 0..52usize {
+                    let lo = u.showdown_bucket_off[p][off_base + card] as usize;
+                    let hi = u.showdown_bucket_off[p][off_base + card + 1] as usize;
+                    assert!(lo <= hi && hi <= u.showdown_bucket_rank[p].len());
+                    let mut previous_strength = None;
+                    for (entry, &rank) in u.showdown_bucket_rank[p][lo..hi].iter().enumerate() {
+                        let rank = rank as usize;
+                        assert!(rank < m, "rank bound player={p} pair={pi} card={card}");
+                        counts[rank] += 1;
+                        let strength = u.term_strength_river[p][csr_base + 1 + rank].strength;
+                        assert!(
+                            previous_strength.map_or(true, |previous| previous <= strength),
+                            "bucket strength order player={p} pair={pi} card={card}"
+                        );
+                        previous_strength = Some(strength);
+                        let hand = u.term_strength_river[p][csr_base + 1 + rank].index as usize;
+                        assert!(
+                            hand < u.hand_counts[p] as usize,
+                            "direct hand index bound player={p} pair={pi} card={card}"
+                        );
+                        assert!(
+                            u.private_cards[p][2 * hand] == card as u8
+                                || u.private_cards[p][2 * hand + 1] == card as u8
+                        );
+                    }
+                }
+                assert!(counts.into_iter().all(|count| count == 2));
+            }
+        }
+    }
+
+    #[test]
+    fn static_hero_bounds_pair_segment_contract_mirror() {
+        fn contract(
+            hero_off: [u32; 2],
+            opp_off: [u32; 2],
+            hero_strength: &[u16],
+            opp_strength: &[u16],
+            hero_bounds: &[u16],
+            bucket_counts: &[u32; 52],
+        ) -> bool {
+            let seg = hero_off[1] - hero_off[0];
+            let opp_seg = opp_off[1] - opp_off[0];
+            if seg == 1 || opp_seg == 1 {
+                return false;
+            }
+            let h_count = seg.saturating_sub(2) as usize;
+            let o_count = opp_seg.saturating_sub(2) as u32;
+            if seg >= 2 {
+                assert_eq!(hero_strength[hero_off[0] as usize], 0);
+                assert_eq!(hero_strength[(hero_off[1] - 1) as usize], 0);
+                assert!(hero_bounds[..6].iter().all(|&value| value == 0));
+                let tail = (seg as usize - 1) * 6;
+                assert!(hero_bounds[tail..tail + 6].iter().all(|&value| value == 0));
+                for rank in 0..h_count {
+                    let values = &hero_bounds[(rank + 1) * 6..(rank + 2) * 6];
+                    assert!(values[0] as u32 <= o_count);
+                    assert!(values[1] as u32 <= o_count);
+                    assert!(values[2] as u32 <= bucket_counts[0]);
+                    assert!(values[3] as u32 <= bucket_counts[0]);
+                    assert!(values[4] as u32 <= bucket_counts[1]);
+                    assert!(values[5] as u32 <= bucket_counts[1]);
+                }
+            }
+            if opp_seg >= 2 {
+                assert_eq!(opp_strength[opp_off[0] as usize], 0);
+                assert_eq!(opp_strength[(opp_off[1] - 1) as usize], 0);
+            }
+            true
+        }
+
+        let empty_buckets = [0u32; 52];
+        assert!(contract([0, 0], [0, 0], &[], &[], &[], &empty_buckets));
+        assert!(contract(
+            [0, 0],
+            [0, 3],
+            &[],
+            &[0, 10, 0],
+            &[],
+            &empty_buckets
+        ));
+        let hero_nonempty_opp_empty_buckets = [0u32; 52];
+        assert!(contract(
+            [0, 3],
+            [0, 0],
+            &[0, 10, 0],
+            &[],
+            &[0; 18],
+            &hero_nonempty_opp_empty_buckets
+        ));
+        assert!(!contract([0, 1], [0, 0], &[0], &[], &[], &empty_buckets));
+        assert!(!contract([0, 0], [0, 1], &[], &[0], &[], &empty_buckets));
+
+        let mut bucket_counts = [0u32; 52];
+        bucket_counts[0] = 1;
+        bucket_counts[1] = 2;
+        let bounds = [
+            0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 2, 1, 2, 0, 1, 1, 2, 0, 0, 0, 0, 0, 0,
+        ];
+        assert!(contract(
+            [0, 4],
+            [0, 4],
+            &[0, 10, 20, 0],
+            &[0, 11, 21, 0],
+            &bounds,
+            &bucket_counts
+        ));
+    }
+
+    #[test]
+    fn static_hero_bounds_match_direct_csr_partition_points() {
+        let u = wide_river_game().extract_gpu_upload_data();
+        let enabled = slab_equity_cuda::static_hero_bounds_enabled();
+        for p in 0..2 {
+            if !enabled {
+                assert!(u.hero_bounds[p].is_empty());
+                continue;
+            }
+            assert_eq!(u.hero_bounds[p].len(), 6 * u.term_strength_river[p].len());
+            println!(
+                "Stage3 hero_bounds p={p} L{} host_bytes={} device_bytes={}",
+                u.hero_bounds[p].len(),
+                u.hero_bounds[p].len() * core::mem::size_of::<u16>(),
+                u.hero_bounds[p].len() * core::mem::size_of::<u16>()
+            );
+            let opp = p ^ 1;
+            for pi in 0..1326usize {
+                let h_base = u.term_strength_river_off[p][pi] as usize;
+                let h_seg = u.term_strength_river_off[p][pi + 1] as usize - h_base;
+                let h_count = h_seg.saturating_sub(2);
+                let o_base = u.term_strength_river_off[opp][pi] as usize;
+                let o_seg = u.term_strength_river_off[opp][pi + 1] as usize - o_base;
+                let o_count = o_seg.saturating_sub(2);
+                let opponents = if o_count == 0 {
+                    &[][..]
+                } else {
+                    &u.term_strength_river[opp][o_base + 1..o_base + 1 + o_count]
+                };
+                for sentinel in [h_base, h_base + h_seg.saturating_sub(1)] {
+                    if sentinel < h_base + h_seg {
+                        assert_eq!(&u.hero_bounds[p][6 * sentinel..6 * sentinel + 6], &[0; 6]);
+                    }
+                }
+                for rank in 0..h_count {
+                    let hero_abs = h_base + 1 + rank;
+                    let hero = u.term_strength_river[p][hero_abs];
+                    let values = &u.hero_bounds[p][6 * hero_abs..6 * hero_abs + 6];
+                    let mut overall_lower = 0;
+                    while overall_lower < opponents.len()
+                        && opponents[overall_lower].strength < hero.strength
+                    {
+                        overall_lower += 1;
+                    }
+                    let mut overall_upper = 0;
+                    while overall_upper < opponents.len()
+                        && opponents[overall_upper].strength <= hero.strength
+                    {
+                        overall_upper += 1;
+                    }
+                    assert_eq!(values[0] as usize, overall_lower);
+                    assert_eq!(values[1] as usize, overall_upper);
+                    let hand = hero.index as usize;
+                    for slot in 0..2 {
+                        let card = u.private_cards[p][2 * hand + slot] as usize;
+                        let bucket_base = pi * 53;
+                        let lo = u.showdown_bucket_off[opp][bucket_base + card] as usize;
+                        let hi = u.showdown_bucket_off[opp][bucket_base + card + 1] as usize;
+                        let bucket = &u.showdown_bucket_rank[opp][lo..hi];
+                        let mut lower = 0;
+                        while lower < bucket.len()
+                            && opponents[bucket[lower] as usize].strength < hero.strength
+                        {
+                            lower += 1;
+                        }
+                        let mut upper = 0;
+                        while upper < bucket.len()
+                            && opponents[bucket[upper] as usize].strength <= hero.strength
+                        {
+                            upper += 1;
+                        }
+                        assert_eq!(values[2 + slot * 2] as usize, lower);
+                        assert_eq!(values[3 + slot * 2] as usize, upper);
+                    }
+                    assert!(values.iter().all(|&value| value <= u16::MAX));
+                }
+            }
         }
     }
 
@@ -781,6 +2092,129 @@ mod tests {
     // 驗 chance down(reach/cf=44 同值傳 48 代表子)+ chance up(f64 代表子加總)+ per-board 終端表
     // 在完整 turn 樹上正確。iter0 regrets 全 0 → strategy=uniform σ(應位元同);regrets=cfv[a]−nodeCFV
     // (依終端直接法 ~1e-6 差,經 48-river f64 加總,仍遠 < 1e-4)。
+    #[test]
+    fn static_bucket_prefix_math_matches_direct_scan() {
+        fn direct(bucket: &[(u16, f64)], hero: u16) -> (f64, f64) {
+            bucket
+                .iter()
+                .fold((0.0, 0.0), |(below, above), &(strength, value)| {
+                    (
+                        below + if strength < hero { value } else { 0.0 },
+                        above + if strength > hero { value } else { 0.0 },
+                    )
+                })
+        }
+        fn prefixed(bucket: &[(u16, f64)], hero: u16) -> (f64, f64) {
+            let mut prefix = Vec::with_capacity(bucket.len());
+            let mut running = 0.0;
+            for &(_, value) in bucket {
+                running += value;
+                prefix.push(running);
+            }
+            let mut lower = 0;
+            while lower < bucket.len() && bucket[lower].0 < hero {
+                lower += 1;
+            }
+            let mut upper = 0;
+            while upper < bucket.len() && bucket[upper].0 <= hero {
+                upper += 1;
+            }
+            let total = prefix.last().copied().unwrap_or(0.0);
+            let below = lower.checked_sub(1).map(|i| prefix[i]).unwrap_or(0.0);
+            let through = upper.checked_sub(1).map(|i| prefix[i]).unwrap_or(0.0);
+            (below, total - through)
+        }
+        fn raw_then_prefix(
+            values: &[(u16, f64)],
+            bucket_off: &[usize; 53],
+            pair_base: usize,
+        ) -> Vec<f64> {
+            let mut raw = vec![0.0; values.len()];
+            for card in 0..52 {
+                let begin = bucket_off[card] - pair_base;
+                let end = bucket_off[card + 1] - pair_base;
+                for index in begin..end {
+                    raw[index] = values[index].1;
+                }
+            }
+            for card in 0..52 {
+                let begin = bucket_off[card] - pair_base;
+                let end = bucket_off[card + 1] - pair_base;
+                let mut running = 0.0;
+                for index in begin..end {
+                    running += raw[index];
+                    raw[index] = running;
+                }
+            }
+            raw
+        }
+        fn fused_prefix(
+            values: &[(u16, f64)],
+            bucket_off: &[usize; 53],
+            pair_base: usize,
+        ) -> Vec<f64> {
+            let mut fused = vec![0.0; values.len()];
+            for card in 0..52 {
+                let begin = bucket_off[card] - pair_base;
+                let end = bucket_off[card + 1] - pair_base;
+                let mut running = 0.0;
+                for index in begin..end {
+                    running += values[index].1;
+                    fused[index] = running;
+                }
+            }
+            fused
+        }
+
+        let buckets: [&[(u16, f64)]; 3] = [
+            &[],
+            &[(1, 0.5), (2, 1.25), (2, 2.0), (5, 3.0)],
+            &[(3, 4.0), (7, 5.0)],
+        ];
+        for bucket in buckets {
+            for hero in [0, 1, 2, 5, 8] {
+                assert_eq!(direct(bucket, hero), prefixed(bucket, hero));
+            }
+        }
+        let direct_two = {
+            let a = direct(buckets[1], 2);
+            let b = direct(buckets[2], 2);
+            (a.0 + b.0, a.1 + b.1)
+        };
+        let prefixed_two = {
+            let a = prefixed(buckets[1], 2);
+            let b = prefixed(buckets[2], 2);
+            (a.0 + b.0, a.1 + b.1)
+        };
+        assert_eq!(direct_two, prefixed_two);
+
+        let pair_base = 17usize;
+        let mut values = Vec::new();
+        let mut bucket_off = [pair_base; 53];
+        for card in 0..52 {
+            bucket_off[card] = pair_base + values.len();
+            match card {
+                0 => {}
+                1 => values.extend([(2, 0.5), (2, 1.25), (5, 3.0)]),
+                51 => values.extend([(7, 4.0), (9, 0.25)]),
+                _ if card % 11 == 0 => values.push((card as u16, 0.75)),
+                _ => {}
+            }
+        }
+        bucket_off[52] = pair_base + values.len();
+        assert_eq!(bucket_off[0], pair_base);
+        assert_eq!(bucket_off[52] - pair_base, values.len());
+        let old = raw_then_prefix(&values, &bucket_off, pair_base);
+        let fused = fused_prefix(&values, &bucket_off, pair_base);
+        assert_eq!(
+            old.iter().map(|value| value.to_bits()).collect::<Vec<_>>(),
+            fused
+                .iter()
+                .map(|value| value.to_bits())
+                .collect::<Vec<_>>()
+        );
+    }
+
     #[test]
     fn p2e_turn_single_iter_matches_cpu() {
         use crate::solver::DiscountParams;
@@ -791,17 +2225,25 @@ mod tests {
 
         let gpu = e2_turn_game();
         let u = gpu.extract_gpu_upload_data();
-        assert!(u.num_chance > 0 && u.iso_rep.is_empty(), "e2_turn:有 chance、無 iso");
+        assert!(
+            u.num_chance > 0 && u.iso_rep.is_empty(),
+            "e2_turn:有 chance、無 iso"
+        );
         let solver = slab_equity_cuda::GpuRiverSolver::new(&u)
             .expect("GpuRiverSolver::new 應成功(本機有 CUDA)");
         let p = DiscountParams::new(0);
-        solver.run_iteration(p.alpha_t, p.beta_t, p.gamma_t).expect("GPU run_iteration");
+        solver
+            .run_iteration(p.alpha_t, p.beta_t, p.gamma_t)
+            .expect("GPU run_iteration");
         let (g_s, g_r) = solver.download_strategy_regrets().expect("GPU download");
 
         assert_eq!(g_s.len(), cpu_s.len(), "strategy 長度");
         assert_eq!(g_r.len(), cpu_r.len(), "regrets 長度");
         let max_abs = |a: &[f32], b: &[f32]| -> f32 {
-            a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max)
+            a.iter()
+                .zip(b)
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0f32, f32::max)
         };
         let ds = max_abs(&g_s, &cpu_s);
         let dr = max_abs(&g_r, &cpu_r);
@@ -839,9 +2281,54 @@ mod tests {
         game.compute_exploitability()
     }
 
+    #[test]
+    fn active_iso_weights_reject_non_orbit_and_accept_invariant() {
+        let mut game = x2_iso_game();
+        let swaps = game
+            .isomorphism_swap_river
+            .iter()
+            .flatten()
+            .any(|s| !s[0].is_empty() || !s[1].is_empty());
+        assert!(swaps, "fixture must have active suit orbit");
+        let mut bad = [
+            game.initial_weights[0].clone(),
+            game.initial_weights[1].clone(),
+        ];
+        let (a, b) = game
+            .isomorphism_swap_river
+            .iter()
+            .flat_map(|x| x.iter())
+            .flat_map(|x| x[0].iter())
+            .next()
+            .copied()
+            .expect("orbit pair");
+        bad[0][a as usize] = 0.25;
+        bad[0][b as usize] = 0.75;
+        assert!(
+            game.set_initial_weights(bad).is_err(),
+            "non-orbit weights must be rejected"
+        );
+        let good = [
+            vec![0.5; game.private_cards[0].len()],
+            vec![0.5; game.private_cards[1].len()],
+        ];
+        game.set_initial_weights(good)
+            .expect("orbit-invariant weights should be accepted");
+        game.solve(8, 0.0);
+        let ev = game.current_ev();
+        assert!(
+            (ev[0] + ev[1]).abs() <= 1e-5,
+            "invariant profile must remain zero-sum: {ev:?}"
+        );
+    }
+
     // 解庫 P0:把 GPU 下載的累積策略 `strat` 寫回新 game,並以 `weights` 覆寫 initial_weights(到達分佈)
     //   後算 exploitability。供「同結構不同權重」per-slot 驗證:slot b 的解須對 slot b 的權重收斂。
-    fn strat_exploitability(make: &dyn Fn() -> SlabGame, weights: &[Vec<f32>; 2], strat: &[f32]) -> f32 {
+    fn strat_exploitability(
+        make: &dyn Fn() -> SlabGame,
+        weights: &[Vec<f32>; 2],
+        strat: &[f32],
+    ) -> f32 {
         let mut game = make();
         let mut off = 0usize;
         for n in &game.node_arena {
@@ -852,8 +2339,8 @@ mod tests {
                 off += len;
             }
         }
-        game.initial_weights[0] = weights[0].clone();
-        game.initial_weights[1] = weights[1].clone();
+        game.set_initial_weights(weights.clone())
+            .expect("GPU exploitability weights must satisfy game invariants");
         game.compute_exploitability()
     }
 
@@ -864,7 +2351,12 @@ mod tests {
         let r_ip: Range = ip.parse().unwrap();
         let bet = BetSizeOptions::try_from(("25%, 33%, 50%, 75%, a", "2.5x, a")).unwrap();
         let donk = DonkSizeOptions::try_from("25%").unwrap();
-        let card_config = CardConfig { range: [r_oop, r_ip], flop, turn: None, river: None };
+        let card_config = CardConfig {
+            range: [r_oop, r_ip],
+            flop,
+            turn: None,
+            river: None,
+        };
         let config = TreeConfig {
             initial_state: BoardState::Flop,
             starting_pot: pot,
@@ -899,16 +2391,30 @@ mod tests {
         ];
         let game = flop_lib_game(rng, rng, flop, 60, 100); // SPR ~1.67(控規模)
         let u = game.extract_gpu_upload_data();
-        let max_a = u.nodes.iter().filter(|n| n.is_chance == 0 && n.is_terminal == 0).map(|n| n.num_actions).max().unwrap_or(0);
+        let max_a = u
+            .nodes
+            .iter()
+            .filter(|n| n.is_chance == 0 && n.is_terminal == 0)
+            .map(|n| n.num_actions)
+            .max()
+            .unwrap_or(0);
         let max_h = u.hand_counts[0].max(u.hand_counts[1]) as usize;
         let scratch_mb = 2.0 * (u.nodes.len() as f64) * (max_h as f64) * 4.0 / 1e6;
         println!(
             "lib tractability: num_nodes={} hand_counts={:?} max_a={} strat_total_len={} scratch≈{:.1}MB",
             u.nodes.len(), u.hand_counts, max_a, u.strat_total_len, scratch_mb
         );
-        assert!(max_a as usize <= 16, "decision num_actions={max_a} 須 ≤16(RCFR_MAXA);bet 樹過寬");
+        assert!(
+            max_a as usize <= 16,
+            "decision num_actions={max_a} 須 ≤16(RCFR_MAXA);bet 樹過寬"
+        );
         let iters = 500u32;
-        let disc: Vec<f32> = (0..iters).flat_map(|t| { let p = DiscountParams::new(t); [p.alpha_t, p.beta_t, p.gamma_t] }).collect();
+        let disc: Vec<f32> = (0..iters)
+            .flat_map(|t| {
+                let p = DiscountParams::new(t);
+                [p.alpha_t, p.beta_t, p.gamma_t]
+            })
+            .collect();
         let solver = slab_equity_cuda::GpuRiverSolver::new(&u).expect("new");
         let t0 = std::time::Instant::now();
         solver.run_persistent_wave(&disc).expect("wave");
@@ -918,13 +2424,18 @@ mod tests {
         let mut off = 0usize;
         for n in &g2.node_arena {
             if !n.is_terminal() && !n.is_chance() {
-                let s = n.strategy.as_mut_slice(); let len = s.len();
-                s.copy_from_slice(&g_strat[off..off + len]); off += len;
+                let s = n.strategy.as_mut_slice();
+                let len = s.len();
+                s.copy_from_slice(&g_strat[off..off + len]);
+                off += len;
             }
         }
         let expl = g2.compute_exploitability();
         println!("lib tractability: GPU wave {iters} 迭代 {solve_ms:.0}ms → exploitability={expl}(pot=60)");
-        assert!(expl < 3.0, "flop-lib spot exploitability={expl} 應收斂(<3.0)");
+        assert!(
+            expl < 3.0,
+            "flop-lib spot exploitability={expl} 應收斂(<3.0)"
+        );
     }
 
     // 解庫:flop-lib spot 的 GPU vs CPU 倍數(#[ignore] release)。決定是否值得在 GPU 建庫。
@@ -944,10 +2455,19 @@ mod tests {
         let n = 5u32;
         let warm = 1u32;
         let disc = |iters: u32| -> Vec<f32> {
-            (0..iters).flat_map(|t| { let p = DiscountParams::new(t); [p.alpha_t, p.beta_t, p.gamma_t] }).collect()
+            (0..iters)
+                .flat_map(|t| {
+                    let p = DiscountParams::new(t);
+                    [p.alpha_t, p.beta_t, p.gamma_t]
+                })
+                .collect()
         };
         let u = make().extract_gpu_upload_data();
-        println!("lib-bench: num_nodes={} hand_counts={:?}", u.nodes.len(), u.hand_counts);
+        println!(
+            "lib-bench: num_nodes={} hand_counts={:?}",
+            u.nodes.len(),
+            u.hand_counts
+        );
         // GPU:暖機 + 計時。
         let w = slab_equity_cuda::GpuRiverSolver::new(&u).expect("gpu warm");
         w.run_persistent_wave(&disc(warm)).expect("gpu warm wave");
@@ -957,7 +2477,9 @@ mod tests {
         let gpu_ms = t0.elapsed().as_secs_f64() * 1e3;
         // CPU:暖機 + 計時(rayon)。
         let mut wc = make();
-        for t in 0..warm { wc.solve_iteration(t); }
+        for t in 0..warm {
+            wc.solve_iteration(t);
+        }
         let mut cpu = make();
         let t1 = Instant::now();
         cpu.run_iterations(n);
@@ -999,21 +2521,28 @@ mod tests {
 
         let u = game.extract_gpu_upload_data();
         assert!(u.bunching_enabled, "bunching 應啟用");
-        let arena_elems = u.bunch_arena[0].len() + u.bunch_arena[1].len()
-            + u.bunch_arena_turn[0].len() + u.bunch_arena_turn[1].len()
-            + u.bunch_arena_flop[0].len() + u.bunch_arena_flop[1].len();
+        let arena_elems = u.bunch_arena[0].len()
+            + u.bunch_arena[1].len()
+            + u.bunch_arena_turn[0].len()
+            + u.bunch_arena_turn[1].len()
+            + u.bunch_arena_flop[0].len()
+            + u.bunch_arena_flop[1].len();
         let arena_mb = arena_elems as f64 * 4.0 / 1e6;
         let max_h = u.hand_counts[0].max(u.hand_counts[1]) as usize;
         let scratch_mb = 2.0 * u.nodes.len() as f64 * max_h as f64 * 4.0 / 1e6;
         println!(
             "lib-bunching: nodes={} hands={:?} arena≈{arena_mb:.0}MB scratch≈{scratch_mb:.0}MB",
-            u.nodes.len(), u.hand_counts
+            u.nodes.len(),
+            u.hand_counts
         );
 
         // GPU 收斂解(500 迭代)+ 計時。
         let iters = 500u32;
         let disc: Vec<f32> = (0..iters)
-            .flat_map(|t| { let p = DiscountParams::new(t); [p.alpha_t, p.beta_t, p.gamma_t] })
+            .flat_map(|t| {
+                let p = DiscountParams::new(t);
+                [p.alpha_t, p.beta_t, p.gamma_t]
+            })
             .collect();
         let solver = slab_equity_cuda::GpuRiverSolver::new(&u).expect("gpu new");
         solver.run_persistent_wave(&disc[..3 * 5]).expect("warm"); // 暖機 5 迭代
@@ -1052,8 +2581,16 @@ mod tests {
             "lib-bunching: GPU {gpu_ms_it:.1}ms/it | CPU {cpu_ms:.1}ms/it | speedup {:.2}× | {iters} 迭代後 expl={expl}(pot=60)EV=∓{:.3}",
             cpu_ms / gpu_ms_it, ev[0].abs()
         );
-        assert!(expl < 3.0, "bunching flop-lib(235h)exploitability={expl} 應收斂(<3.0)→ GPU bunching 規模上正確");
-        assert!((ev[0] + ev[1]).abs() < 0.1, "EV 零和,got {}+{}", ev[0], ev[1]);
+        assert!(
+            expl < 3.0,
+            "bunching flop-lib(235h)exploitability={expl} 應收斂(<3.0)→ GPU bunching 規模上正確"
+        );
+        assert!(
+            (ev[0] + ev[1]).abs() < 0.1,
+            "EV 零和,got {}+{}",
+            ev[0],
+            ev[1]
+        );
     }
 
     // 收斂/迭代槓桿(先量再優化):**bunching** flop-lib 的 exploitability-vs-iteration 曲線。per-iter GPU 已封頂(D)→
@@ -1145,7 +2682,10 @@ mod tests {
         let solver = slab_equity_cuda::GpuRiverSolver::new(&u).expect("gpu new");
         // 解 200 迭代(達高品質收斂 0.10% pot → buffer 處於穩態典型量級)。
         let disc: Vec<f32> = (0..200u32)
-            .flat_map(|t| { let p = DiscountParams::new(t); [p.alpha_t, p.beta_t, p.gamma_t] })
+            .flat_map(|t| {
+                let p = DiscountParams::new(t);
+                [p.alpha_t, p.beta_t, p.gamma_t]
+            })
             .collect();
         solver.run_persistent_wave(&disc).expect("wave");
         let (cfreach, cfv) = solver.download_scratch().expect("download_scratch");
@@ -1163,24 +2703,52 @@ mod tests {
                     let a = x.abs();
                     if a > 0.0 {
                         nz += 1;
-                        if a > amax { amax = a; }
-                        if a < amin_nz { amin_nz = a; }
-                        if a > rm { rm = a; }
-                        if a < rmin { rmin = a; }
+                        if a > amax {
+                            amax = a;
+                        }
+                        if a < amin_nz {
+                            amin_nz = a;
+                        }
+                        if a > rm {
+                            rm = a;
+                        }
+                        if a < rmin {
+                            rmin = a;
+                        }
                     }
                 }
-                if rm > 0.0 { row_max.push(rm); if rmin > 0.0 { intra_ratio.push(rm / rmin); } }
+                if rm > 0.0 {
+                    row_max.push(rm);
+                    if rmin > 0.0 {
+                        intra_ratio.push(rm / rmin);
+                    }
+                }
             }
             intra_ratio.sort_by(|a, b| a.partial_cmp(b).unwrap());
-            let intra_med = intra_ratio.get(intra_ratio.len() / 2).copied().unwrap_or(0.0);
-            let intra_p99 = intra_ratio.get((intra_ratio.len() * 99 / 100).min(intra_ratio.len().saturating_sub(1))).copied().unwrap_or(0.0);
+            let intra_med = intra_ratio
+                .get(intra_ratio.len() / 2)
+                .copied()
+                .unwrap_or(0.0);
+            let intra_p99 = intra_ratio
+                .get((intra_ratio.len() * 99 / 100).min(intra_ratio.len().saturating_sub(1)))
+                .copied()
+                .unwrap_or(0.0);
             let intra_max = intra_ratio.last().copied().unwrap_or(0.0);
             row_max.sort_by(|a, b| a.partial_cmp(b).unwrap());
-            let pct = |p: f64| row_max.get(((row_max.len() as f64 * p) as usize).min(row_max.len().saturating_sub(1))).copied().unwrap_or(0.0);
+            let pct = |p: f64| {
+                row_max
+                    .get(((row_max.len() as f64 * p) as usize).min(row_max.len().saturating_sub(1)))
+                    .copied()
+                    .unwrap_or(0.0)
+            };
             let row_min = row_max.first().copied().unwrap_or(0.0);
             // 全域單一 scale=amax/32767:最小非零值相對誤差上界 + 最小非零列的 int16 利用率損失(amax/row_min)。
             let gscale = amax / 32767.0;
-            let small_relerr = if amin_nz.is_finite() && amin_nz > 0.0 { gscale / (2.0 * amin_nz) } else { 0.0 };
+            let small_relerr = if amin_nz.is_finite() && amin_nz > 0.0 {
+                gscale / (2.0 * amin_nz)
+            } else {
+                0.0
+            };
             let row_util_loss = if row_min > 0.0 { amax / row_min } else { 0.0 };
             println!(
                 "[{label}] nz={nz} abs∈[{amin_nz:.3e},{amax:.3e}] | per-node 列-max p0/p50/p99/p100={:.3e}/{:.3e}/{:.3e}/{:.3e}(非空列={})",
@@ -1235,7 +2803,10 @@ mod tests {
             .expect("gpu new");
             let is_fp16 = solver.is_fp16_scratch();
             let disc: Vec<f32> = (0..ITERS)
-                .flat_map(|t| { let p = DiscountParams::new(t); [p.alpha_t, p.beta_t, p.gamma_t] })
+                .flat_map(|t| {
+                    let p = DiscountParams::new(t);
+                    [p.alpha_t, p.beta_t, p.gamma_t]
+                })
                 .collect();
             solver.run_persistent_wave(&disc).expect("wave");
             let (g_strat, _) = solver.download_strategy_regrets().expect("dl");
@@ -1260,7 +2831,9 @@ mod tests {
             let mut freqs = [0.0f32; 2];
             for (a, f) in freqs.iter_mut().enumerate().take(n_act) {
                 let mut acc = 0.0f64;
-                for h in 0..num_hands { acc += strat[a * num_hands + h] as f64 * iw0[h] as f64; }
+                for h in 0..num_hands {
+                    acc += strat[a * num_hands + h] as f64 * iw0[h] as f64;
+                }
                 *f = (acc / wsum) as f32;
             }
             (expl, ev, freqs, is_fp16)
@@ -1268,17 +2841,49 @@ mod tests {
         let (e32, ev32, f32f, _) = solve(false);
         let (e16, ev16, f16f, is16) = solve(true);
         println!("Part3 fp16:nodes(deep)flop-lib {ITERS} 迭代(pot={pot}):");
-        println!("  f32 : expl={e32:.6}({:.4}% pot) EV=[{:.4},{:.4}] freq={f32f:?}", 100.0 * e32 / pot, ev32[0], ev32[1]);
-        println!("  fp16: expl={e16:.6}({:.4}% pot) EV=[{:.4},{:.4}] freq={f16f:?} is_fp16={is16}", 100.0 * e16 / pot, ev16[0], ev16[1]);
-        println!("  Δ: expl={:.6} ev0={:.6} freq0={:.6}", (e16 - e32).abs(), (ev16[0] - ev32[0]).abs(), (f16f[0] - f32f[0]).abs());
+        println!(
+            "  f32 : expl={e32:.6}({:.4}% pot) EV=[{:.4},{:.4}] freq={f32f:?}",
+            100.0 * e32 / pot,
+            ev32[0],
+            ev32[1]
+        );
+        println!(
+            "  fp16: expl={e16:.6}({:.4}% pot) EV=[{:.4},{:.4}] freq={f16f:?} is_fp16={is16}",
+            100.0 * e16 / pot,
+            ev16[0],
+            ev16[1]
+        );
+        println!(
+            "  Δ: expl={:.6} ev0={:.6} freq0={:.6}",
+            (e16 - e32).abs(),
+            (ev16[0] - ev32[0]).abs(),
+            (f16f[0] - f32f[0]).abs()
+        );
         // 非退化:確走 fp16 路徑(抓靜默 fallback 成 f32)。
-        assert!(is16, "fp16 模式 solver.is_fp16_scratch() 須為 true(否則靜默走 f32)");
+        assert!(
+            is16,
+            "fp16 模式 solver.is_fp16_scratch() 須為 true(否則靜默走 f32)"
+        );
         // fp16 達同收斂平台(絕對 sanity + 跨模式緊容差;fp16 儲存 ~0.05% 相對 → 應遠緊於 0.5% pot)。
         assert!(e16 < 0.3, "fp16 exploitability={e16} 應收斂(<0.5% pot=0.3)");
-        assert!((e16 - e32).abs() < 0.5 * e32 + 0.02, "fp16 expl={e16} 應貼近 f32 expl={e32}(跨模式緊容差)");
-        assert!((ev16[0] - ev32[0]).abs() < 0.02 && (ev16[1] - ev32[1]).abs() < 0.02, "fp16 EV 應貼近 f32 EV");
-        assert!((ev16[0] + ev16[1]).abs() < 0.01, "fp16 EV 零和(緊),got {}+{}", ev16[0], ev16[1]);
-        assert!((f16f[0] - f32f[0]).abs() < 0.01, "fp16 root freq0 應貼近 f32");
+        assert!(
+            (e16 - e32).abs() < 0.5 * e32 + 0.02,
+            "fp16 expl={e16} 應貼近 f32 expl={e32}(跨模式緊容差)"
+        );
+        assert!(
+            (ev16[0] - ev32[0]).abs() < 0.02 && (ev16[1] - ev32[1]).abs() < 0.02,
+            "fp16 EV 應貼近 f32 EV"
+        );
+        assert!(
+            (ev16[0] + ev16[1]).abs() < 0.01,
+            "fp16 EV 零和(緊),got {}+{}",
+            ev16[0],
+            ev16[1]
+        );
+        assert!(
+            (f16f[0] - f32f[0]).abs() < 0.01,
+            "fp16 root freq0 應貼近 f32"
+        );
     }
 
     // 解庫 M1(warp-per-terminal go/no-go):per-terminal 手數分佈。warp-per-terminal 只對「小終端」
@@ -1299,7 +2904,10 @@ mod tests {
         let cases = [
             ("tiny ~64", "99+,AQs+,KQs,AQo+"),
             ("med", "55+,A8s+,K9s+,Q9s+,J9s+,T9s,98s,A9o+,KTo+,QTo+,JTo"),
-            ("wide", "22+,A2s+,K5s+,Q8s+,J8s+,T8s+,97s+,86s+,75s+,65s,54s,A7o+,K9o+,Q9o+,J9o+,T9o"),
+            (
+                "wide",
+                "22+,A2s+,K5s+,Q8s+,J8s+,T8s+,97s+,86s+,75s+,65s,54s,A7o+,K9o+,Q9o+,J9o+,T9o",
+            ),
         ];
         for (label, rng) in cases {
             let u = flop_lib_game(rng, rng, flop, 60, 100).extract_gpu_upload_data();
@@ -1313,13 +2921,31 @@ mod tests {
                 let c0 = u.term_strength_river_off[0][pi + 1] - u.term_strength_river_off[0][pi];
                 let c1 = u.term_strength_river_off[1][pi + 1] - u.term_strength_river_off[1][pi];
                 let cost = c0.max(c1).saturating_sub(2) as u64; // max(M,Hh) 近似
-                if cost <= 64 { small += 1; } else if cost <= 256 { mid += 1; } else { big += 1; }
+                if cost <= 64 {
+                    small += 1;
+                } else if cost <= 256 {
+                    mid += 1;
+                } else {
+                    big += 1;
+                }
                 work_total += cost as u128;
-                if cost <= 64 { work_small += cost as u128; }
+                if cost <= 64 {
+                    work_small += cost as u128;
+                }
             }
             let tot = small + mid + big;
-            let pct = |x: u64| if tot > 0 { 100.0 * x as f64 / tot as f64 } else { 0.0 };
-            let wpct = if work_total > 0 { 100.0 * work_small as f64 / work_total as f64 } else { 0.0 };
+            let pct = |x: u64| {
+                if tot > 0 {
+                    100.0 * x as f64 / tot as f64
+                } else {
+                    0.0
+                }
+            };
+            let wpct = if work_total > 0 {
+                100.0 * work_small as f64 / work_total as f64
+            } else {
+                0.0
+            };
             println!(
                 "M1 [{label}] hand_counts={:?} river-terms={tot}: small(≤64)={small}({:.0}%) mid(65-256)={mid}({:.0}%) big(>256)={big}({:.0}%) | small-work%={:.0}%",
                 u.hand_counts, pct(small), pct(mid), pct(big), wpct
@@ -1339,7 +2965,10 @@ mod tests {
         let reps = 5;
         let baseline_ms = 90.0_f64; // 現行 incl-excl 終端相 /it(realistic 235h)
         let b = |ua: bool, grp: bool, f32acc: bool, mode: i32| {
-            slab_equity_cuda::bench_dense_terminal(h, v, nt, nb, arena_mb, ua, grp, f32acc, mode, reps).expect("bench")
+            slab_equity_cuda::bench_dense_terminal(
+                h, v, nt, nb, arena_mb, ua, grp, f32acc, mode, reps,
+            )
+            .expect("bench")
         };
         println!("M0 dense-terminal PoC (H=V={h}, {nt} terms, {nb} boards, arena {arena_mb}MB, baseline≈{baseline_ms}ms):");
         // mode0=warp-per-row(原)、mode1=thread-per-row+transposed(R&D:max ILP + coalesced)。皆 f32 acc。
@@ -1353,7 +2982,10 @@ mod tests {
         }
         // f64 對照(consumer Blackwell f64≈1/64 → 確認慢、勿用)。
         let f64w = b(false, true, false, 0);
-        println!("  [warp-per-row f64] 非-bunching純FMA {f64w:.2}ms({:.1}×,f64 1/64 → 勿用)", baseline_ms / f64w);
+        println!(
+            "  [warp-per-row f64] 非-bunching純FMA {f64w:.2}ms({:.1}×,f64 1/64 → 勿用)",
+            baseline_ms / f64w
+        );
     }
 
     // D PoC(register-block over K same-board terminals,go/no-go):同板 K 終端共用 arena → thread 對每 v
@@ -1367,7 +2999,10 @@ mod tests {
         let arena_mb = 542; // 生產規模 bunching arena
         let reps = 5;
         let b = |mode: i32| {
-            slab_equity_cuda::bench_dense_terminal(h, v, nt, nb, arena_mb, true, true, true, mode, reps).expect("bench")
+            slab_equity_cuda::bench_dense_terminal(
+                h, v, nt, nb, arena_mb, true, true, true, mode, reps,
+            )
+            .expect("bench")
         };
         let k1 = b(1); // 現行 thread-per-row(K=1)
         let k4 = b(2); // register-block K=4
@@ -1382,12 +3017,20 @@ mod tests {
     // 解庫優化診斷:wave kernel 占用率 → 判終端相 latency/占用-bound vs compute-saturated。
     #[test]
     fn lib_wave_occupancy_diag() {
-        let (bpsm, smem, regs, sm) = slab_equity_cuda::wave_occupancy().expect("wave_occupancy");
+        let occupancy = slab_equity_cuda::wave_occupancy(805).expect("wave_occupancy");
         println!(
-            "wave occupancy: blocks/SM={bpsm} smem={smem}B regs/thread={regs} SM_count={sm} → grid={} (theoretical max blocks/SM on sm_120 = 32 thread-blocks 或受 smem/reg 限)",
-            bpsm * sm
+            "wave occupancy: blocks/SM={} static={}B dynamic={}B total={}B regs/thread={} SM_count={} → grid={} shared_limit={} limiter_mask={}",
+            occupancy.blocks_per_sm,
+            occupancy.static_shared_bytes,
+            occupancy.dynamic_shared_bytes,
+            occupancy.total_shared_bytes,
+            occupancy.registers_per_thread,
+            occupancy.sm_count,
+            occupancy.grid_x,
+            occupancy.shared_block_limit,
+            occupancy.limiter_mask,
         );
-        assert!(bpsm >= 1, "占用率查詢應 ≥1 block/SM");
+        assert!(occupancy.blocks_per_sm >= 1, "占用率查詢應 ≥1 block/SM");
     }
 
     /// 寬範圍記憶體拆解(host-only,無 GPU 解):量 flop-lib 4 大 sweep 緩衝 + arena 的**精確** byte 數
@@ -1440,7 +3083,7 @@ mod tests {
             let sc = scratch * r;
             let rs = regstrat * r;
             let ar = arena_now * r * r; // arena 已 compact+int16,僅依 H² 放大
-            // 最佳安全組合:Part 3 int16 cfreach/cfv(暫態,低風險,sc×0.5)+ f32 reg/strat(累加,證安全)+ compact+int16 arena
+                                        // 最佳安全組合:Part 3 int16 cfreach/cfv(暫態,低風險,sc×0.5)+ f32 reg/strat(累加,證安全)+ compact+int16 arena
             let best = sc * 0.5 + rs + ar + tree;
             println!(
                 "[{label} {hw}h] scratch f32={:.1}/i16={:.1} | reg+strat f32={:.1} | arena(cmp+i16)={:.1} || 最佳組合(Part3)={:.1}GB {}",
@@ -1494,14 +3137,21 @@ mod tests {
             }
             let dq_max = imax as f32 * scale;
             let dq_min = imin_nz as f32 * scale;
-            let relerr = if dq_min > 0.0 { scale / (2.0 * dq_min) } else { 0.0 };
+            let relerr = if dq_min > 0.0 {
+                scale / (2.0 * dq_min)
+            } else {
+                0.0
+            };
             println!(
                 "[{label}] elems={} nz={} |i16|∈[{},{}] scale={:.6} dequant∈[{:.1},{:.1}] 量化相對誤差≤{:.2e} bit_ident={}",
                 arena.len(), nz, imin_nz, imax, scale, dq_min, dq_max, relerr, scale == 1.0
             );
             assert!(imax <= 32767, "[{label}] i16 abs-max 須 ≤32767,got {imax}");
             if scale > 1.0 {
-                assert!(imax >= 32000, "[{label}] scale>1 時 i16 應接近滿用(≥32000),got {imax}");
+                assert!(
+                    imax >= 32000,
+                    "[{label}] scale>1 時 i16 應接近滿用(≥32000),got {imax}"
+                );
             }
             (imax, scale)
         };
@@ -1515,18 +3165,40 @@ mod tests {
             d.process();
             game.set_bunching_effect(&d).unwrap();
             let u = game.extract_gpu_upload_data();
-            println!("bunching_num_combinations={:.0}", u.bunching_num_combinations);
+            println!(
+                "bunching_num_combinations={:.0}",
+                u.bunching_num_combinations
+            );
             for p in 0..2 {
                 println!("===== player {p} =====");
-                let (_, sr) = analyze(&format!("river  p{p}"), &u.bunch_arena[p], u.bunch_arena_scale[p]);
-                let (_, st) = analyze(&format!("turn   p{p}"), &u.bunch_arena_turn[p], u.bunch_arena_turn_scale[p]);
-                let (_, sf) = analyze(&format!("flop   p{p}"), &u.bunch_arena_flop[p], u.bunch_arena_flop_scale[p]);
+                let (_, sr) = analyze(
+                    &format!("river  p{p}"),
+                    &u.bunch_arena[p],
+                    u.bunch_arena_scale[p],
+                );
+                let (_, st) = analyze(
+                    &format!("turn   p{p}"),
+                    &u.bunch_arena_turn[p],
+                    u.bunch_arena_turn_scale[p],
+                );
+                let (_, sf) = analyze(
+                    &format!("flop   p{p}"),
+                    &u.bunch_arena_flop[p],
+                    u.bunch_arena_flop_scale[p],
+                );
                 if nfold == 1 {
                     // 1 家:max(259) ≤ 32767 → 三表 scale 必為 1.0 → 位元等同 f32(對齊現有 0-diff gate)。
-                    assert_eq!((sr, st, sf), (1.0, 1.0, 1.0), "1 家蓋牌三表 scale 須皆=1.0(bit-identical)");
+                    assert_eq!(
+                        (sr, st, sf),
+                        (1.0, 1.0, 1.0),
+                        "1 家蓋牌三表 scale 須皆=1.0(bit-identical)"
+                    );
                 } else {
                     // 2/3 家:max>32767 → 至少 river/flop scale>1(turn 視範圍亦>1)。
-                    assert!(sr > 1.0 && sf > 1.0, "{nfold} 家蓋牌 river/flop scale 須>1.0,got {sr}/{sf}");
+                    assert!(
+                        sr > 1.0 && sf > 1.0,
+                        "{nfold} 家蓋牌 river/flop scale 須>1.0,got {sr}/{sf}"
+                    );
                 }
             }
         }
@@ -1549,21 +3221,35 @@ mod tests {
             Card::new(Rank::Three, Suit::Clubs),
         ];
         let u = flop_lib_game(rng, rng, flop, 60, 100).extract_gpu_upload_data();
-        let scratch_gb = 2.0 * (u.nodes.len() as f64) * (u.hand_counts[0].max(u.hand_counts[1]) as f64) * 4.0 / 1e9;
-        println!("phase-bd: num_nodes={} hand_counts={:?} scratch≈{:.2}GB", u.nodes.len(), u.hand_counts, scratch_gb);
+        let scratch_gb =
+            2.0 * (u.nodes.len() as f64) * (u.hand_counts[0].max(u.hand_counts[1]) as f64) * 4.0
+                / 1e9;
+        println!(
+            "phase-bd: num_nodes={} hand_counts={:?} scratch≈{:.2}GB",
+            u.nodes.len(),
+            u.hand_counts,
+            scratch_gb
+        );
         let iters = 40u32;
         let disc: Vec<f32> = (0..iters)
-            .flat_map(|t| { let p = DiscountParams::new(t); [p.alpha_t, p.beta_t, p.gamma_t] })
+            .flat_map(|t| {
+                let p = DiscountParams::new(t);
+                [p.alpha_t, p.beta_t, p.gamma_t]
+            })
             .collect();
         // 暖機(獨立 solver)。
         let warm = slab_equity_cuda::GpuRiverSolver::new(&u).expect("warm");
-        warm.run_persistent_wave_phases(&disc[..3 * 10], 7).expect("warm phases");
+        warm.run_persistent_wave_phases(&disc[..3 * 10], 7)
+            .expect("warm phases");
         let time_mask = |mask: u32, label: &str| -> f64 {
             let s = slab_equity_cuda::GpuRiverSolver::new(&u).expect("new");
             let t0 = Instant::now();
             s.run_persistent_wave_phases(&disc, mask).expect("phases");
             let ms = t0.elapsed().as_secs_f64() * 1e3;
-            println!("phase-bd [{label}] mask={mask}: {ms:.0}ms ({:.2} ms/it)", ms / iters as f64);
+            println!(
+                "phase-bd [{label}] mask={mask}: {ms:.0}ms ({:.2} ms/it)",
+                ms / iters as f64
+            );
             ms
         };
         let t0 = time_mask(0, "barrier-only");
@@ -1605,19 +3291,30 @@ mod tests {
         game.set_bunching_effect(&d).unwrap();
         let u = game.extract_gpu_upload_data();
         assert!(u.bunching_enabled);
-        println!("bunching phase-bd: num_nodes={} hand_counts={:?}", u.nodes.len(), u.hand_counts);
+        println!(
+            "bunching phase-bd: num_nodes={} hand_counts={:?}",
+            u.nodes.len(),
+            u.hand_counts
+        );
         let iters = 40u32;
         let disc: Vec<f32> = (0..iters)
-            .flat_map(|t| { let p = DiscountParams::new(t); [p.alpha_t, p.beta_t, p.gamma_t] })
+            .flat_map(|t| {
+                let p = DiscountParams::new(t);
+                [p.alpha_t, p.beta_t, p.gamma_t]
+            })
             .collect();
         let warm = slab_equity_cuda::GpuRiverSolver::new(&u).expect("warm");
-        warm.run_persistent_wave_phases(&disc[..3 * 10], 7).expect("warm");
+        warm.run_persistent_wave_phases(&disc[..3 * 10], 7)
+            .expect("warm");
         let time_mask = |mask: u32, label: &str| -> f64 {
             let s = slab_equity_cuda::GpuRiverSolver::new(&u).expect("new");
             let t0 = Instant::now();
             s.run_persistent_wave_phases(&disc, mask).expect("phases");
             let ms = t0.elapsed().as_secs_f64() * 1e3;
-            println!("bunching phase-bd [{label}] mask={mask}: {:.2} ms/it", ms / iters as f64);
+            println!(
+                "bunching phase-bd [{label}] mask={mask}: {:.2} ms/it",
+                ms / iters as f64
+            );
             ms
         };
         let t0 = time_mask(0, "barrier-only");
@@ -1680,8 +3377,14 @@ mod tests {
         let expl1 = strat_exploitability(&e2_river_game, &u1.initial_weights, &s1);
         let cross = strat_exploitability(&e2_river_game, &u1.initial_weights, &s0); // s0(u0 解)在 u1 權重下
         println!("P0 lib: expl0(s0|u0)={expl0} expl1(s1|u1)={expl1} cross(s0|u1)={cross}");
-        assert!(expl0 < 2.0, "slot0 對 u0 權重 exploitability={expl0} 應收斂");
-        assert!(expl1 < 2.0, "slot1 對 u1 權重 exploitability={expl1} 應收斂(per-slot 權重+下載生效)");
+        assert!(
+            expl0 < 2.0,
+            "slot0 對 u0 權重 exploitability={expl0} 應收斂"
+        );
+        assert!(
+            expl1 < 2.0,
+            "slot1 對 u1 權重 exploitability={expl1} 應收斂(per-slot 權重+下載生效)"
+        );
         assert!(cross > expl1, "slot0 解在 u1 權重下應比 slot1 解更可剝削(證 per-slot 權重生效);expl1={expl1} cross={cross}");
     }
 
@@ -1691,7 +3394,10 @@ mod tests {
     fn p2f_turn_wave_converges() {
         let expl = wave_exploitability(&e2_turn_game, 200);
         println!("P2f turn wave(200 iters) exploitability={expl}");
-        assert!(expl < 2.0, "turn wave 200 迭代 exploitability={expl} 應已收斂(<2.0)");
+        assert!(
+            expl < 2.0,
+            "turn wave 200 迭代 exploitability={expl} 應已收斂(<2.0)"
+        );
     }
 
     // P2g(turn 主 go/no-go,#[ignore] release):GPU 跑 2000 迭代 → 寫回 CPU game → CPU
@@ -1758,11 +3464,28 @@ mod tests {
         );
 
         assert!(expl < tol, "GPU turn 策略 exploitability={expl} 應 < {tol}");
-        assert!((ev[0] - ORACLE_EV_OOP).abs() < tol, "OOP EV GPU={} oracle={ORACLE_EV_OOP}", ev[0]);
-        assert!((ev[1] - ORACLE_EV_IP).abs() < tol, "IP EV GPU={} oracle={ORACLE_EV_IP}", ev[1]);
-        assert!((ev[0] + ev[1]).abs() < 0.05, "EV 零和,got {}+{}", ev[0], ev[1]);
+        assert!(
+            (ev[0] - ORACLE_EV_OOP).abs() < tol,
+            "OOP EV GPU={} oracle={ORACLE_EV_OOP}",
+            ev[0]
+        );
+        assert!(
+            (ev[1] - ORACLE_EV_IP).abs() < tol,
+            "IP EV GPU={} oracle={ORACLE_EV_IP}",
+            ev[1]
+        );
+        assert!(
+            (ev[0] + ev[1]).abs() < 0.05,
+            "EV 零和,got {}+{}",
+            ev[0],
+            ev[1]
+        );
         for (a, &oracle_f) in ORACLE_FREQ.iter().enumerate() {
-            assert!((freqs[a] - oracle_f).abs() < 0.02, "action {a} freq GPU={} oracle={oracle_f}", freqs[a]);
+            assert!(
+                (freqs[a] - oracle_f).abs() < 0.02,
+                "action {a} freq GPU={} oracle={oracle_f}",
+                freqs[a]
+            );
         }
     }
 
@@ -1770,10 +3493,16 @@ mod tests {
     // → 不再與 per-launch 位元同;此處驗 wave 300 迭代後已收斂(perm 方向 + 完整 oracle 由 p2i 保證)。
     #[test]
     fn p2h_x2_iso_wave_converges() {
-        assert!(!x2_iso_game().extract_gpu_upload_data().iso_rep.is_empty(), "x2 應有 iso(非空)");
+        assert!(
+            !x2_iso_game().extract_gpu_upload_data().iso_rep.is_empty(),
+            "x2 應有 iso(非空)"
+        );
         let expl = wave_exploitability(&x2_iso_game, 300);
         println!("P2h x2-iso wave(300 iters) exploitability={expl}");
-        assert!(expl < 1.0, "x2-iso wave 300 迭代 exploitability={expl} 應已收斂(<1.0)");
+        assert!(
+            expl < 1.0,
+            "x2-iso wave 300 迭代 exploitability={expl} 應已收斂(<1.0)"
+        );
     }
 
     // P2i(**iso 主 go/no-go**,#[ignore] release):x2 river-deal 同構(22 代表子 + 26 被消去牌經
@@ -1838,12 +3567,32 @@ mod tests {
             ev[0], ev[1]
         );
 
-        assert!(expl < tol, "GPU x2-iso 策略 exploitability={expl} 應 < {tol}");
-        assert!((ev[0] - ORACLE_EV_OOP).abs() < tol, "OOP EV GPU={} oracle={ORACLE_EV_OOP}", ev[0]);
-        assert!((ev[1] - ORACLE_EV_IP).abs() < tol, "IP EV GPU={} oracle={ORACLE_EV_IP}", ev[1]);
-        assert!((ev[0] + ev[1]).abs() < 0.05, "EV 零和,got {}+{}", ev[0], ev[1]);
+        assert!(
+            expl < tol,
+            "GPU x2-iso 策略 exploitability={expl} 應 < {tol}"
+        );
+        assert!(
+            (ev[0] - ORACLE_EV_OOP).abs() < tol,
+            "OOP EV GPU={} oracle={ORACLE_EV_OOP}",
+            ev[0]
+        );
+        assert!(
+            (ev[1] - ORACLE_EV_IP).abs() < tol,
+            "IP EV GPU={} oracle={ORACLE_EV_IP}",
+            ev[1]
+        );
+        assert!(
+            (ev[0] + ev[1]).abs() < 0.05,
+            "EV 零和,got {}+{}",
+            ev[0],
+            ev[1]
+        );
         for (a, &oracle_f) in ORACLE_FREQ.iter().enumerate() {
-            assert!((freqs[a] - oracle_f).abs() < 0.02, "action {a} freq GPU={} oracle={oracle_f}", freqs[a]);
+            assert!(
+                (freqs[a] - oracle_f).abs() < 0.02,
+                "action {a} freq GPU={} oracle={oracle_f}",
+                freqs[a]
+            );
         }
     }
 
@@ -1860,7 +3609,10 @@ mod tests {
 
         let gpu = mono_flop_game();
         let u = gpu.extract_gpu_upload_data();
-        assert!(u.num_chance >= 2, "flop-init 應有 ≥2 chance(turn-deal + river-deal)");
+        assert!(
+            u.num_chance >= 2,
+            "flop-init 應有 ≥2 chance(turn-deal + river-deal)"
+        );
         assert!(!u.iso_rep.is_empty(), "mono flop 兩層 iso → 非空");
         for p in 0..2 {
             assert_eq!(
@@ -1872,12 +3624,17 @@ mod tests {
         let solver = slab_equity_cuda::GpuRiverSolver::new(&u)
             .expect("GpuRiverSolver::new 應成功(本機有 CUDA)");
         let p = DiscountParams::new(0);
-        solver.run_iteration(p.alpha_t, p.beta_t, p.gamma_t).expect("GPU run_iteration");
+        solver
+            .run_iteration(p.alpha_t, p.beta_t, p.gamma_t)
+            .expect("GPU run_iteration");
         let (g_s, g_r) = solver.download_strategy_regrets().expect("GPU download");
 
         assert_eq!(g_s.len(), cpu_s.len(), "strategy 長度");
         let max_abs = |a: &[f32], b: &[f32]| -> f32 {
-            a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max)
+            a.iter()
+                .zip(b)
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0f32, f32::max)
         };
         let ds = max_abs(&g_s, &cpu_s);
         let dr = max_abs(&g_r, &cpu_r);
@@ -1892,7 +3649,10 @@ mod tests {
     fn p3b_mono_flop_wave_converges() {
         let expl = wave_exploitability(&mono_flop_game, 200);
         println!("P3b mono-flop wave(200 iters) exploitability={expl}");
-        assert!(expl < 2.0, "mono-flop wave 200 迭代 exploitability={expl} 應已收斂(<2.0)");
+        assert!(
+            expl < 2.0,
+            "mono-flop wave 200 迭代 exploitability={expl} 應已收斂(<2.0)"
+        );
     }
 
     // P3c(**flop 主 go/no-go**,#[ignore] release):flop-initial 2 層 chance + 兩層花色同構
@@ -1912,7 +3672,10 @@ mod tests {
 
         let gpu = mono_flop_game();
         let u = gpu.extract_gpu_upload_data();
-        assert!(u.num_chance >= 2 && !u.iso_rep.is_empty(), "flop-init 2 層 chance + iso");
+        assert!(
+            u.num_chance >= 2 && !u.iso_rep.is_empty(),
+            "flop-init 2 層 chance + iso"
+        );
         let solver = slab_equity_cuda::GpuRiverSolver::new(&u)
             .expect("GpuRiverSolver::new 應成功(本機有 CUDA)");
         let disc: Vec<f32> = (0..ITERS)
@@ -1958,11 +3721,28 @@ mod tests {
         );
 
         assert!(expl < tol, "GPU flop 策略 exploitability={expl} 應 < {tol}");
-        assert!((ev[0] - ORACLE_EV_OOP).abs() < tol, "OOP EV GPU={} oracle={ORACLE_EV_OOP}", ev[0]);
-        assert!((ev[1] - ORACLE_EV_IP).abs() < tol, "IP EV GPU={} oracle={ORACLE_EV_IP}", ev[1]);
-        assert!((ev[0] + ev[1]).abs() < 0.05, "EV 零和,got {}+{}", ev[0], ev[1]);
+        assert!(
+            (ev[0] - ORACLE_EV_OOP).abs() < tol,
+            "OOP EV GPU={} oracle={ORACLE_EV_OOP}",
+            ev[0]
+        );
+        assert!(
+            (ev[1] - ORACLE_EV_IP).abs() < tol,
+            "IP EV GPU={} oracle={ORACLE_EV_IP}",
+            ev[1]
+        );
+        assert!(
+            (ev[0] + ev[1]).abs() < 0.05,
+            "EV 零和,got {}+{}",
+            ev[0],
+            ev[1]
+        );
         for (a, &oracle_f) in ORACLE_FREQ.iter().enumerate() {
-            assert!((freqs[a] - oracle_f).abs() < 0.02, "action {a} freq GPU={} oracle={oracle_f}", freqs[a]);
+            assert!(
+                (freqs[a] - oracle_f).abs() < 0.02,
+                "action {a} freq GPU={} oracle={oracle_f}",
+                freqs[a]
+            );
         }
     }
 
@@ -2024,12 +3804,21 @@ mod tests {
     fn b2_wide_river_wave_converges() {
         let u = wide_river_game().extract_gpu_upload_data();
         let m = max_opp_strength_m(&u);
-        println!("B2 wide-river: max opp M(sol-2)={m}, hand_counts={:?}", u.hand_counts);
-        assert!(m > 256, "寬範圍 river 對手單板有效手 M={m} 應 >256(才會走 global scratch 平行路)");
+        println!(
+            "B2 wide-river: max opp M(sol-2)={m}, hand_counts={:?}",
+            u.hand_counts
+        );
+        assert!(
+            m > 256,
+            "寬範圍 river 對手單板有效手 M={m} 應 >256(才會走 global scratch 平行路)"
+        );
         let expl = wave_exploitability(&wide_river_game, 300);
         println!("B2 wide-river wave(300 iters) exploitability={expl}");
         // 實測 ~0.005(pot=60)→ 已收斂到 Nash;留 1.0 餘裕(atomic 散射非決定 → 軌跡微抖,但均衡唯一)。
-        assert!(expl < 1.0, "寬範圍 river wave 300 迭代 exploitability={expl} 應已收斂(<1.0,pot=60)");
+        assert!(
+            expl < 1.0,
+            "寬範圍 river wave 300 迭代 exploitability={expl} 應已收斂(<1.0,pot=60)"
+        );
     }
 
     // B2-大sol(**大sol 主 go/no-go**,#[ignore] release):寬範圍 river(M≈1079 ≫256)GPU wave 跑
@@ -2078,8 +3867,16 @@ mod tests {
             "B2 wide-river GPU global-showdown({ITERS} iters): M={m}, expl={expl}, EV=[{},{}]",
             ev[0], ev[1]
         );
-        assert!(expl < tol, "GPU 寬範圍 river 策略 exploitability={expl} 應 < {tol}(global showdown 正確)");
-        assert!((ev[0] + ev[1]).abs() < 0.05, "EV 零和,got {}+{}", ev[0], ev[1]);
+        assert!(
+            expl < tol,
+            "GPU 寬範圍 river 策略 exploitability={expl} 應 < {tol}(global showdown 正確)"
+        );
+        assert!(
+            (ev[0] + ev[1]).abs() < 0.05,
+            "EV 零和,got {}+{}",
+            ev[0],
+            ev[1]
+        );
     }
 
     // B2-大sol 速度裁決(benchmark,#[ignore]、需 --release):**寬範圍(M>256 → global scratch
@@ -2141,10 +3938,13 @@ mod tests {
             let m = max_opp_strength_m(&u);
             // GPU wave:暖機(獨立 solver)→ 計時(fresh solver、單次 launch)。
             let warm = slab_equity_cuda::GpuRiverSolver::new(&u).expect("new warmup");
-            warm.run_persistent_wave(&disc_of(warmup)).expect("warmup wave");
+            warm.run_persistent_wave(&disc_of(warmup))
+                .expect("warmup wave");
             let solver = slab_equity_cuda::GpuRiverSolver::new(&u).expect("new bench");
             let t0 = Instant::now();
-            solver.run_persistent_wave(&disc_of(iters)).expect("wave bench");
+            solver
+                .run_persistent_wave(&disc_of(iters))
+                .expect("wave bench");
             let gpu_ms = t0.elapsed().as_secs_f64() * 1e3;
             // CPU rayon:暖機 → 計時 fresh game。
             let mut warm_cpu = make();
@@ -2164,8 +3964,18 @@ mod tests {
             assert!(m > 256, "[{label}] M={m} 應 >256(才走 global 路)");
         };
 
-        bench("wide-river 1081/1081 (small tree)", &wide_river_game, 500, 50);
-        bench("wide-turn 100% (deep tree + 48-river)", &wide_turn_game, 200, 20);
+        bench(
+            "wide-river 1081/1081 (small tree)",
+            &wide_river_game,
+            500,
+            50,
+        );
+        bench(
+            "wide-turn 100% (deep tree + 48-river)",
+            &wide_turn_game,
+            200,
+            20,
+        );
     }
 
     // P4 速度裁決(benchmark,#[ignore]、需 --release):turn(e2,167/250,48-river)+ flop(mono,22/22,
@@ -2193,7 +4003,8 @@ mod tests {
             // GPU wave:暖機(獨立 solver)→ 計時(fresh solver、單次 launch 跑 iters 迭代)。
             let u = make().extract_gpu_upload_data();
             let warm = slab_equity_cuda::GpuRiverSolver::new(&u).expect("new warmup");
-            warm.run_persistent_wave(&disc_of(warmup)).expect("warmup wave");
+            warm.run_persistent_wave(&disc_of(warmup))
+                .expect("warmup wave");
             let solver = slab_equity_cuda::GpuRiverSolver::new(&u).expect("new bench");
             let t0 = Instant::now();
             solver.run_persistent_wave(&disc).expect("wave bench");
@@ -2285,14 +4096,20 @@ mod tests {
         let (st2, rg2) = s2.download_strategy_regrets().expect("dl2");
 
         let maxd = |a: &[f32], b: &[f32]| -> f32 {
-            a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max)
+            a.iter()
+                .zip(b)
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0f32, f32::max)
         };
         let ds = maxd(&st1, &st2);
         let dr = maxd(&rg1, &rg2);
         println!("P4-B1 batched(B=4) spot0 vs single ({ITERS} iters): strategy max|Δ|={ds}, regrets max|Δ|={dr}");
         // B2 後 wave 終端用平行 showdown(atomic 散射);相同 launch 下原子序實務上可重現(常 0),
         // 但非規格保證 → 容差 1e-3(驗 batched spot0 與單-spot 等價,寬容潛在原子序差)。
-        assert!(ds < 1e-3 && dr < 1e-3, "batched spot0 vs 單-spot 應等價(ds={ds}, dr={dr})");
+        assert!(
+            ds < 1e-3 && dr < 1e-3,
+            "batched spot0 vs 單-spot 應等價(ds={ds}, dr={dr})"
+        );
     }
 
     // P4-B1 吞吐量測(benchmark,#[ignore] release):同一 spot 解 B 份於**單次** cooperative launch
@@ -2335,8 +4152,11 @@ mod tests {
                         continue;
                     }
                 };
-                warm_s.run_persistent_wave(&disc_of(WARMUP)).expect("warmup");
-                let solver = slab_equity_cuda::GpuRiverSolver::new_batched(&u, b).expect("new batched");
+                warm_s
+                    .run_persistent_wave(&disc_of(WARMUP))
+                    .expect("warmup");
+                let solver =
+                    slab_equity_cuda::GpuRiverSolver::new_batched(&u, b).expect("new batched");
                 let t1 = Instant::now();
                 solver.run_persistent_wave(&disc).expect("batched wave");
                 let wall_ms = t1.elapsed().as_secs_f64() * 1e3;
@@ -2365,7 +4185,12 @@ mod tests {
         const ITERS: u32 = 500;
         const WARMUP: u32 = 50;
         let disc_of = |n: u32| -> Vec<f32> {
-            (0..n).flat_map(|t| { let p = DiscountParams::new(t); [p.alpha_t, p.beta_t, p.gamma_t] }).collect()
+            (0..n)
+                .flat_map(|t| {
+                    let p = DiscountParams::new(t);
+                    [p.alpha_t, p.beta_t, p.gamma_t]
+                })
+                .collect()
         };
         let disc = disc_of(ITERS);
         let warm_disc = disc_of(WARMUP);
@@ -2374,10 +4199,12 @@ mod tests {
             let u = make().extract_gpu_upload_data();
             let time_phase = |phases: u32| -> f64 {
                 let s = slab_equity_cuda::GpuRiverSolver::new(&u).expect("new");
-                s.run_persistent_wave_phases(&warm_disc, phases).expect("warmup");
+                s.run_persistent_wave_phases(&warm_disc, phases)
+                    .expect("warmup");
                 let s2 = slab_equity_cuda::GpuRiverSolver::new(&u).expect("new2");
                 let t = Instant::now();
-                s2.run_persistent_wave_phases(&disc, phases).expect("phased");
+                s2.run_persistent_wave_phases(&disc, phases)
+                    .expect("phased");
                 t.elapsed().as_secs_f64() * 1e6 / ITERS as f64 // µs/it
             };
             let t0 = time_phase(0);
@@ -2386,7 +4213,9 @@ mod tests {
             let t7 = time_phase(7);
             // CPU 單-spot 基準。
             let mut warm = make();
-            for t in 0..WARMUP { warm.solve_iteration(t); }
+            for t in 0..WARMUP {
+                warm.solve_iteration(t);
+            }
             let mut cpu = make();
             let tc = Instant::now();
             cpu.run_iterations(ITERS);
@@ -2448,11 +4277,26 @@ mod tests {
 
         // 靜態表長度一致性。
         for p in 0..2 {
-            assert_eq!(u.private_cards[p].len(), u.hand_counts[p] as usize * 2, "private_cards flat 2*H");
-            assert_eq!(u.initial_weights[p].len(), u.hand_counts[p] as usize, "initial_weights H");
-            assert_eq!(u.same_hand_index[p].len(), u.hand_counts[p] as usize, "same_hand_index H");
+            assert_eq!(
+                u.private_cards[p].len(),
+                u.hand_counts[p] as usize * 2,
+                "private_cards flat 2*H"
+            );
+            assert_eq!(
+                u.initial_weights[p].len(),
+                u.hand_counts[p] as usize,
+                "initial_weights H"
+            );
+            assert_eq!(
+                u.same_hand_index[p].len(),
+                u.hand_counts[p] as usize,
+                "same_hand_index H"
+            );
             assert!(!u.valid_indices[p].is_empty(), "valid_indices 非空");
-            assert!(u.strength[p].len() >= u.valid_indices[p].len(), "strength 含哨兵 ≥ valid");
+            assert!(
+                u.strength[p].len() >= u.valid_indices[p].len(),
+                "strength 含哨兵 ≥ valid"
+            );
         }
 
         assert_eq!(u.starting_pot, 200);
@@ -2501,15 +4345,19 @@ mod tests {
             .expect("應有 showdown 終端") as u32;
 
         let max_abs = |a: &[f32], b: &[f32]| -> f32 {
-            a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max)
+            a.iter()
+                .zip(b)
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0f32, f32::max)
         };
 
         for player in 0..2usize {
             let opp = player ^ 1;
             let h_opp = u.hand_counts[opp] as usize;
             // 決定性合成 cfreach(對手側):跨 [0.05, 0.65] 觸發去牌/強度分支。
-            let cfreach: Vec<f32> =
-                (0..h_opp).map(|j| 0.05 + ((j * 7 + 3) % 13) as f32 * 0.05).collect();
+            let cfreach: Vec<f32> = (0..h_opp)
+                .map(|j| 0.05 + ((j * 7 + 3) % 13) as f32 * 0.05)
+                .collect();
 
             // ── FOLD ──
             let amount = u.nodes[fold_nid as usize].amount;
@@ -2517,7 +4365,11 @@ mod tests {
             let amount_win = half_pot / num_comb;
             let amount_lose = -amount_win;
             let folded = (u.nodes[fold_nid as usize].player & 3) as usize;
-            let payoff = if folded != player { amount_win } else { amount_lose };
+            let payoff = if folded != player {
+                amount_win
+            } else {
+                amount_lose
+            };
             let mut expect = vec![0.0f32; u.hand_counts[player] as usize];
             terminal_fold(
                 &mut expect,
@@ -2598,7 +4450,10 @@ mod tests {
         assert_eq!(g_s.len(), cpu_s.len(), "strategy 長度");
         assert_eq!(g_r.len(), cpu_r.len(), "regrets 長度");
         let max_abs = |a: &[f32], b: &[f32]| -> f32 {
-            a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max)
+            a.iter()
+                .zip(b)
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0f32, f32::max)
         };
         let ds = max_abs(&g_s, &cpu_s);
         let dr = max_abs(&g_r, &cpu_r);
@@ -2635,7 +4490,10 @@ mod tests {
         let (g_s, g_r) = solver.download_strategy_regrets().expect("GPU download");
 
         let max_abs = |a: &[f32], b: &[f32]| -> f32 {
-            a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max)
+            a.iter()
+                .zip(b)
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0f32, f32::max)
         };
         let ds = max_abs(&g_s, &cpu_s);
         let dr = max_abs(&g_r, &cpu_r);
@@ -2709,11 +4567,28 @@ mod tests {
         );
 
         assert!(expl < tol, "GPU 策略 exploitability={expl} 應 < {tol}");
-        assert!((ev[0] - ORACLE_EV_OOP).abs() < tol, "OOP EV GPU={} oracle={ORACLE_EV_OOP}", ev[0]);
-        assert!((ev[1] - ORACLE_EV_IP).abs() < tol, "IP EV GPU={} oracle={ORACLE_EV_IP}", ev[1]);
-        assert!((ev[0] + ev[1]).abs() < 0.05, "EV 零和,got {}+{}", ev[0], ev[1]);
+        assert!(
+            (ev[0] - ORACLE_EV_OOP).abs() < tol,
+            "OOP EV GPU={} oracle={ORACLE_EV_OOP}",
+            ev[0]
+        );
+        assert!(
+            (ev[1] - ORACLE_EV_IP).abs() < tol,
+            "IP EV GPU={} oracle={ORACLE_EV_IP}",
+            ev[1]
+        );
+        assert!(
+            (ev[0] + ev[1]).abs() < 0.05,
+            "EV 零和,got {}+{}",
+            ev[0],
+            ev[1]
+        );
         for (a, &oracle_f) in ORACLE_FREQ.iter().enumerate() {
-            assert!((freqs[a] - oracle_f).abs() < 0.02, "action {a} freq GPU={} oracle={oracle_f}", freqs[a]);
+            assert!(
+                (freqs[a] - oracle_f).abs() < 0.02,
+                "action {a} freq GPU={} oracle={oracle_f}",
+                freqs[a]
+            );
         }
     }
 
@@ -2730,7 +4605,8 @@ mod tests {
         let s1 = slab_equity_cuda::GpuRiverSolver::new(&u1).expect("new per-launch");
         for t in 0..ITERS {
             let p = DiscountParams::new(t);
-            s1.run_iteration(p.alpha_t, p.beta_t, p.gamma_t).expect("per-launch iter");
+            s1.run_iteration(p.alpha_t, p.beta_t, p.gamma_t)
+                .expect("per-launch iter");
         }
         let (st1, rg1) = s1.download_strategy_regrets().expect("dl1");
 
@@ -2748,7 +4624,10 @@ mod tests {
         let (st2, rg2) = s2.download_strategy_regrets().expect("dl2");
 
         let maxd = |a: &[f32], b: &[f32]| -> f32 {
-            a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max)
+            a.iter()
+                .zip(b)
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0f32, f32::max)
         };
         let ds = maxd(&st1, &st2);
         let dr = maxd(&rg1, &rg2);
@@ -2769,7 +4648,8 @@ mod tests {
         let s1 = slab_equity_cuda::GpuRiverSolver::new(&u1).expect("new per-launch");
         for t in 0..ITERS {
             let p = DiscountParams::new(t);
-            s1.run_iteration(p.alpha_t, p.beta_t, p.gamma_t).expect("per-launch iter");
+            s1.run_iteration(p.alpha_t, p.beta_t, p.gamma_t)
+                .expect("per-launch iter");
         }
         let (st1, rg1) = s1.download_strategy_regrets().expect("dl1");
 
@@ -2782,15 +4662,21 @@ mod tests {
                 [p.alpha_t, p.beta_t, p.gamma_t]
             })
             .collect();
-        s2.run_persistent_wave(&disc).expect("wave persistent (grid.sync)");
+        s2.run_persistent_wave(&disc)
+            .expect("wave persistent (grid.sync)");
         let (st2, rg2) = s2.download_strategy_regrets().expect("dl2");
 
         let maxd = |a: &[f32], b: &[f32]| -> f32 {
-            a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max)
+            a.iter()
+                .zip(b)
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0f32, f32::max)
         };
         let ds = maxd(&st1, &st2);
         let dr = maxd(&rg1, &rg2);
-        println!("P1 wave vs per-launch ({ITERS} iters): strategy max|Δ|={ds}, regrets max|Δ|={dr}");
+        println!(
+            "P1 wave vs per-launch ({ITERS} iters): strategy max|Δ|={ds}, regrets max|Δ|={dr}"
+        );
         assert!(ds < 1e-4, "strategy wave vs per-launch max|Δ|={ds}");
         assert!(dr < 1e-4, "regrets wave vs per-launch max|Δ|={dr}");
     }
@@ -2815,12 +4701,16 @@ mod tests {
             .expect("GpuRiverSolver::new 應成功(本機有 CUDA)");
         for t in 0..WARMUP {
             let p = DiscountParams::new(t);
-            solver.run_iteration(p.alpha_t, p.beta_t, p.gamma_t).expect("warmup");
+            solver
+                .run_iteration(p.alpha_t, p.beta_t, p.gamma_t)
+                .expect("warmup");
         }
         let t0 = Instant::now();
         for t in 0..ITERS {
             let p = DiscountParams::new(t);
-            solver.run_iteration(p.alpha_t, p.beta_t, p.gamma_t).expect("gpu iter");
+            solver
+                .run_iteration(p.alpha_t, p.beta_t, p.gamma_t)
+                .expect("gpu iter");
         }
         let gpu_dt = t0.elapsed();
 
@@ -2832,7 +4722,9 @@ mod tests {
             })
             .collect();
         let solver_p = slab_equity_cuda::GpuRiverSolver::new(&u).expect("new persistent");
-        solver_p.run_persistent(&disc[..3 * WARMUP as usize]).expect("warmup persistent"); // 暖機
+        solver_p
+            .run_persistent(&disc[..3 * WARMUP as usize])
+            .expect("warmup persistent"); // 暖機
         let solver_p2 = slab_equity_cuda::GpuRiverSolver::new(&u).expect("new persistent2");
         let t2 = Instant::now();
         solver_p2.run_persistent(&disc).expect("persistent");
@@ -2840,7 +4732,9 @@ mod tests {
 
         // ── GPU 多 block BFS-wave 持久 kernel(P1;grid.sync)──
         let solver_w = slab_equity_cuda::GpuRiverSolver::new(&u).expect("new wave");
-        solver_w.run_persistent_wave(&disc[..3 * WARMUP as usize]).expect("warmup wave"); // 暖機
+        solver_w
+            .run_persistent_wave(&disc[..3 * WARMUP as usize])
+            .expect("warmup wave"); // 暖機
         let solver_w2 = slab_equity_cuda::GpuRiverSolver::new(&u).expect("new wave2");
         let t3 = Instant::now();
         solver_w2.run_persistent_wave(&disc).expect("wave");
@@ -2874,7 +4768,10 @@ mod tests {
             us(cpu_ms),
         );
         // 不對速度設硬門檻(reframed gate:打平=GO);僅確認各端皆完成正常迭代。
-        assert!(gpu_ms > 0.0 && cpu_ms > 0.0 && pers_ms > 0.0 && wave_ms > 0.0, "各端應皆完成計時");
+        assert!(
+            gpu_ms > 0.0 && cpu_ms > 0.0 && pers_ms > 0.0 && wave_ms > 0.0,
+            "各端應皆完成計時"
+        );
     }
 
     // ── 節點鎖定 GPU gate(study UI lock/re-solve):部分鎖定(root 前半手 100% Bet)→
@@ -2920,7 +4817,11 @@ mod tests {
         // ① 鎖定手凍結(GPU 解後仍 = 鎖定分佈);未鎖手為合法分佈
         let s = gpu.root_average_strategy();
         for h in 0..nh / 2 {
-            assert!((s[nh + h] - 1.0).abs() < 1e-6, "GPU 鎖定手 h{h} 應凍結 100% Bet,got {}", s[nh + h]);
+            assert!(
+                (s[nh + h] - 1.0).abs() < 1e-6,
+                "GPU 鎖定手 h{h} 應凍結 100% Bet,got {}",
+                s[nh + h]
+            );
         }
         let na = gpu.node_arena[gpu.root_index].num_actions;
         for h in nh / 2..nh {
@@ -2929,11 +4830,17 @@ mod tests {
         }
         // ② 受限均衡收斂 + ③ 與 CPU 受限解 EV 一致(<1% pot;pot=200)
         let pot = 200.0f32;
-        assert!(gpu_expl.is_finite() && gpu_expl >= -1e-2 && gpu_expl < pot * 0.01,
-            "GPU 鎖定重解應收斂,expl={gpu_expl}");
+        assert!(
+            gpu_expl.is_finite() && gpu_expl >= -1e-2 && gpu_expl < pot * 0.01,
+            "GPU 鎖定重解應收斂,expl={gpu_expl}"
+        );
         let ev_g = gpu.current_ev();
-        assert!((ev_c[0] - ev_g[0]).abs() < pot * 0.01,
-            "受限解 EV 應一致:cpu={} gpu={}", ev_c[0], ev_g[0]);
+        assert!(
+            (ev_c[0] - ev_g[0]).abs() < pot * 0.01,
+            "受限解 EV 應一致:cpu={} gpu={}",
+            ev_c[0],
+            ev_g[0]
+        );
         eprintln!(
             "gpu locked gate: cpu_expl={cpu_expl:.4} gpu_expl={gpu_expl:.4} ev cpu={:.3} gpu={:.3} locked={}/{nh}",
             ev_c[0], ev_g[0], nh / 2

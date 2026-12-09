@@ -1,5 +1,21 @@
 # M-B2 Scoping Spike — flop-initial turn-splice
 
+## 2026-07-22 M-B2b 準備完成
+
+- **正式 labels 完成**:`data/turn_train_p2_exact_50a` 為 CPU 2,000 iterations、seed `20260715`、`79,726` 筆；`data/turn_train_p2_gpu250_50b` 為 GPU f32/250、seed `20260716`、`920,274` 筆。共 `1,000,000` 筆、每筆 `5572` f32 / `22288` bytes；兩 shard 保持獨立，不物理合併。
+- **全量 QA PASS**:兩 manifest 的 schema/dimensions/layout/normalization/reach 相容，bins 精確等於 records×22288；全量 NaN/Inf、board/street/position one-hot、reach 負值、zero-reach/nonzero-label 違規均為 0。特徵指紋找到 GPU shard 內 16 組完全重複與跨 shard 6 組同 X/不同 Y，共 `22/1,000,000=2.2e-5`；比例極低且非 blocker，不做 grouping。
+- **零拷貝多 shard trainer ready**:`train_cfvnet.py --data <cpu> <gpu> --val-data <cpu>` 以多個唯讀 memmap + cumulative global index 訓練；不 concatenate bins。多 shard 契約會早期驗證；`--limit` 依 shard 大小確定性分配；validation 只從 CPU 2,000-iteration exact shard 抽取並從 train 排除，其他 rows 全進 train。Turn-Net relative RMSE 的 denominator 來自 exact validation labels，checkpoint 保存 shard/val/schema provenance；ONNX 契約不變。
+- **GPU smoke PASS**:`--limit 16384 --epochs 2 --batch 256 --in-gpu --amp` 依比例選 CPU/GPU=`1306/15078`，train/exact-val=`16254/130`，128 optimizer steps。train MSE `0.787173→0.747057`，exact-val rel-RMSE `0.9591→0.9557`，均 finite 且下降；最佳 checkpoint 可回載，ONNX dynamic batch `2920→2652` 可推論，ONNX-vs-PyTorch max diff=`1.05e-09`。此為短 smoke，**不代表通過正式 exact-val rel-RMSE `≤0.15` gate**。
+- **下一步**:以 README 的正式雙 shard CLI 訓練 `data/cfvnet_turn`；只在 pure CPU-exact validation rel-RMSE `≤0.15` 後進 M-B2c。
+
+## 2026-07-15 實測狀態
+
+- **E0b bootstrap 裁決 = NO-GO**:以 Phase 1 最佳 `cfvnet_p1c_bweighted.onnx` 在 A/B/C/D 深 turn spot 做「同一 DDLS turn 策略下，NN river 邊界 value pass vs 鎖策略後精確 river 重解」的 reach-weighted S1。結果為 `11.0126 / 0.2554 / 2.6083 / 1.7328`；只有 B 過 `<0.3`，A/C/D 有明顯尺度與結構性偏差，不能用 river-net bootstrap 污染 turn 標籤。
+- **R3 exact 成本 = GO**:`e2_oracle_turn_cross_validation`（167/250 hands、48 river runouts、2,000 iterations）實測 `7.61s/spot`，低於 `<30s/spot` 門檻；本機為 12 個邏輯處理器，1M 筆的理想滿載平行下限約 `176 CPU 小時`，實際仍需計入排程與記憶體開銷。
+- **路線**:M-B2b 固定採 **方案 A exact oracle labels**；Q6 定案為部署對齊 `50%, a`、無 donk、pot=`100`、stack=`900` 雙尺寸樹。M-B2a 的 turn-only in-dist sampler/CLI 已落地，`SLAB_EXPORT_RESUME=1` 可每 256 筆 checkpoint 後安全續跑；smoke 的 record byte 對齊與 `Street::Turn` one-hot 均通過，正式 1M 批次 `data/turn_train_p2_exact_50a` 已啟動。
+
+- **GPU weight-batch 探針**:exact turn exporter 已可在 GPU build 以同 board、batch-local charts 手牌宇宙和 per-slot reach 解多個 P0 slot；先抽本批真實 range pair 後才建共同拓樸，不再擴張為完整 charts 池。batch 與單筆 GPU label gate 通過；正式 Q6、2,000 iterations 的隨機 batch-local B=2/B=4 為 27.23/32.77 秒每筆。進一步固定同一拓樸的 B1/B2/B4 控制 probe 為 5.573/5.459/5.475 秒每筆，證明 range 聯集擴張是主因，但 P0 batch 只帶來約 2% 增益。因此 GPU batch correctness GO、throughput NO-GO，不投一般 topology 分桶，已啟動的 1M CPU 批次不切換。
+
 > 性質:設計 spike，不含實作碼。產出供使用者決定是否投入週級工程。
 > 來源:multi-agent workflow（4 Sonnet 設計 × Haiku 對抗審查 → Sonnet 綜合，13 agent）。
 > 鐵律:所有 M-B2 碼在 `#[cfg(feature = "tier-b")]` 內;不動 oracle / `solve_recursive` / `run_iterations`;20 CPU + 6 GPU gate 維持位元精確。
@@ -13,6 +29,10 @@ TB-2/TB-3/TB-4 全部採用「鎖定 turn 策略、精確重解 river」的量�
 鐵律約束(全文可見):所有 M-B2 程式碼必須在 `#[cfg(feature = "tier-b")]` 區塊內;不得修改 `solve_recursive`、`best_cfv_recursive`、`cfvalue_recursive`、`evaluate_terminal`、`regret_matching_into`、`chance_sum_with_iso`、`run_iterations`;所有 20 個 CPU + 6 個 GPU oracle gate 必須維持 green(位元精確)。
 
 ---
+
+> **2026-07-22 M-B2b formal acceptance - PASS**: `1,000,000` records, batch `512`, `200` epochs, `74m25s`, exact-val relative RMSE `0.08127224`; ONNX/PT fixed-sample max abs diff `2.6426e-08`; `test_train_cfvnet.py` `4/4`. Outputs: `data/cfvnet_turn.pt`, `data/cfvnet_turn.onnx`. **Next: M-B2c DDLS Turn-Splice integration.** Q2 reach semantics, Q4 exploitability adaptation, and Q5 dual-network API must be decided before implementation; first gate is TB-1-flop.
+> **2026-07-22 sampler review**: only `forward_sparse_fractional_v2_orbit` is valid for new probe data. v1 is retained for audit and marked `INVALID_DO_NOT_TRAIN`; active-orbit setter validation is required. The `1e-5` profile zero-sum gate is release-enforced. GPU per-slot `num_combinations` is blocked until the Rust/CUDA layout is vectorized.
+> **2026-07-22 manifest validity**: completed v2 exports carry `status=VALID`; legacy manifests without status remain readable, while invalid/non-VALID statuses are rejected before training. The v2 1k sidecar was synchronized without regenerating its binary.
 
 ## 1. turn-splice 遞迴機制
 
@@ -90,7 +110,7 @@ Reach 語意:PBS 的 reach 區段須傳入 `game.initial_weights`(unnormalized),
 
 **重要澄清(對應驗證員 Flag)**:方案 B 中 chance-sum 的正確操作是:對 48 個 runout 分別呼叫 river-net → 各乘 1/cf → 加總,這是期望值計算(averaging),若 river-net 誤差近似 i.i.d. 零均值,結果的誤差量級是 σ_river/√48,而非 √48×σ_river。但若 river-net 在 turn-root PBS 分布上有系統性偏差(OOD),均值平均不能消除此偏差——這正是 E0 probe 要量測的。
 
-**裁決**:方案 B 在概念上可行,但 river-net 是在 5 張 board、`Street::River` 分布上訓練的,對 4 張 board turn-root PBS(`Street::Turn`,不同 reach 分布)屬於 OOD。E0 probe 結果決定方案 B 是否可用;若不可行則必須切換方案 A,工時大幅膨脹。
+**已裁決(2026-07-15)**:方案 B 的實際 river-boundary bootstrap 在 A/C/D 深 spot 的 S1=`11.0126/2.6083/1.7328`，不只是不確定，已是跨分布 NO-GO；方案 A exact oracle labels 為唯一正式資料路線。
 
 ### 2.3 Turn 取樣器(新增,全加法)
 
@@ -110,7 +130,7 @@ River-net scaling 基線:10k → rel-RMSE 1.0,300k → 0.85,1M random-range → 
 
 ### 2.5 訓練器複用
 
-`train_cfvnet.py`(memmap 串流,支援 22GB+)完全複用:輸入維度 2920(turn PBS 與 river PBS schema 相同),輸出維度 2652(OOP + IP × 1326),standardization baked into ONNX graph。Turn 訓練只需換一份 turn dataset 並重新計算 `y_mean`/`y_std`,輸出 `cfvnet_turn.onnx`(獨立命名,不覆蓋 `cfvnet_1m.onnx`)。
+`train_cfvnet.py` 保留原單 prefix 用法，並已擴充為多 prefix 零合併 memmap。正式 Turn-Net 以 CPU 2,000-iteration 與 GPU f32/250 兩 shard 共同訓練；多 shard 必須指定 `--val-data=data/turn_train_p2_exact_50a`，使 validation 純來自 exact labels，且該些 row 不洩漏到 train。輸入仍為 2920，輸出仍為 OOP/IP 各 1326，mixed-train 的 `y_mean`/`y_std` 與 exact-val label std 分開計算，de-standardization 仍 baked into `cfvnet_turn.onnx`，不覆蓋 river net。
 
 ---
 
@@ -198,9 +218,9 @@ TB-5 能執行前,必須先通過 TB-1-flop(`ZeroNet + truncate_at_turn=false` �
 
 ### R3(確定)— Turn Spot Solve 成本
 
-**性質**:已知成本,非風險。Turn-initial 2-size tree ≈ 80 MB,solve 成本估計 0.5–15 秒/spot,比 river(0.33 MB,~100ms)高 10–150×。1M spots × 5 秒 ÷ 32 cores ≈ 130 小時。若 tree 更大(3-size),成本再乘 3–5。
+**性質**:已知成本,非風險。Turn-initial 2-size tree ≈ 80 MB,solve 成本估計 0.5–15 秒/spot,比 river(0.33 MB,~100ms)高 10–150×。本機 E2 標準設定實測 `7.61s/spot`；以 12 個邏輯處理器理想滿載平行，1M spots 的下限約 `176 CPU 小時`。若 tree 更大(3-size),成本再乘 3–5。
 
-**De-risk**(1 小時):`cargo test --release -- --ignored e2_oracle_turn` 計時,量測標準 turn spot solve 時間。< 30 秒/spot → 1M spots parallel 可行;> 60 秒/spot → 需大幅減少樣本或切 GPU 管線。
+**已完成**:`e2_oracle_turn_cross_validation` 的 167/250-hand、48-runout、2,000-iteration 標準 turn 解為 `7.61s/spot`，通過 `<30s/spot`；正式資料固定走方案 A exact labels，且以 checkpoint 支援多日生成。
 
 ### R4(確定)— Build-time 截斷工程風險
 
@@ -232,28 +252,41 @@ TB-5 能執行前,必須先通過 TB-1-flop(`ZeroNet + truncate_at_turn=false` �
 
 ### M-B2a:Turn Sampler + Exporter(前置)
 
-- 新增 `sample_turn_game_seeded_indist`(仿 `sample_river_game_seeded_indist`,`BoardState::Turn`,`river: None`)
-- 新增 `turn_tree_config()`
-- 新增 `--street turn` CLI 分支、`--river-onnx <path>`(若走方案 B)
-- `extract_training_pair` 確認 `len==4` 路徑(`lib.rs:99` 已存在,確認即可)
-- 單元測試:sampler determinism、street one-hot、board slots
+**狀態(2026-07-15)**:技術路徑已完成。`sample_turn_game_{,seeded_}indist` 抽 4 張 board、`river=None`；CLI 以 `SLAB_EXPORT_STREET=turn` 強制要求 `spots + charts.json`，走 exact solve 後重用既有 2920/2652 schema。`SLAB_EXPORT_RESUME=1` 每 256 筆同步資料與 checkpoint，設定不符或未 checkpoint 尾段會被拒絕／截除；若未滿 `spots` 會保留 checkpoint 並失敗，不會產出偽完成資料；Q6 已定案為現行 `50%, a` 雙尺寸樹。
+
+- ✅ `sample_turn_game_seeded_indist`(仿 `sample_river_game_seeded_indist`,`BoardState::Turn`,`river: None`)
+- ✅ `turn_tree_config()`
+- ✅ `SLAB_EXPORT_STREET=turn` CLI 路徑；方案 A 不需 `river-onnx`
+- ✅ `extract_training_pair` 的 `len==4` 路徑（既有）輸出 Turn PBS
+- ✅ 單元測試:sampler determinism、street one-hot、board slots
+
+**GPU batch 補充(2026-07-15)**:SLAB_EXPORT_GPU_BATCH=N 已接通並限制 N>=2、turn + spots + charts.json、VARSPR=0；checkpoint 會包含 batch 設定，舊 checkpoint 安全預設為非 batch。共同宇宙的 zero-reach label 遮罩與 CUDA batch-vs-single gate 已補齊。這是正確性完成，不是效能 GO；正式資料仍走 CPU rayon。
 
 **工時**:樂觀 1.5 天,悲觀 3 天(若方案 B 需整合 river-net batch 呼叫到 exporter)
 
 ### M-B2b:Turn-Net 訓練
 
-- 生成 turn training data(目標 ≥ 1M spots)
-- `train_cfvnet.py` 不改,換 turn dataset,重算 `y_mean`/`y_std`
+- ✅ turn training data 已完成:CPU exact `79,726` + GPU f32/250 `920,274` = `1,000,000`
+- ✅ `train_cfvnet.py` 已支援零合併多 shard、比例 limit、CPU exact-only validation 與 checkpoint provenance
+- 以全量雙 shard 正式訓練，不開 `--in-gpu`(22GB 超過 16GB VRAM)
 - 輸出 `cfvnet_turn.onnx`(獨立命名)
-- 驗收:val rel-RMSE ≤ 0.20(方案 B,bootstrapped)或 ≤ 0.15(方案 A,精確 oracle)
+- 驗收:pure CPU-exact validation rel-RMSE ≤ 0.15；smoke `0.9557` 只驗訓練機制，不是品質 PASS
 
 **工時**:
 - 方案 B(bootstrap):資料生成 + 訓練 = 3–5 天
 - 方案 A(精確 oracle):資料生成主導,2–4 週(依 R3 量測結果)
 
-M-B2a、M-B2b 依賴 E0 probe 結果(R1),需先跑 E0 再定方案。
+E0b 已裁決 bootstrap NO-GO；正式雙 shard、全量 QA、trainer 與 GPU smoke 均完成，M-B2b 現只剩正式長訓與 pure exact validation `≤0.15` gate。
 
 ### M-B2c:DDLS Turn-Splice 整合(最大工程量)
+
+**TB-1-flop baseline (2026-07-22): PASS.** `ddls::tests::tb1_flop_ddls_bit_identical_to_oracle_when_no_truncation` uses the e3 flop shape locally, runs `16` iterations with oracle `run_iterations` versus DDLS `ZeroNet`, explicitly sets `truncate_at_turn=false` and `truncate_at_river=false`, checks node/row shapes, and compares every regret/strategy element by `to_bits()`. Release result: `1/1 PASS` in `1.06s`; gate #15 `e3_oracle_flop_cross_validation`: `1/1 PASS` in `11.39s`.
+
+**M-B2c decisions before production work:** Q2 uses existing forward reach (`r_oop/r_ip`); Q4 first retains the full tree and existing `compute_exploitability`; Q5 preserves `ddls_run_iterations` and its single `&dyn CfvNet` API, adding dual-network dispatch only in a later production step. Turn-splice production logic remains unimplemented.
+**TB-2 foundation (2026-07-22):** Added reusable `is_turn_root_boundary`, `turn_root_pbs`, turn-card-blocked canonical reach scatter, turn-root pot scaling, and local-hand CFV gather. Focused tests independently verify fixed pot `160`, distinct OOP/IP sentinel mapping, all flop/turn board one-hot slots, and zero river slot. The helpers reuse `boundary_pbs`/`pbs_features`; recursion, public run APIs, and tree builder are unchanged.
+**TB-4 PASS (2026-07-22):** Added `SlabGame::new_ddls_flop_truncated` with a shared count/build predicate that retains the first post-turn decision node and omits descendants. `turn_subtrees_truncated` provides O(1) metadata; full-tree solver/value/exploitability APIs fail fast, including direct `solve_iteration` entry, while DDLS flop turn-splice remains allowed. Direct predicate tests cover chance-first positive and terminal/chance/non-chance/turn-initial/river-present negatives. e3: `191,844 -> 156` nodes (`99.92%` reduction), `32,000,640 -> 10,500` bytes (`99.97%` reduction). Full slab-cfr tier-b release: `74 passed, 24 ignored`; gate #15 passed `1/1`.
+**TB-5 formal profile probe (2026-07-22):** Added ignored `tb5_e3_truncated_onnx_profile_probe` as the minimum inference wiring smoke. It uses `cfvnet_turn.onnx`, `ddls_run_iterations_flop`, and `ddls_bootstrap_root_cfv_flop`, reports fixed-profile OOP/IP values and per-pot values, and asserts finite output plus zero river-net calls. 1 and 5 iterations passed; this is not true full-game exploitability/NashConv and the documented conceptual 2% gate remains blocked pending Q4-correct metric design.
+**TB-5 reach diagnostic (2026-07-22):** The probe captures only the first 49-sample batch during run and profile. At 5 iterations, run OOP/IP reach sums are `5.5..7.5` with fractional counts `11..15`; profile sums are OOP `0.191345..1.032324` and IP `4.504058..7.504058`, also fractional. This differs from the formal shard's 0/1 unnormalized initial reach and supports investigating runtime reach/PBS distribution before interpreting the 2% gate.
 
 - `is_turn_root_boundary` 謂詞
 - `ddls_turn_root_splice`、`scatter_reach_turn_blocked`、`turn_root_pbs`、`gather_turn_boundary_cfv_into`
@@ -305,9 +338,11 @@ M-B2a、M-B2b 依賴 E0 probe 結果(R1),需先跑 E0 再定方案。
 
 **Q5(雙網路 API 形狀)**:`ddls_run_iterations_flop` 的 turn_net/river_net 參數設計(獨立參數 vs `DdlsNets` struct vs `Option<&dyn CfvNet>`),不影響語意但影響 API 穩定性。
 
-**Q6(Turn-net training spot 的 tree size)**:turn sampler 應使用幾個 bet size?bet size 越少,solve 成本越低(方案 A 下關鍵),但訓練分布越窄,DDLS 中遇到不同 bet size 設定時 OOD 風險升高。
+**Q6(Turn-net training spot 的 tree size，已定案)**:正式批次固定使用目前部署對齊的 `50%, a`、無 donk、pot=`100`、stack=`900` 雙尺寸樹。理由是這是已量到 R3 成本、且與目前 river/DDLS 結構一致的唯一分布；多尺寸資料待部署樹真的擴張後，以獨立資料桶與 gate 驗證，避免現在混入未驗證 OOD。
 
 ### 第一步建議:E0 probe(半天,最高優先)
+
+**已完成／由 E0b 取代**:直接把 4-card turn PBS 餵 river-only 網路是 OOD-by-construction，不能當正式判準；改用同策略下 NN river-boundary value pass 對精確 river 重解的 E0b。實測 A/B/C/D S1=`11.0126/0.2554/2.6083/1.7328`，bootstrap NO-GO，已切方案 A exact labels。
 
 **單一最便宜的 de-risk 步驟,必須在任何週級工程投入前執行。**
 
@@ -335,3 +370,21 @@ M-B2a、M-B2b 依賴 E0 probe 結果(R1),需先跑 E0 再定方案。
 ```
 
 **E0 之所以是第一步**:它完全在現有 codebase 範圍內(SlabGame turn-initial solve + ONNX 推論),不需要任何 M-B2 工程實作,半天完成,但其結果決定 M-B2b 的工時估計範圍差距高達 10 倍。在 E0 結果出來之前,不建議啟動任何 M-B2c 工程。
+## 2026-07-22 trainer initialization
+
+`train_cfvnet.py --init <checkpoint>` supports short fine-tuning from an existing CFVnet. It reuses the checkpoint `y_mean`/`y_std`, validates input/output schema, uses checkpoint width/depth when CLI values conflict, and starts a fresh Adam optimizer at epoch 0. Output metadata records the source and explicitly states that optimizer state was not resumed. No-init behavior remains backward compatible.
+
+### Masked fine-tune result (2026-07-22)
+
+The 900/100 target-v2 run completed in about 4.7 seconds with 20 epochs, batch 128, lr `1e-4`, CUDA AMP, reachable loss, and current renormalization. Best reachable validation relative RMSE was `1.0015` at epoch 1 versus baseline `0.9996`; old formal exact validation (7,972 rows) changed from dense/reachable relative RMSE `0.0813/0.0623` to `4.5200/2.9128`. The masked checkpoint is therefore **NO-GO / not adopted**. PT/ONNX parity was `8.94e-08`, dynamic batch and finite checks passed.
+
+### Masked lr2e5 e3 follow-up (2026-07-23)
+
+The required single follow-up pilot completed on `turn_train_forward_v2_probe1k` with the same 900/100 seed-0 split, formal init checkpoint, reachable loss, current renormalization, CUDA AMP, batch `128`, lr `2e-5`, and `3` epochs. Best epoch was `1`; target validation reachable relative RMSE was `0.9996344` versus baseline `0.9996364`, a negligible `2e-6` change, and epoch 3 returned to `1.0003`. The old formal exact 7,972-row replay was dense/reachable `0.9618527/0.6410711` versus baseline `0.0812722/0.0622733`; this remains **NO-GO / not adopted** and supports insufficient target data or distribution mismatch as the limiting factor. PT/ONNX parity was `5.96e-08`, outputs were finite, and dynamic batch passed. Replay artifacts: [20e JSON](../data/cfvnet_turn_forward_v2_masked_ft20_logs/formal_exact_7972_replay.json), [20e log](../data/cfvnet_turn_forward_v2_masked_ft20_logs/formal_exact_7972_replay.log), [lr2e5-e3 JSON](../data/cfvnet_turn_forward_v2_masked_lr2e5_e3_logs/formal_exact_7972_replay.json), [lr2e5-e3 log](../data/cfvnet_turn_forward_v2_masked_lr2e5_e3_logs/formal_exact_7972_replay.log). No e3 solver was run.
+## 2026-07-22 trainer init review fixes
+
+Chained fine-tune checkpoints now carry an authoritative effective architecture and safe state loading. Init normalization is intentionally distinct from current-data metric stats: exact validation relative RMSE uses the current exact-val label standard deviation. Schema checks cover all layout/shape/storage/pot fields; reach transitions are allowed and recorded rather than rejected.
+
+## 2026-07-22 reachable fine-tune probe
+
+`train_cfvnet.py` now has two opt-in switches: `--loss-mode reachable` masks the 1326 OOP and 1326 IP outputs by positive input reach and divides by active count; `--renorm-init-current` recomputes current training normalization and reparameterizes the loaded final head to preserve the pre-fine-tune CFV forward. Dense mode and ordinary `--init` remain backward compatible. Validation reports dense/reachable RMSE and relative RMSE, and reachable mode selects the best checkpoint by reachable relative RMSE. The target-v2 masked 20e and lr2e5-e3 pilots are complete and NO-GO; no e3 solver was run.

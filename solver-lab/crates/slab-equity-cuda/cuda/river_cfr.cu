@@ -6,8 +6,174 @@
 #include <cuda_runtime.h>
 #include <cooperative_groups.h>   // Phase 2 P1:多 block grid.sync 持久 kernel
 #include <cuda_fp16.h>            // 寬範圍 Part 3:fp16 暫態 buffer(cfreach/cfv,opt-in)
+#include <algorithm>
+#include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
+#include <vector>
+
+#ifndef SLAB_GPU_LAUNCH_BOUNDS_MIN_BLOCKS
+#define SLAB_GPU_LAUNCH_BOUNDS_MIN_BLOCKS 0
+#endif
+#if SLAB_GPU_LAUNCH_BOUNDS_MIN_BLOCKS == 0
+#define RCFR_PERSISTENT_WAVE_LAUNCH_BOUNDS
+#elif SLAB_GPU_LAUNCH_BOUNDS_MIN_BLOCKS == 2
+#define RCFR_PERSISTENT_WAVE_LAUNCH_BOUNDS __launch_bounds__(256, 2)
+#else
+#error "SLAB_GPU_LAUNCH_BOUNDS_MIN_BLOCKS must be 0 or 2"
+#endif
+
+#ifndef SLAB_GPU_STATIC_CARD_BUCKETS
+#define SLAB_GPU_STATIC_CARD_BUCKETS 0
+#endif
+#if SLAB_GPU_STATIC_CARD_BUCKETS != 0 && SLAB_GPU_STATIC_CARD_BUCKETS != 1
+#error "SLAB_GPU_STATIC_CARD_BUCKETS must be 0 or 1"
+#endif
+
+#ifndef SLAB_GPU_CARD_BUCKET_PREFIX
+#define SLAB_GPU_CARD_BUCKET_PREFIX 0
+#endif
+#if SLAB_GPU_CARD_BUCKET_PREFIX != 0 && SLAB_GPU_CARD_BUCKET_PREFIX != 1
+#error "SLAB_GPU_CARD_BUCKET_PREFIX must be 0 or 1"
+#endif
+#if SLAB_GPU_CARD_BUCKET_PREFIX == 1 && SLAB_GPU_STATIC_CARD_BUCKETS == 0
+#error "SLAB_GPU_CARD_BUCKET_PREFIX requires SLAB_GPU_STATIC_CARD_BUCKETS"
+#endif
+
+#ifndef SLAB_GPU_FUSED_CARD_PREFIX
+#define SLAB_GPU_FUSED_CARD_PREFIX 0
+#endif
+#if SLAB_GPU_FUSED_CARD_PREFIX != 0 && SLAB_GPU_FUSED_CARD_PREFIX != 1
+#error "SLAB_GPU_FUSED_CARD_PREFIX must be 0 or 1"
+#endif
+#if SLAB_GPU_FUSED_CARD_PREFIX == 1 && (SLAB_GPU_STATIC_CARD_BUCKETS == 0 || SLAB_GPU_CARD_BUCKET_PREFIX == 0)
+#error "SLAB_GPU_FUSED_CARD_PREFIX requires static card buckets and card bucket prefix"
+#endif
+
+#ifndef SLAB_GPU_DYNAMIC_SHARED_SHOWDOWN
+#define SLAB_GPU_DYNAMIC_SHARED_SHOWDOWN 0
+#endif
+#if SLAB_GPU_DYNAMIC_SHARED_SHOWDOWN != 0 && SLAB_GPU_DYNAMIC_SHARED_SHOWDOWN != 1
+#error "SLAB_GPU_DYNAMIC_SHARED_SHOWDOWN must be 0 or 1"
+#endif
+#if SLAB_GPU_DYNAMIC_SHARED_SHOWDOWN == 1 && (SLAB_GPU_STATIC_CARD_BUCKETS == 0 || SLAB_GPU_CARD_BUCKET_PREFIX == 0)
+#error "SLAB_GPU_DYNAMIC_SHARED_SHOWDOWN requires static card buckets and card bucket prefix"
+#endif
+
+#ifndef SLAB_GPU_STATIC_HERO_BOUNDS
+#define SLAB_GPU_STATIC_HERO_BOUNDS 0
+#endif
+#if SLAB_GPU_STATIC_HERO_BOUNDS != 0 && SLAB_GPU_STATIC_HERO_BOUNDS != 1
+#error "SLAB_GPU_STATIC_HERO_BOUNDS must be 0 or 1"
+#endif
+#if SLAB_GPU_STATIC_HERO_BOUNDS == 1 && (SLAB_GPU_STATIC_CARD_BUCKETS == 0 || SLAB_GPU_CARD_BUCKET_PREFIX == 0)
+#error "SLAB_GPU_STATIC_HERO_BOUNDS requires static card buckets and card bucket prefix"
+#endif
+
+#ifndef SLAB_GPU_CACHE_BUCKET_OFF
+#define SLAB_GPU_CACHE_BUCKET_OFF 0
+#endif
+#if SLAB_GPU_CACHE_BUCKET_OFF != 0 && SLAB_GPU_CACHE_BUCKET_OFF != 1
+#error "SLAB_GPU_CACHE_BUCKET_OFF must be 0 or 1"
+#endif
+#if SLAB_GPU_CACHE_BUCKET_OFF == 1 && (SLAB_GPU_STATIC_CARD_BUCKETS == 0 || SLAB_GPU_CARD_BUCKET_PREFIX == 0)
+#error "SLAB_GPU_CACHE_BUCKET_OFF requires static card buckets and card bucket prefix"
+#endif
+
+#ifndef SLAB_GPU_UP_NA2_FASTPATH
+#define SLAB_GPU_UP_NA2_FASTPATH 0
+#endif
+#if SLAB_GPU_UP_NA2_FASTPATH != 0 && SLAB_GPU_UP_NA2_FASTPATH != 1
+#error "SLAB_GPU_UP_NA2_FASTPATH must be 0 or 1"
+#endif
+
+#ifndef SLAB_GPU_UP_NA3_FASTPATH
+#define SLAB_GPU_UP_NA3_FASTPATH 0
+#endif
+#if SLAB_GPU_UP_NA3_FASTPATH != 0 && SLAB_GPU_UP_NA3_FASTPATH != 1
+#error "SLAB_GPU_UP_NA3_FASTPATH must be 0 or 1"
+#endif
+#if SLAB_GPU_UP_NA3_FASTPATH == 1 && SLAB_GPU_UP_NA2_FASTPATH == 0
+#error "SLAB_GPU_UP_NA3_FASTPATH=1 requires SLAB_GPU_UP_NA2_FASTPATH=1"
+#endif
+
+#ifndef SLAB_GPU_PROFILE_GLOBAL_SHOWDOWN
+#define SLAB_GPU_PROFILE_GLOBAL_SHOWDOWN 0
+#endif
+#if SLAB_GPU_PROFILE_GLOBAL_SHOWDOWN == 0
+#define RCFR_GLOBAL_PROFILE_PARAM
+#define RCFR_GLOBAL_PROFILE_ARG
+#define RCFR_GLOBAL_PROFILE_LOCAL_PARAM
+#define RCFR_GLOBAL_PROFILE_LOCAL_ARG
+#define RCFR_GLOBAL_PROFILE_WAVE_LOCAL_ARG
+#define RCFR_GLOBAL_PROFILE_NULL_ARG
+#elif SLAB_GPU_PROFILE_GLOBAL_SHOWDOWN == 1
+#define RCFR_GLOBAL_PROFILE_PARAM , SlabGlobalShowdownBlockTiming* global_showdown_profile
+#define RCFR_GLOBAL_PROFILE_ARG , global_showdown_profile
+#define RCFR_GLOBAL_PROFILE_LOCAL_PARAM , SlabGlobalShowdownBlockTiming* global_showdown_local
+#define RCFR_GLOBAL_PROFILE_LOCAL_ARG , global_showdown_local
+#define RCFR_GLOBAL_PROFILE_WAVE_LOCAL_ARG , (global_showdown_profile ? &global_showdown_local : nullptr)
+#define RCFR_GLOBAL_PROFILE_NULL_ARG , nullptr, nullptr
+#else
+#error "SLAB_GPU_PROFILE_GLOBAL_SHOWDOWN must be 0 or 1"
+#endif
+
+#ifndef SLAB_GPU_PROFILE_GLOBAL_COMPONENT
+#define SLAB_GPU_PROFILE_GLOBAL_COMPONENT 0
+#endif
+#if SLAB_GPU_PROFILE_GLOBAL_COMPONENT < 0 || SLAB_GPU_PROFILE_GLOBAL_COMPONENT > 3
+#error "SLAB_GPU_PROFILE_GLOBAL_COMPONENT must be 0..3"
+#endif
+#if SLAB_GPU_PROFILE_GLOBAL_COMPONENT != 0 && SLAB_GPU_PROFILE_GLOBAL_SHOWDOWN == 0
+#error "non-whole global components require SLAB_GPU_PROFILE_GLOBAL_SHOWDOWN"
+#endif
+
+#ifndef SLAB_GPU_PROFILE_WAVE_PHASES
+#define SLAB_GPU_PROFILE_WAVE_PHASES 0
+#endif
+#if SLAB_GPU_PROFILE_GLOBAL_SHOWDOWN == 1 && SLAB_GPU_PROFILE_WAVE_PHASES == 1
+#error "SLAB_GPU_PROFILE_GLOBAL_SHOWDOWN and SLAB_GPU_PROFILE_WAVE_PHASES are mutually exclusive"
+#endif
+#if SLAB_GPU_PROFILE_WAVE_PHASES == 0
+#define RCFR_PHASE_PROFILE_PARAM
+#define RCFR_PHASE_PROFILE_ARG
+#elif SLAB_GPU_PROFILE_WAVE_PHASES == 1
+#define RCFR_PHASE_PROFILE_PARAM , SlabWavePhaseBlockTiming* wave_phase_profile
+#define RCFR_PHASE_PROFILE_ARG , (void*)&d_wave_phase
+#else
+#error "SLAB_GPU_PROFILE_WAVE_PHASES must be 0 or 1"
+#endif
+
+struct SlabGlobalShowdownBlockTiming {
+    uint64_t first_start;
+    uint64_t last_end;
+    uint64_t total_cycles;
+    uint64_t call_count;
+};
+
+#if SLAB_GPU_PROFILE_GLOBAL_SHOWDOWN == 1
+#define SLAB_GLOBAL_SHOWDOWN_RECORD(start_value, end_value) \
+    do { \
+        if (threadIdx.x == 0 && global_showdown_local) { \
+            const uint64_t slab_global_showdown_end = (end_value); \
+            if (global_showdown_local->call_count == 0) \
+                global_showdown_local->first_start = (start_value); \
+            global_showdown_local->last_end = slab_global_showdown_end; \
+            global_showdown_local->total_cycles += slab_global_showdown_end - (start_value); \
+            global_showdown_local->call_count += 1; \
+        } \
+    } while (0)
+#endif
+
+// Exactly four uint64 counters: one compact record per persistent-kernel block.
+struct SlabWavePhaseBlockTiming {
+    uint64_t total_cycles;
+    uint64_t down_cycles;
+    uint64_t terminal_cycles;
+    uint64_t up_cycles;
+};
 
 // 寬範圍 Part 3:cfreach/cfv 暫態 buffer 的**儲存格式抽象**。CF ∈ {float, __half}(opt-in toggle)。
 //   load/store helper 一律以 **float** 進出 → **儲存式**:load half→f32、運算全 f32、store f32→half(運算精度不變)。
@@ -42,6 +208,7 @@ struct GpuStrengthItem {
     uint16_t strength;
     uint16_t index;
 };
+static_assert(sizeof(GpuStrengthItem) == 4, "GpuStrengthItem ABI drift");
 
 // 一次性上傳描述(mirror Rust SlabRiverInit, #[repr(C)])。指標指向 CPU 端 GpuUploadData 的陣列。
 struct SlabRiverInit {
@@ -89,10 +256,15 @@ struct SlabRiverInit {
     float           bunch_arena_flop_scale[2];
     // 寬範圍 Part 3:cfreach/cfv 暫態 buffer 用 fp16(1=on)。**新增於末端 → 既有欄位 offset 不變(append-only)**。
     uint32_t        fp16_scratch;
+    const uint32_t* showdown_bucket_off[2]; uint32_t showdown_bucket_off_len[2];
+    const uint16_t* showdown_bucket_rank[2]; uint32_t showdown_bucket_rank_len[2];
+    const uint16_t* hero_bounds[2]; uint32_t hero_bounds_len[2];
 };
 
 // P2b/P3:終端 board 表打包(by-value 傳給 kernel,免逐指標穿線)。
 struct GpuTermTables {
+    const uint32_t* bucket_off[2]; const uint16_t* bucket_rank[2];
+    const uint16_t* hero_bounds[2];
     const uint16_t* vr[2];  const uint32_t* vro[2];   // river/showdown 有效手 CSR(**by (turn,river) pair index**;off len 1327)
     const GpuStrengthItem* sr[2]; const uint32_t* sro[2]; // river/showdown strength CSR(同上)
     const uint16_t* vt[2];  const uint32_t* vto[2];   // turn-fold 有效手 CSR(by turn card 0..52;off len 53)
@@ -168,6 +340,9 @@ struct SlabRiverState {
     // P2b/P3:per-board 終端表(device)。river/showdown off 長 1327(by (turn,river) pair);turn-fold off 長 53;flop-fold 單表。
     uint16_t* d_tvr[2]; uint32_t* d_tvr_off[2]; uint32_t tvr_len[2];
     GpuStrengthItem* d_tsr[2]; uint32_t* d_tsr_off[2]; uint32_t tsr_len[2];
+    uint32_t* d_showdown_bucket_off[2]; uint32_t showdown_bucket_off_len[2];
+    uint16_t* d_showdown_bucket_rank[2]; uint32_t showdown_bucket_rank_len[2];
+    uint16_t* d_hero_bounds[2]; uint32_t hero_bounds_len[2];
     uint16_t* d_tvt[2]; uint32_t* d_tvt_off[2]; uint32_t tvt_len[2];
     uint16_t* d_tvf[2]; uint32_t tvf_len[2];   // P3:flop-fold(單表)
     // P2d:chance 花色同構表(device;up-sweep gather 用。river-only/無同構 → nullptr)。
@@ -179,6 +354,20 @@ struct SlabRiverState {
     // B2-大sol:wave 平行 showdown global scratch 的容量 = max_M = max over board 之 (sol-2)
     //   (= 對手單板最大有效手數;init 由 term_strength_river_off 掃出)。M>RCFR_MAX_SD 的板才會用到。
     uint32_t  sd_cap;
+    // Optional solver-lifetime wave workspace. Disabled by default to preserve the old A/B path.
+    int       reuse_wave_workspace;
+    float*    d_disc;
+    uint32_t  d_disc_cap_iters;
+    double*   d_sd_pref;
+    double*   d_sd_cardCfr;
+    uint16_t* d_sd_str;
+    uint16_t* d_sd_cardStr;
+    uint32_t  sd_grid_cap;
+    uint64_t  workspace_allocation_count;
+    uint64_t  workspace_grow_count;
+    uint64_t  workspace_reuse_count;
+    uint64_t  workspace_peak_bytes;
+    uint64_t  workspace_wave_count;
     // M2:bunching dense 終端(device 指標;bunching off → 全 nullptr/0/enabled=0)。寬範圍 Part 2:arena 改 int16 + scale。
     int16_t*  d_bunch_arena[2];    uint32_t bunch_arena_len[2];
     uint32_t* d_bunch_arena_off[2];
@@ -196,12 +385,176 @@ struct SlabRiverState {
     float     bunch_arena_flop_scale[2];
 };
 
+struct SlabRiverWorkspaceStats {
+    uint64_t allocation_count;
+    uint64_t grow_count;
+    uint64_t reuse_count;
+    uint64_t peak_bytes;
+    uint64_t wave_count;
+    int      enabled;
+    int      showdown_scratch_enabled;
+};
+
+static constexpr int RCFR_CUDA_EVENT_PROFILE_ERROR = 995;
+static constexpr size_t RCFR_DYNAMIC_SHARED_LIMIT_BYTES = 48u * 1024u;
+
+static cudaError_t showdown_dynamic_shared_bytes(
+    uint32_t sd_cap, const cudaDeviceProp& prop, size_t* out)
+{
+    if (!out) return cudaErrorInvalidValue;
+    *out = 0;
+#if SLAB_GPU_DYNAMIC_SHARED_SHOWDOWN == 1
+    if (sd_cap <= 256u) return cudaSuccess;
+    const uint64_t bytes = 24ull * static_cast<uint64_t>(sd_cap);
+    if (bytes > 0xffffffffull || bytes >= RCFR_DYNAMIC_SHARED_LIMIT_BYTES
+        || bytes > static_cast<uint64_t>(prop.sharedMemPerBlock))
+        return cudaErrorInvalidValue;
+    *out = static_cast<size_t>(bytes);
+#else
+    (void)sd_cap;
+    (void)prop;
+#endif
+    return cudaSuccess;
+}
+
+static cudaError_t showdown_total_shared_bytes(
+    uint32_t static_bytes, size_t dynamic_bytes, const cudaDeviceProp& prop,
+    uint32_t* out)
+{
+    if (!out || dynamic_bytes > static_cast<size_t>(UINT32_MAX))
+        return cudaErrorInvalidValue;
+    const size_t total = static_cast<size_t>(static_bytes) + dynamic_bytes;
+    if (total < dynamic_bytes || total > static_cast<size_t>(UINT32_MAX)
+        || total > static_cast<size_t>(prop.sharedMemPerBlock)
+        || total > static_cast<size_t>(prop.sharedMemPerMultiprocessor))
+        return cudaErrorInvalidValue;
+    *out = static_cast<uint32_t>(total);
+    return cudaSuccess;
+}
+
+struct SlabWaveEventTiming {
+    double   alloc_h2d_host_ms;
+    float    kernel_event_ms;
+    float    theoretical_occupancy_pct;
+    uint32_t grid_x;
+    uint32_t block_x;
+    uint32_t dynamic_shared_bytes;
+    uint32_t static_shared_bytes;
+    uint32_t total_shared_bytes;
+    uint32_t registers_per_thread;
+    uint32_t max_threads_per_block;
+    uint32_t active_blocks_per_sm;
+    uint32_t thread_block_limit;
+    uint32_t register_block_limit;
+    uint32_t shared_block_limit;
+    uint32_t limiter_mask;
+    uint32_t sd_cap;
+    uint32_t launch_count;
+    int      showdown_global_scratch;
+    uint64_t global_showdown_cycles;
+    uint64_t global_showdown_total_cycles;
+    uint64_t global_showdown_call_count;
+    uint32_t global_showdown_block_count;
+    uint32_t global_showdown_buffer_blocks;
+    float    global_showdown_ratio;
+    int      global_showdown_profile_enabled;
+    uint32_t phase_block_count;
+    uint32_t phase_buffer_blocks;
+    float    phase_mean_share[4];
+    float    phase_min_share[4];
+    float    phase_max_share[4];
+    int      phase_profile_enabled;
+};
+
+static_assert(sizeof(SlabWaveEventTiming) == 184, "GpuWaveEventTiming ABI drift");
+static_assert(sizeof(SlabWavePhaseBlockTiming) == 32, "SlabWavePhaseBlockTiming ABI drift");
+
+static size_t workspace_bytes(const SlabRiverState* s) {
+    size_t bytes = sizeof(float) * (size_t)3 * s->d_disc_cap_iters;
+    if (s->sd_grid_cap != 0) {
+        bytes += sizeof(double) * (size_t)s->sd_grid_cap * s->sd_cap;
+        bytes += sizeof(double) * (size_t)s->sd_grid_cap * 2 * s->sd_cap;
+#if SLAB_GPU_STATIC_CARD_BUCKETS == 0
+        bytes += sizeof(uint16_t) * (size_t)s->sd_grid_cap * s->sd_cap;
+        bytes += sizeof(uint16_t) * (size_t)s->sd_grid_cap * 2 * s->sd_cap;
+#endif
+    }
+    return bytes;
+}
+
+static void workspace_update_peak(SlabRiverState* s) {
+    size_t bytes = workspace_bytes(s);
+    if (bytes > s->workspace_peak_bytes) s->workspace_peak_bytes = (uint64_t)bytes;
+}
+
+static cudaError_t ensure_disc_workspace(SlabRiverState* s, uint32_t n_iters) {
+    if (s->d_disc && s->d_disc_cap_iters >= n_iters) return cudaSuccess;
+    float* next = nullptr;
+    cudaError_t e = cudaMalloc(&next, sizeof(float) * (size_t)3 * n_iters);
+    if (e) return e;
+    if (s->d_disc) {
+        cudaFree(s->d_disc);
+        s->workspace_grow_count++;
+    }
+    s->d_disc = next;
+    s->d_disc_cap_iters = n_iters;
+    s->workspace_allocation_count++;
+    workspace_update_peak(s);
+    return cudaSuccess;
+}
+
+static cudaError_t ensure_showdown_workspace(SlabRiverState* s, uint32_t grid) {
+    if (s->sd_cap <= 256u) return cudaSuccess;
+    if (s->d_sd_pref && s->sd_grid_cap >= grid) return cudaSuccess;
+
+    size_t nblk = (size_t)grid;
+    double* next_pref = nullptr;
+    double* next_card_cfr = nullptr;
+#if SLAB_GPU_STATIC_CARD_BUCKETS == 0
+    uint16_t* next_str = nullptr;
+    uint16_t* next_card_str = nullptr;
+#endif
+    cudaError_t e = cudaMalloc(&next_pref, sizeof(double) * nblk * s->sd_cap);
+    if (!e) e = cudaMalloc(&next_card_cfr, sizeof(double) * nblk * 2 * s->sd_cap);
+#if SLAB_GPU_STATIC_CARD_BUCKETS == 0
+    if (!e) e = cudaMalloc(&next_str, sizeof(uint16_t) * nblk * s->sd_cap);
+    if (!e) e = cudaMalloc(&next_card_str, sizeof(uint16_t) * nblk * 2 * s->sd_cap);
+#endif
+    if (e) {
+        cudaFree(next_pref); cudaFree(next_card_cfr);
+#if SLAB_GPU_STATIC_CARD_BUCKETS == 0
+        cudaFree(next_str); cudaFree(next_card_str);
+#endif
+        return e;
+    }
+
+    bool grew = s->d_sd_pref != nullptr;
+    cudaFree(s->d_sd_pref); cudaFree(s->d_sd_cardCfr);
+#if SLAB_GPU_STATIC_CARD_BUCKETS == 0
+    cudaFree(s->d_sd_str); cudaFree(s->d_sd_cardStr);
+#endif
+    s->d_sd_pref = next_pref;
+    s->d_sd_cardCfr = next_card_cfr;
+#if SLAB_GPU_STATIC_CARD_BUCKETS == 0
+    s->d_sd_str = next_str;
+    s->d_sd_cardStr = next_card_str;
+#endif
+    s->sd_grid_cap = grid;
+    s->workspace_allocation_count += (SLAB_GPU_STATIC_CARD_BUCKETS == 1) ? 2 : 4;
+    if (grew) s->workspace_grow_count++;
+    workspace_update_peak(s);
+    return cudaSuccess;
+}
+
 // 由 state 組 GpuTermTables(launcher 用)。
 static GpuTermTables make_term_tables(const SlabRiverState* s) {
     GpuTermTables t;
     for (int p = 0; p < 2; p++) {
         t.vr[p] = s->d_tvr[p];  t.vro[p] = s->d_tvr_off[p];
         t.sr[p] = s->d_tsr[p];  t.sro[p] = s->d_tsr_off[p];
+        t.bucket_off[p] = s->d_showdown_bucket_off[p];
+        t.bucket_rank[p] = s->d_showdown_bucket_rank[p];
+        t.hero_bounds[p] = s->d_hero_bounds[p];
         t.vt[p] = s->d_tvt[p];  t.vto[p] = s->d_tvt_off[p];
         t.vf[p] = s->d_tvf[p];  t.vf_len[p] = s->tvf_len[p];
         t.cards[p] = s->d_private_cards[p];
@@ -264,6 +617,8 @@ static __device__ __host__ inline GpuBunchTables bunch_disabled() {
 
 extern "C" void slab_river_free(SlabRiverState* s) {
     if (!s) return;
+    cudaFree(s->d_disc);
+    cudaFree(s->d_sd_pref); cudaFree(s->d_sd_cardCfr); cudaFree(s->d_sd_str); cudaFree(s->d_sd_cardStr);
     cudaFree(s->d_nodes);
     cudaFree(s->d_strategy);
     cudaFree(s->d_regrets);
@@ -276,6 +631,9 @@ extern "C" void slab_river_free(SlabRiverState* s) {
         cudaFree(s->d_strength[p]);
         cudaFree(s->d_tvr[p]); cudaFree(s->d_tvr_off[p]);
         cudaFree(s->d_tsr[p]); cudaFree(s->d_tsr_off[p]);
+        cudaFree(s->d_showdown_bucket_off[p]);
+        cudaFree(s->d_showdown_bucket_rank[p]);
+        cudaFree(s->d_hero_bounds[p]);
         cudaFree(s->d_tvt[p]); cudaFree(s->d_tvt_off[p]);
         cudaFree(s->d_tvf[p]);
         cudaFree(s->d_bunch_arena[p]); cudaFree(s->d_bunch_arena_off[p]);
@@ -293,6 +651,24 @@ extern "C" void slab_river_free(SlabRiverState* s) {
     cudaFree(s->d_cfv);
     cudaFree(s->d_level_start);
     free(s);
+}
+
+extern "C" int slab_river_set_wave_workspace_reuse(SlabRiverState* s, int enabled) {
+    if (!s || (enabled != 0 && enabled != 1)) return 997;
+    s->reuse_wave_workspace = enabled;
+    return 0;
+}
+
+extern "C" int slab_river_workspace_stats(const SlabRiverState* s, SlabRiverWorkspaceStats* out) {
+    if (!s || !out) return 997;
+    out->allocation_count = s->workspace_allocation_count;
+    out->grow_count = s->workspace_grow_count;
+    out->reuse_count = s->workspace_reuse_count;
+    out->peak_bytes = s->workspace_peak_bytes;
+    out->wave_count = s->workspace_wave_count;
+    out->enabled = s->reuse_wave_workspace;
+    out->showdown_scratch_enabled = s->sd_cap > 256u ? 1 : 0;
+    return 0;
 }
 
 // 小工具:cudaMalloc + H2D 一塊 host buffer(bytes);失敗回非 0、成功設 *dptr。
@@ -353,6 +729,132 @@ extern "C" int slab_river_init(const SlabRiverInit* in, SlabRiverState** out) {
         s->tsr_len[p] = in->term_strength_river_len[p];
         e = upload_bytes((void**)&s->d_tsr[p], in->term_strength_river[p], sizeof(GpuStrengthItem) * in->term_strength_river_len[p]); if (e) goto fail;
         e = upload_bytes((void**)&s->d_tsr_off[p], in->term_strength_river_off[p], sizeof(uint32_t) * 1327);             if (e) goto fail;
+#if SLAB_GPU_STATIC_CARD_BUCKETS == 1
+        if (!in->showdown_bucket_off[p] || in->showdown_bucket_off_len[p] != 1326u * 53u) {
+            e = (cudaError_t)995; goto fail;
+        }
+        if (in->showdown_bucket_off[p][in->showdown_bucket_off_len[p] - 1u]
+            != in->showdown_bucket_rank_len[p]) {
+            e = (cudaError_t)995; goto fail;
+        }
+        s->showdown_bucket_off_len[p] = in->showdown_bucket_off_len[p];
+        e = upload_bytes((void**)&s->d_showdown_bucket_off[p], in->showdown_bucket_off[p],
+                         sizeof(uint32_t) * in->showdown_bucket_off_len[p]); if (e) goto fail;
+        s->showdown_bucket_rank_len[p] = in->showdown_bucket_rank_len[p];
+        e = upload_bytes((void**)&s->d_showdown_bucket_rank[p], in->showdown_bucket_rank[p],
+                         sizeof(uint16_t) * (size_t)in->showdown_bucket_rank_len[p]); if (e) goto fail;
+#endif
+#if SLAB_GPU_STATIC_HERO_BOUNDS == 1
+        if (!in->hero_bounds[p]
+            || in->term_strength_river_len[p] > 0xffffffffu / 6u
+            || in->hero_bounds_len[p] != 6u * in->term_strength_river_len[p]) {
+            e = (cudaError_t)995; goto fail;
+        }
+        {
+            const uint32_t* hero_off = in->term_strength_river_off[p];
+            const uint32_t* opp_strength_off = in->term_strength_river_off[p ^ 1];
+            const uint32_t* opp_bucket_off = in->showdown_bucket_off[p ^ 1];
+            const GpuStrengthItem* hero_items = in->term_strength_river[p];
+            const GpuStrengthItem* opp_items = in->term_strength_river[p ^ 1];
+            const uint16_t* opp_bucket_rank = in->showdown_bucket_rank[p ^ 1];
+            const uint32_t opp_bucket_rank_len = in->showdown_bucket_rank_len[p ^ 1];
+            if (!hero_off || !opp_strength_off || !opp_bucket_off || !opp_bucket_rank
+                || !hero_items || !opp_items
+                || in->showdown_bucket_off_len[p ^ 1] != 1326u * 53u
+                || hero_off[0] != 0u || opp_strength_off[0] != 0u
+                || hero_off[1326] != in->term_strength_river_len[p]
+                || opp_strength_off[1326] != in->term_strength_river_len[p ^ 1]
+                || opp_bucket_off[0] != 0u
+                || opp_bucket_off[0] > opp_bucket_rank_len
+                || opp_bucket_off[1326u * 53u - 1u] != opp_bucket_rank_len) {
+                e = (cudaError_t)995; goto fail;
+            }
+            for (uint32_t pi = 0; pi < 1326u; pi++) {
+                uint32_t base = hero_off[pi], next = hero_off[pi + 1u];
+                uint32_t opp_base = opp_strength_off[pi], opp_next = opp_strength_off[pi + 1u];
+                uint32_t seg = next - base;
+                uint32_t opp_seg = opp_next - opp_base;
+                if (next < base || next > in->term_strength_river_len[p]
+                    || opp_next < opp_base || opp_next > in->term_strength_river_len[p ^ 1]
+                    || seg == 1u || opp_seg == 1u) {
+                    e = (cudaError_t)995; goto fail;
+                }
+                uint32_t count = (seg >= 2u) ? seg - 2u : 0u;
+                uint32_t opp_count = (opp_seg >= 2u) ? opp_seg - 2u : 0u;
+                if (seg >= 2u) {
+                    for (uint32_t rank = 1; rank < count; rank++) {
+                        if (hero_items[base + rank].strength > hero_items[base + rank + 1u].strength) {
+                            e = (cudaError_t)995; goto fail;
+                        }
+                    }
+                }
+                if (opp_seg >= 2u) {
+                    for (uint32_t rank = 1; rank < opp_count; rank++) {
+                        if (opp_items[opp_base + rank].strength > opp_items[opp_base + rank + 1u].strength) {
+                            e = (cudaError_t)995; goto fail;
+                        }
+                    }
+                }
+                for (uint32_t card = 0; card < 52u; card++) {
+                    uint32_t bucket = pi * 53u + card;
+                    uint32_t bucket_begin = opp_bucket_off[bucket];
+                    uint32_t bucket_end = opp_bucket_off[bucket + 1u];
+                    if (bucket_end < bucket_begin || bucket_end > opp_bucket_rank_len) {
+                        e = (cudaError_t)995; goto fail;
+                    }
+                    for (uint32_t k = bucket_begin; k < bucket_end; k++) {
+                        uint32_t rank = opp_bucket_rank[k];
+                        if (rank >= opp_count
+                            || (k > bucket_begin
+                                && opp_items[opp_base + rank].strength
+                                    < opp_items[opp_base + opp_bucket_rank[k - 1u]].strength)) {
+                            e = (cudaError_t)995; goto fail;
+                        }
+                    }
+                }
+                if (seg >= 2u) {
+                    const uint16_t* bounds = in->hero_bounds[p] + 6u * base;
+                    for (int k = 0; k < 6; k++) {
+                        if (bounds[k] != 0) { e = (cudaError_t)995; goto fail; }
+                    }
+                    const uint16_t* tail = in->hero_bounds[p] + 6u * (base + seg - 1u);
+                    for (int k = 0; k < 6; k++) {
+                        if (tail[k] != 0) { e = (cudaError_t)995; goto fail; }
+                    }
+                }
+                for (uint32_t rank = 0; rank < count; rank++) {
+                    uint32_t item_index = base + 1u + rank;
+                    const uint16_t* b = in->hero_bounds[p] + 6u * item_index;
+                    if (b[0] > opp_count || b[1] > opp_count || b[0] > b[1]) {
+                        e = (cudaError_t)995; goto fail;
+                    }
+                    uint32_t hand = hero_items[item_index].index;
+                    uint32_t card_base = 2u * hand;
+                    if (card_base + 1u >= in->private_cards_len[p]) {
+                        e = (cudaError_t)995; goto fail;
+                    }
+                    for (int card_slot = 0; card_slot < 2; card_slot++) {
+                        uint32_t card = in->private_cards[p][card_base + (uint32_t)card_slot];
+                        if (card >= 52u) { e = (cudaError_t)995; goto fail; }
+                        uint32_t bucket = pi * 53u + card;
+                        uint32_t bucket_count = opp_bucket_off[bucket + 1u] - opp_bucket_off[bucket];
+                        uint32_t lo = b[2u + 2u * (uint32_t)card_slot];
+                        uint32_t hi = b[3u + 2u * (uint32_t)card_slot];
+                        if (lo > bucket_count || hi > bucket_count || lo > hi) {
+                            e = (cudaError_t)995; goto fail;
+                        }
+                    }
+                }
+            }
+        }
+        s->hero_bounds_len[p] = in->hero_bounds_len[p];
+        e = upload_bytes((void**)&s->d_hero_bounds[p], in->hero_bounds[p],
+                         sizeof(uint16_t) * (size_t)in->hero_bounds_len[p]); if (e) goto fail;
+#else
+        if (in->hero_bounds[p] || in->hero_bounds_len[p] != 0) {
+            e = (cudaError_t)995; goto fail;
+        }
+#endif
         s->tvt_len[p] = in->term_valid_turn_len[p];
         e = upload_bytes((void**)&s->d_tvt[p], in->term_valid_turn[p], sizeof(uint16_t) * in->term_valid_turn_len[p]);  if (e) goto fail;
         e = upload_bytes((void**)&s->d_tvt_off[p], in->term_valid_turn_off[p], sizeof(uint32_t) * 53);                  if (e) goto fail;
@@ -838,13 +1340,13 @@ template <typename CF> __device__ inline void rcfr_showdown_seq(
 template <typename CF> __device__ inline void rcfr_showdown_parallel_global(
     GpuNode nd, const CF* cfr_row, CF* cfv_row,
     GpuTermTables tt, int pass_player, int32_t starting_pot, float num_combinations,
-    ShowdownSmem* sd, GpuShowdownScratch g);
+    ShowdownSmem* sd, GpuShowdownScratch g RCFR_GLOBAL_PROFILE_PARAM RCFR_GLOBAL_PROFILE_LOCAL_PARAM);
 
 template <typename CF>   // 寬範圍 Part 3:cfr_row/cfv_row 儲存式(cf_ld/cf_st)
 __device__ inline void rcfr_showdown_parallel(
     GpuNode nd, const CF* cfr_row, CF* cfv_row,
     GpuTermTables tt, int pass_player, int32_t starting_pot, float num_combinations,
-    ShowdownSmem* sd, GpuShowdownScratch g)
+    ShowdownSmem* sd, GpuShowdownScratch g RCFR_GLOBAL_PROFILE_PARAM RCFR_GLOBAL_PROFILE_LOCAL_PARAM)
 {
     int hero = pass_player, opp = pass_player ^ 1;
     const uint8_t* cards_hero = tt.cards[hero];
@@ -854,7 +1356,7 @@ __device__ inline void rcfr_showdown_parallel(
     const GpuStrengthItem* so = tt.sr[opp]  + tt.sro[opp][pi];  uint32_t sol = tt.sro[opp][pi + 1]  - tt.sro[opp][pi];
     uint32_t M = (sol >= 2) ? (sol - 2) : 0;   // 有效對手數(去首尾哨兵)
     if (M > RCFR_MAX_SD) {                       // 超 smem 容量 → 全域 scratch 平行版(大sol,仍全平行)
-        rcfr_showdown_parallel_global<CF>(nd, cfr_row, cfv_row, tt, pass_player, starting_pot, num_combinations, sd, g);
+        rcfr_showdown_parallel_global<CF>(nd, cfr_row, cfv_row, tt, pass_player, starting_pot, num_combinations, sd, g RCFR_GLOBAL_PROFILE_ARG RCFR_GLOBAL_PROFILE_LOCAL_ARG);
         return;
     }
     double half_pot    = 0.5 * ((double)starting_pot + 2.0 * (double)nd.amount);
@@ -924,11 +1426,20 @@ template <typename CF>   // 寬範圍 Part 3:cfr_row/cfv_row 儲存式(cf_ld/cf_
 __device__ inline void rcfr_showdown_parallel_global(
     GpuNode nd, const CF* cfr_row, CF* cfv_row,
     GpuTermTables tt, int pass_player, int32_t starting_pot, float num_combinations,
-    ShowdownSmem* sd, GpuShowdownScratch g)
+    ShowdownSmem* sd, GpuShowdownScratch g RCFR_GLOBAL_PROFILE_PARAM RCFR_GLOBAL_PROFILE_LOCAL_PARAM)
 {
+#if SLAB_GPU_PROFILE_GLOBAL_SHOWDOWN == 1
+    uint64_t global_showdown_start = 0;
+#if SLAB_GPU_PROFILE_GLOBAL_COMPONENT == 0 || SLAB_GPU_PROFILE_GLOBAL_COMPONENT == 1
+    if (threadIdx.x == 0 && global_showdown_local)
+        global_showdown_start = clock64();
+#endif
+#endif
     int hero = pass_player, opp = pass_player ^ 1;
     const uint8_t* cards_hero = tt.cards[hero];
+#if SLAB_GPU_STATIC_CARD_BUCKETS == 0
     const uint8_t* cards_opp  = tt.cards[opp];
+#endif
     uint32_t pi = gpu_card_pair_index(nd.turn_card, nd.river_card);
     const GpuStrengthItem* sh = tt.sr[hero] + tt.sro[hero][pi]; uint32_t shl = tt.sro[hero][pi + 1] - tt.sro[hero][pi];
     const GpuStrengthItem* so = tt.sr[opp]  + tt.sro[opp][pi];  uint32_t sol = tt.sro[opp][pi + 1]  - tt.sro[opp][pi];
@@ -937,10 +1448,24 @@ __device__ inline void rcfr_showdown_parallel_global(
     double amount_win  =  half_pot / (double)num_combinations;
     double amount_lose = -amount_win;
     uint32_t tid = threadIdx.x, bd = blockDim.x;
+#if SLAB_GPU_STATIC_CARD_BUCKETS == 1
+    const uint32_t* bucket_off = tt.bucket_off[opp] + (size_t)pi * 53u;
+    const uint16_t* bucket_rank = tt.bucket_rank[opp] + bucket_off[0];
+#if SLAB_GPU_CACHE_BUCKET_OFF == 1 && SLAB_GPU_FUSED_CARD_PREFIX == 0
+    if (M > 256 && tid < 53) {
+        sd->cardOff[tid] = (int)(bucket_off[tid] - bucket_off[0]);
+    }
+#endif
+#endif
 
     // 載入 so(去哨兵 → 密集 [0,M))到 global pref/str + 清 cardCnt(smem)。
     for (uint32_t c = tid; c < 52; c += bd) sd->cardCnt[c] = 0;
-    for (uint32_t i = tid; i < M; i += bd) { g.pref[i] = (double)cf_ld<CF>(cfr_row, so[i + 1].index); g.str[i] = so[i + 1].strength; }
+    for (uint32_t i = tid; i < M; i += bd) {
+        g.pref[i] = (double)cf_ld<CF>(cfr_row, so[i + 1].index);
+#if SLAB_GPU_STATIC_CARD_BUCKETS == 0
+        g.str[i] = so[i + 1].strength;
+#endif
+    }
     __syncthreads();
 
     // chunked block-wide inclusive scan(strength 序;支援 M > blockDim)。
@@ -962,24 +1487,100 @@ __device__ inline void rcfr_showdown_parallel_global(
     double offset = (tid > 0) ? sd->pref[tid - 1] : 0.0;   // exclusive prefix(前面所有段之和)
     for (uint32_t i = lo; i < hi; i++) g.pref[i] += offset;
     __syncthreads();
+#if SLAB_GPU_PROFILE_GLOBAL_SHOWDOWN == 1
+#if SLAB_GPU_PROFILE_GLOBAL_COMPONENT == 1
+    SLAB_GLOBAL_SHOWDOWN_RECORD(global_showdown_start, clock64());
+#elif SLAB_GPU_PROFILE_GLOBAL_COMPONENT == 2 || SLAB_GPU_PROFILE_GLOBAL_COMPONENT == 3
+    if (threadIdx.x == 0 && global_showdown_local)
+        global_showdown_start = clock64();
+#endif
+#endif
 
-    // per-card 計數(atomic;smem cardCnt)。
+#if SLAB_GPU_STATIC_CARD_BUCKETS == 1 && SLAB_GPU_FUSED_CARD_PREFIX == 1
+    if (M > 256) {
+        if (tid < 52) {
+            uint32_t begin = bucket_off[tid] - bucket_off[0];
+            uint32_t end = bucket_off[tid + 1] - bucket_off[0];
+            double running = 0.0;
+            for (uint32_t k = begin; k < end; k++) {
+                uint16_t rank = bucket_rank[k];
+                int o = so[(uint32_t)rank + 1u].index;
+                running += (double)cf_ld<CF>(cfr_row, o);
+                g.cardCfr[k] = running;
+            }
+        }
+    } else {
+        for (uint32_t k = tid; k < 2u * M; k += bd) {
+            uint16_t rank = bucket_rank[k];
+            int o = so[(uint32_t)rank + 1u].index;
+            g.cardCfr[k] = (double)cf_ld<CF>(cfr_row, o);
+        }
+    }
+#elif SLAB_GPU_STATIC_CARD_BUCKETS == 1
+    for (uint32_t k = tid; k < 2u * M; k += bd) {
+        uint16_t rank = bucket_rank[k];
+        int o = so[(uint32_t)rank + 1u].index;
+        g.cardCfr[k] = (double)cf_ld<CF>(cfr_row, o);
+    }
+#else
+    // Legacy per-call card count/prefix/atomic scatter path.
     for (uint32_t i = tid; i < M; i += bd) {
         int o = so[i + 1].index; uint8_t oc1 = cards_opp[2 * o], oc2 = cards_opp[2 * o + 1];
         atomicAdd(&sd->cardCnt[oc1], 1); atomicAdd(&sd->cardCnt[oc2], 1);
     }
     __syncthreads();
-    // exclusive prefix → cardOff + cardPos(thread 0;52 桶)。
     if (tid == 0) { int acc = 0; for (int c = 0; c < 52; c++) { sd->cardOff[c] = acc; sd->cardPos[c] = acc; acc += sd->cardCnt[c]; } }
     __syncthreads();
-    // 散射(atomic 取桶位 → global cardCfr/cardStr;桶內順序非決定)。
     for (uint32_t i = tid; i < M; i += bd) {
         int o = so[i + 1].index; double cr = (double)cf_ld<CF>(cfr_row, o); uint16_t st = so[i + 1].strength;
         uint8_t oc1 = cards_opp[2 * o], oc2 = cards_opp[2 * o + 1];
         int p1 = atomicAdd(&sd->cardPos[oc1], 1); g.cardCfr[p1] = cr; g.cardStr[p1] = st;
         int p2 = atomicAdd(&sd->cardPos[oc2], 1); g.cardCfr[p2] = cr; g.cardStr[p2] = st;
     }
+#endif
+#if !(SLAB_GPU_STATIC_CARD_BUCKETS == 1 && SLAB_GPU_FUSED_CARD_PREFIX == 1)
     __syncthreads();
+#else
+    if (M <= 256) __syncthreads();
+#endif
+
+#if SLAB_GPU_CARD_BUCKET_PREFIX == 1
+#if !(SLAB_GPU_STATIC_CARD_BUCKETS == 1 && SLAB_GPU_FUSED_CARD_PREFIX == 1)
+    if (tid < 52) {
+#if SLAB_GPU_CACHE_BUCKET_OFF == 1
+        uint32_t begin = (M > 256) ? (uint32_t)sd->cardOff[tid] : bucket_off[tid] - bucket_off[0];
+        uint32_t end = (M > 256) ? (uint32_t)sd->cardOff[tid + 1] : bucket_off[tid + 1] - bucket_off[0];
+#else
+        uint32_t begin = bucket_off[tid] - bucket_off[0];
+        uint32_t end = bucket_off[tid + 1] - bucket_off[0];
+#endif
+        double running = 0.0;
+        for (uint32_t k = begin; k < end; k++) {
+            running += g.cardCfr[k];
+            g.cardCfr[k] = running;
+        }
+    }
+#else
+    if (M <= 256 && tid < 52) {
+        uint32_t begin = bucket_off[tid] - bucket_off[0];
+        uint32_t end = bucket_off[tid + 1] - bucket_off[0];
+        double running = 0.0;
+        for (uint32_t k = begin; k < end; k++) {
+            running += g.cardCfr[k];
+            g.cardCfr[k] = running;
+        }
+    }
+#endif
+#endif
+    __syncthreads();
+#if SLAB_GPU_PROFILE_GLOBAL_SHOWDOWN == 1
+#if SLAB_GPU_PROFILE_GLOBAL_COMPONENT == 2
+    SLAB_GLOBAL_SHOWDOWN_RECORD(global_showdown_start, clock64());
+#elif SLAB_GPU_PROFILE_GLOBAL_COMPONENT == 3
+    if (threadIdx.x == 0 && global_showdown_local)
+        global_showdown_start = clock64();
+#endif
+#endif
 
     // 查詢(每 hero 一 thread 平行;grid-stride 蓋 Hh > blockDim)。
     double sumAll = (M > 0) ? g.pref[M - 1] : 0.0;
@@ -987,21 +1588,85 @@ __device__ inline void rcfr_showdown_parallel_global(
     for (uint32_t hp = tid; hp < Hh; hp += bd) {
         GpuStrengthItem he = sh[hp + 1]; uint16_t s_h = he.strength; int hh = he.index;
         uint8_t hc1 = cards_hero[2 * hh], hc2 = cards_hero[2 * hh + 1];
-        // loA = #{強度 < s_h}、loB = #{強度 <= s_h}(二分 sorted g.str)。
+        // loA = #{strength < s_h},loB = #{strength <= s_h}.
+#if SLAB_GPU_STATIC_HERO_BOUNDS == 1
+        const uint32_t hero_bound_base = 6u * (tt.sro[hero][pi] + hp + 1u);
+        const uint16_t* hero_bound = tt.hero_bounds[hero] + hero_bound_base;
+        int loA = (int)hero_bound[0], loB = (int)hero_bound[1];
+#elif SLAB_GPU_STATIC_CARD_BUCKETS == 0
         int loA = 0, hiA = (int)M; while (loA < hiA) { int mid = (loA + hiA) >> 1; if (g.str[mid] < s_h) loA = mid + 1; else hiA = mid; }
         int loB = 0, hiB = (int)M; while (loB < hiB) { int mid = (loB + hiB) >> 1; if (g.str[mid] <= s_h) loB = mid + 1; else hiB = mid; }
+#else
+        int loA = 0, hiA = (int)M; while (loA < hiA) { int mid = (loA + hiA) >> 1; if (so[mid + 1].strength < s_h) loA = mid + 1; else hiA = mid; }
+        int loB = 0, hiB = (int)M; while (loB < hiB) { int mid = (loB + hiB) >> 1; if (so[mid + 1].strength <= s_h) loB = mid + 1; else hiB = mid; }
+#endif
         double winSumAll  = (loA > 0) ? g.pref[loA - 1] : 0.0;
         double leSum      = (loB > 0) ? g.pref[loB - 1] : 0.0;
         double loseSumAll = sumAll - leSum;
         double bw = 0.0, bs = 0.0;   // 阻擋:含 hc1/hc2 的對手(較弱/較強)
+#if SLAB_GPU_STATIC_CARD_BUCKETS == 1
+#if SLAB_GPU_CARD_BUCKET_PREFIX == 1
+        for (int card_slot = 0; card_slot < 2; card_slot++) {
+            int c = card_slot == 0 ? (int)hc1 : (int)hc2;
+#if SLAB_GPU_CACHE_BUCKET_OFF == 1
+            uint32_t begin = (M > 256) ? (uint32_t)sd->cardOff[c] : bucket_off[c] - bucket_off[0];
+            uint32_t end = (M > 256) ? (uint32_t)sd->cardOff[c + 1] : bucket_off[c + 1] - bucket_off[0];
+#else
+            uint32_t begin = bucket_off[c] - bucket_off[0];
+            uint32_t end = bucket_off[c + 1] - bucket_off[0];
+#endif
+            uint32_t count = end - begin;
+#if SLAB_GPU_STATIC_HERO_BOUNDS == 1
+            uint32_t lower = hero_bound[2u + 2u * (uint32_t)card_slot];
+            uint32_t first_above = hero_bound[3u + 2u * (uint32_t)card_slot];
+#else
+            uint32_t lower = 0, upper = count;
+            while (lower < upper) {
+                uint32_t mid = (lower + upper) >> 1;
+                uint16_t rank = bucket_rank[begin + mid];
+                if (so[(uint32_t)rank + 1u].strength < s_h) lower = mid + 1;
+                else upper = mid;
+            }
+            uint32_t first_above = 0, last = count;
+            while (first_above < last) {
+                uint32_t mid = (first_above + last) >> 1;
+                uint16_t rank = bucket_rank[begin + mid];
+                if (so[(uint32_t)rank + 1u].strength <= s_h) first_above = mid + 1;
+                else last = mid;
+            }
+#endif
+            double total = count ? g.cardCfr[end - 1] : 0.0;
+            double below = lower ? g.cardCfr[begin + lower - 1] : 0.0;
+            double through = first_above ? g.cardCfr[begin + first_above - 1] : 0.0;
+            bw += below;
+            bs += total - through;
+        }
+#else
+        for (int c : { (int)hc1, (int)hc2 }) {
+            uint32_t e0 = bucket_off[c] - bucket_off[0];
+            uint32_t e1 = bucket_off[c + 1] - bucket_off[0];
+            for (uint32_t kk = e0; kk < e1; kk++) {
+                uint16_t rank = bucket_rank[kk];
+                uint16_t st = so[(uint32_t)rank + 1u].strength;
+                if (st < s_h) bw += g.cardCfr[kk]; else if (st > s_h) bs += g.cardCfr[kk];
+            }
+        }
+#endif
+#else
         int e0 = sd->cardOff[hc1], e1 = sd->cardOff[hc1] + sd->cardCnt[hc1];
         for (int kk = e0; kk < e1; kk++) { uint16_t st = g.cardStr[kk]; if (st < s_h) bw += g.cardCfr[kk]; else if (st > s_h) bs += g.cardCfr[kk]; }
         e0 = sd->cardOff[hc2]; e1 = sd->cardOff[hc2] + sd->cardCnt[hc2];
         for (int kk = e0; kk < e1; kk++) { uint16_t st = g.cardStr[kk]; if (st < s_h) bw += g.cardCfr[kk]; else if (st > s_h) bs += g.cardCfr[kk]; }
+#endif
         double win = winSumAll - bw, lose = loseSumAll - bs;
         cf_st<CF>(cfv_row, hh, (float)(amount_win * win + amount_lose * lose));
     }
     __syncthreads();
+#if SLAB_GPU_PROFILE_GLOBAL_SHOWDOWN == 1
+#if SLAB_GPU_PROFILE_GLOBAL_COMPONENT == 0 || SLAB_GPU_PROFILE_GLOBAL_COMPONENT == 3
+    SLAB_GLOBAL_SHOWDOWN_RECORD(global_showdown_start, clock64());
+#endif
+#endif
 }
 
 // FOLD:block-cooperative O(N) 包含-排除(對齊 slab_equity::terminal_fold)。
@@ -1341,7 +2006,8 @@ __device__ inline void rcfr_terminal_block(
     GpuTermTables tt, const uint16_t* same_hand_hero,
     int32_t starting_pot, float num_combinations,
     double* s_sum, double* s_minus, ShowdownSmem* sd, GpuShowdownScratch g,
-    GpuBunchTables bt, uint32_t H_hero, uint32_t H_opp)
+    GpuBunchTables bt, uint32_t H_hero, uint32_t H_opp, bool serial_showdown
+    RCFR_GLOBAL_PROFILE_PARAM RCFR_GLOBAL_PROFILE_LOCAL_PARAM)
 {
     GpuNode nd = nodes[nid];
     const CF* cfr_row = cfreach_b + (size_t)nid * stride;
@@ -1352,8 +2018,8 @@ __device__ inline void rcfr_terminal_block(
     } else if (nd.is_fold) {
         rcfr_fold_block<CF>(nd, cfr_row, cfv_row, tt, same_hand_hero, pass_player,
                         starting_pot, num_combinations, s_sum, s_minus, /*parallel=*/ sd != nullptr);
-    } else if (sd != nullptr) {
-        rcfr_showdown_parallel<CF>(nd, cfr_row, cfv_row, tt, pass_player, starting_pot, num_combinations, sd, g);
+    } else if (sd != nullptr && !serial_showdown) {
+        rcfr_showdown_parallel<CF>(nd, cfr_row, cfv_row, tt, pass_player, starting_pot, num_combinations, sd, g RCFR_GLOBAL_PROFILE_ARG RCFR_GLOBAL_PROFILE_LOCAL_ARG);
     } else {
         if (threadIdx.x == 0)
             rcfr_showdown_seq<CF>(nd, cfr_row, cfv_row, tt, pass_player, starting_pot, num_combinations, s_minus);
@@ -1390,6 +2056,110 @@ __device__ inline void rcfr_up_node(
     }
     if (na == 1) { cf_st<CF>(cfv, (size_t)nid * stride + h, cf_ld<CF>(cfv, (size_t)cs * stride + h)); return; }  // passthrough
     if ((nd.player & 3) == pass_player) {
+#if SLAB_GPU_UP_NA2_FASTPATH == 1
+        if (na == 2) {
+            uint32_t off = nd.strat_offset;
+            float cv0 = cf_ld<CF>(cfv, (size_t)cs * stride + h);
+            float cv1 = cf_ld<CF>(cfv, (size_t)(cs + 1) * stride + h);
+            float sig0, sig1;
+            bool h_locked = locked && locked[(size_t)off + h] >= 0.0f;
+            if (h_locked) {
+                sig0 = locked[(size_t)off + h];
+                sig1 = locked[(size_t)off + reg_stride + h];
+            } else {
+                float r0 = regrets[off + h];
+                float rp0 = r0 > 0.0f ? r0 : 0.0f;
+                float r1 = regrets[off + reg_stride + h];
+                float rp1 = r1 > 0.0f ? r1 : 0.0f;
+                float denom = 0.0f;
+                denom += rp0;
+                denom += rp1;
+                if (denom > 0.0f) {
+                    sig0 = rp0 / denom;
+                    sig1 = rp1 / denom;
+                } else {
+                    float u = 1.0f / (float)na;
+                    sig0 = u;
+                    sig1 = u;
+                }
+            }
+            float ncfv = 0.0f;
+            ncfv += sig0 * cv0;
+            ncfv += sig1 * cv1;
+            cf_st<CF>(cfv, (size_t)nid * stride + h, ncfv);
+            if (!h_locked) {
+                uint32_t idx0 = off + h;
+                uint32_t idx1 = off + reg_stride + h;
+                strategy[idx0] = strategy[idx0] * gamma + sig0;
+                strategy[idx1] = strategy[idx1] * gamma + sig1;
+                float c0 = regrets[idx0];
+                float coef0 = (c0 >= 0.0f) ? alpha : beta;
+                regrets[idx0] = c0 * coef0 + cv0 - ncfv;
+                float c1 = regrets[idx1];
+                float coef1 = (c1 >= 0.0f) ? alpha : beta;
+                regrets[idx1] = c1 * coef1 + cv1 - ncfv;
+            }
+        }
+#if SLAB_GPU_UP_NA3_FASTPATH == 1
+        else if (na == 3) {
+            uint32_t off = nd.strat_offset;
+            float cv0 = cf_ld<CF>(cfv, (size_t)cs * stride + h);
+            float cv1 = cf_ld<CF>(cfv, (size_t)(cs + 1) * stride + h);
+            float cv2 = cf_ld<CF>(cfv, (size_t)(cs + 2) * stride + h);
+            float sig0, sig1, sig2;
+            bool h_locked = locked && locked[(size_t)off + h] >= 0.0f;
+            if (h_locked) {
+                sig0 = locked[(size_t)off + h];
+                sig1 = locked[(size_t)off + reg_stride + h];
+                sig2 = locked[(size_t)off + 2 * reg_stride + h];
+            } else {
+                float r0 = regrets[off + h];
+                float rp0 = r0 > 0.0f ? r0 : 0.0f;
+                float r1 = regrets[off + reg_stride + h];
+                float rp1 = r1 > 0.0f ? r1 : 0.0f;
+                float r2 = regrets[off + 2 * reg_stride + h];
+                float rp2 = r2 > 0.0f ? r2 : 0.0f;
+                float denom = 0.0f;
+                denom += rp0;
+                denom += rp1;
+                denom += rp2;
+                if (denom > 0.0f) {
+                    sig0 = rp0 / denom;
+                    sig1 = rp1 / denom;
+                    sig2 = rp2 / denom;
+                } else {
+                    float u = 1.0f / (float)na;
+                    sig0 = u;
+                    sig1 = u;
+                    sig2 = u;
+                }
+            }
+            float ncfv = 0.0f;
+            ncfv += sig0 * cv0;
+            ncfv += sig1 * cv1;
+            ncfv += sig2 * cv2;
+            cf_st<CF>(cfv, (size_t)nid * stride + h, ncfv);
+            if (!h_locked) {
+                uint32_t idx0 = off + h;
+                uint32_t idx1 = off + reg_stride + h;
+                uint32_t idx2 = off + 2 * reg_stride + h;
+                strategy[idx0] = strategy[idx0] * gamma + sig0;
+                strategy[idx1] = strategy[idx1] * gamma + sig1;
+                strategy[idx2] = strategy[idx2] * gamma + sig2;
+                float c0 = regrets[idx0];
+                float coef0 = (c0 >= 0.0f) ? alpha : beta;
+                regrets[idx0] = c0 * coef0 + cv0 - ncfv;
+                float c1 = regrets[idx1];
+                float coef1 = (c1 >= 0.0f) ? alpha : beta;
+                regrets[idx1] = c1 * coef1 + cv1 - ncfv;
+                float c2 = regrets[idx2];
+                float coef2 = (c2 >= 0.0f) ? alpha : beta;
+                regrets[idx2] = c2 * coef2 + cv2 - ncfv;
+            }
+        }
+#endif
+        else {
+#endif
         uint32_t off = nd.strat_offset;
         float cv[RCFR_MAXA];
         for (uint32_t a = 0; a < na; a++) cv[a] = cf_ld<CF>(cfv, (size_t)(cs + a) * stride + h);
@@ -1411,6 +2181,9 @@ __device__ inline void rcfr_up_node(
             for (uint32_t a = 0; a < na; a++) { uint32_t idx = off + a * reg_stride + h; strategy[idx] = strategy[idx] * gamma + sig[a]; }
             for (uint32_t a = 0; a < na; a++) { uint32_t idx = off + a * reg_stride + h; float c = regrets[idx]; float coef = (c >= 0.0f) ? alpha : beta; regrets[idx] = c * coef + cv[a] - ncfv; }
         }
+#if SLAB_GPU_UP_NA2_FASTPATH == 1
+        }
+#endif
     } else {
         float s = 0.0f; for (uint32_t a = 0; a < na; a++) s += cf_ld<CF>(cfv, (size_t)(cs + a) * stride + h); cf_st<CF>(cfv, (size_t)nid * stride + h, s);
     }
@@ -1450,7 +2223,7 @@ __global__ void rcfr_terminal(
     // per-launch = 決定性參照路徑;bunching 僅 wave 支援 → bunch_disabled()(H 引數不被 dense 分支讀)。
     rcfr_terminal_block(term_ids[blockIdx.x], pass_player,
         nodes, cfreach, cfv, stride, tt, same_hand_hero, starting_pot, num_combinations, &s_sum, s_minus, nullptr, GpuShowdownScratch{},
-        bunch_disabled(), 0u, 0u);
+        bunch_disabled(), 0u, 0u, false RCFR_GLOBAL_PROFILE_NULL_ARG);
 }
 
 __global__ void rcfr_upsweep(
@@ -1564,7 +2337,7 @@ __global__ void rcfr_persistent(
             // B2:單 block 逐終端 block-cooperative O(N) fold + thread-0 序列 showdown(sd=nullptr,決定性)。
             for (uint32_t ti = 0; ti < num_terminal; ti++)
                 rcfr_terminal_block(term_ids[ti], player, nodes, cfreach, cfv, stride, tt, same_hand_hero, starting_pot, num_combinations, &s_sum, s_minus, nullptr, GpuShowdownScratch{},
-                    bunch_disabled(), 0u, 0u);  // 單-block 持久 = 決定性參照;bunching 僅 wave
+                    bunch_disabled(), 0u, 0u, false RCFR_GLOBAL_PROFILE_NULL_ARG);  // 單-block 持久 = 決定性參照;bunching 僅 wave
             __syncthreads();
             for (uint32_t h = tid; h < H_hero; h += bd)
                 rcfr_upsweep_hand(h, nodes, topo, num_nodes, player, cfv, stride, regrets, strategy, locked, H_hero, alpha, beta, gamma, iso);
@@ -1615,7 +2388,7 @@ namespace cg = cooperative_groups;
 //   二分 的序列化成本)→ 移除(無益、略慢)。終端優化須走演算法面(減 atomic/divergence),非更多並行。
 template <typename CF>   // 寬範圍 Part 3:cfreach/cfv 儲存式(CF ∈ {float,__half};fp16 opt-in toggle)。
                          //   CF=float 特化 = 位元等同今碼(cf_ld/cf_st 為 p[i]/p[i]=v);__half 特化由 run_wave_impl 依 fp16_scratch 選。
-__global__ void rcfr_persistent_wave(
+__global__ void RCFR_PERSISTENT_WAVE_LAUNCH_BOUNDS rcfr_persistent_wave(
     const GpuNode* nodes, const uint32_t* topo, uint32_t num_nodes,
     const uint32_t* level_start, uint32_t num_levels, uint32_t root_index,
     const uint32_t* term_ids, uint32_t num_terminal,
@@ -1628,22 +2401,45 @@ __global__ void rcfr_persistent_wave(
     const float* discount, uint32_t n_iters,
     uint32_t batch, uint32_t spot_strat, uint32_t spot_scratch,
     double* sd_pref, double* sd_cardCfr, uint16_t* sd_str, uint16_t* sd_cardStr, uint32_t sd_cap,
-    uint32_t phases)   // P4-B1 診斷:bit0=down / bit1=terminal / bit2=up 的**工作**遮罩(grid.sync 永遠保留)→ 量各相耗時。正常解 = 7。
+    uint32_t phases RCFR_GLOBAL_PROFILE_PARAM RCFR_PHASE_PROFILE_PARAM)   // P4-B1 診斷:bit0=down / bit1=terminal / bit2=up 的**工作**遮罩(grid.sync 永遠保留)→ 量各相耗時。正常解 = 7。
                        // D:bit3(value 8)= 驗證用「停用 K-block」(bunching 走 per-terminal dense)→ gate 逐位元比對 K-block on/off。
 {
     cg::grid_group grid = cg::this_grid();
+#if SLAB_GPU_DYNAMIC_SHARED_SHOWDOWN == 1
+    extern __shared__ __align__(16) unsigned char showdown_dynamic_shared[];
+#endif
     uint32_t gtid = blockIdx.x * blockDim.x + threadIdx.x;
     uint32_t gstride = gridDim.x * blockDim.x;
     size_t cfv_total = (size_t)num_nodes * stride;
     __shared__ double s_sum;       // B2:終端相 fold 的 block-cooperative smem(per-block 重用)
     __shared__ double s_minus[52];
     __shared__ ShowdownSmem sd;    // B2:終端相 showdown 平行版 smem(~8KB;per-block 重用)
+#if SLAB_GPU_PROFILE_GLOBAL_SHOWDOWN == 1
+    __shared__ SlabGlobalShowdownBlockTiming global_showdown_local;
+    if (global_showdown_profile) {
+        if (threadIdx.x == 0) global_showdown_local = SlabGlobalShowdownBlockTiming{};
+        __syncthreads();
+    }
+#endif
+#if SLAB_GPU_PROFILE_WAVE_PHASES == 1
+    __shared__ SlabWavePhaseBlockTiming wave_phase_local;
+    if (wave_phase_profile && threadIdx.x == 0) wave_phase_local = SlabWavePhaseBlockTiming{};
+#endif
     // B2-大sol:M>RCFR_MAX_SD 的寬範圍 showdown 用 global scratch(per-block 一片;此 block 的偏移)。
     GpuShowdownScratch g_sd;
     g_sd.pref    = sd_pref    ? sd_pref    + (size_t)blockIdx.x * sd_cap     : nullptr;
     g_sd.cardCfr = sd_cardCfr ? sd_cardCfr + (size_t)blockIdx.x * 2 * sd_cap : nullptr;
     g_sd.str     = sd_str     ? sd_str     + (size_t)blockIdx.x * sd_cap     : nullptr;
     g_sd.cardStr = sd_cardStr ? sd_cardStr + (size_t)blockIdx.x * 2 * sd_cap : nullptr;
+#if SLAB_GPU_DYNAMIC_SHARED_SHOWDOWN == 1
+    if (sd_cap > 256u) {
+        double* base = reinterpret_cast<double*>(showdown_dynamic_shared);
+        g_sd.pref = base;
+        g_sd.cardCfr = base + sd_cap;
+        g_sd.str = nullptr;
+        g_sd.cardStr = nullptr;
+    }
+#endif
 
     for (uint32_t it = 0; it < n_iters; it++) {
         float alpha = discount[it * 3 + 0], beta = discount[it * 3 + 1], gamma = discount[it * 3 + 2];
@@ -1652,6 +2448,10 @@ __global__ void rcfr_persistent_wave(
             uint32_t H_opp  = (opp == 0) ? h0 : h1;
             uint32_t H_hero = (player == 0) ? h0 : h1;
             const float* iw_opp = (opp == 0) ? iw0 : iw1;
+#if SLAB_GPU_PROFILE_WAVE_PHASES == 1
+            uint64_t total_start = 0;
+            if (wave_phase_profile && threadIdx.x == 0) total_start = clock64();
+#endif
 
             // root cfreach init(每 spot 各自 root 行)
             for (size_t idx = gtid; idx < (size_t)batch * H_opp; idx += gstride) {
@@ -1661,6 +2461,10 @@ __global__ void rcfr_persistent_wave(
             grid.sync();
 
             // down-sweep:層 0..num_levels-1(每層 × B spot;終端節點 no-op)
+#if SLAB_GPU_PROFILE_WAVE_PHASES == 1
+            uint64_t down_start = 0;
+            if (wave_phase_profile && threadIdx.x == 0) down_start = clock64();
+#endif
             for (uint32_t lvl = 0; lvl < num_levels; lvl++) {
                 uint32_t l0 = level_start[lvl];
                 uint32_t cnt = (level_start[lvl + 1] - l0) * H_opp;
@@ -1673,10 +2477,20 @@ __global__ void rcfr_persistent_wave(
                 }
                 grid.sync();
             }
+#if SLAB_GPU_PROFILE_WAVE_PHASES == 1
+            if (wave_phase_profile && threadIdx.x == 0) {
+                uint64_t down_end = clock64();
+                wave_phase_local.down_cycles += down_end - down_start;
+            }
+#endif
 
             // zero cfv(全 B× 緩衝;無效 hero 終端手保持 0)
             for (size_t i = gtid; i < (size_t)batch * cfv_total; i += gstride) cf_st<CF>(cfv, i, 0.0f);
             grid.sync();
+#if SLAB_GPU_PROFILE_WAVE_PHASES == 1
+            uint64_t terminal_start = 0;
+            if (wave_phase_profile && threadIdx.x == 0) terminal_start = clock64();
+#endif
 
             // terminal-reduce。**bunching → D register-block**(一 block 一 (b,tile)、同 tile ≤K 終端共用 arena W,
             //   位元等同 per-terminal dense);**非 bunching → 一 block 一 (b,terminal)**(incl-excl,位元同舊路徑、零回歸)。
@@ -1699,13 +2513,27 @@ __global__ void rcfr_persistent_wave(
                         rcfr_terminal_block(term_ids[ti], player, nodes,
                             cfreach + (size_t)b * spot_scratch, cfv + (size_t)b * spot_scratch,
                             stride, tt, same_hand_hero, starting_pot, num_combinations, &s_sum, s_minus, &sd, g_sd,
-                            bt, H_hero, H_opp);   // bt.enabled → 每終端 dense matvec;否則 incl-excl(位元同舊路徑)
+                            bt, H_hero, H_opp,
+#if defined(SLAB_GPU_SHOWDOWN_SERIAL)
+                            true
+#else
+                            false
+#endif
+                            RCFR_GLOBAL_PROFILE_ARG RCFR_GLOBAL_PROFILE_WAVE_LOCAL_ARG);
                     }
                 }
             }
             grid.sync();
 
             // up-sweep:層 num_levels-1..0(每層 × B spot;終端 no-op)
+#if SLAB_GPU_PROFILE_WAVE_PHASES == 1
+            uint64_t up_start = 0;
+            if (wave_phase_profile && threadIdx.x == 0) {
+                uint64_t terminal_end = clock64();
+                wave_phase_local.terminal_cycles += terminal_end - terminal_start;
+                up_start = terminal_end;
+            }
+#endif
             for (int lvl = (int)num_levels - 1; lvl >= 0; lvl--) {
                 uint32_t l0 = level_start[lvl];
                 uint32_t cnt = (level_start[lvl + 1] - l0) * H_hero;
@@ -1716,20 +2544,70 @@ __global__ void rcfr_persistent_wave(
                         cfv + (size_t)b * spot_scratch, stride,
                         regrets + (size_t)b * spot_strat, strategy + (size_t)b * spot_strat,
                         locked, H_hero, alpha, beta, gamma, player, iso);
-                }
-                grid.sync();
             }
+            grid.sync();
+            }
+#if SLAB_GPU_PROFILE_WAVE_PHASES == 1
+            if (wave_phase_profile && threadIdx.x == 0) {
+                uint64_t up_end = clock64();
+                wave_phase_local.up_cycles += up_end - up_start;
+                wave_phase_local.total_cycles += up_end - total_start;
+            }
+#endif
         }
     }
+#if SLAB_GPU_PROFILE_GLOBAL_SHOWDOWN == 1
+    if (threadIdx.x == 0 && global_showdown_profile)
+        global_showdown_profile[blockIdx.x] = global_showdown_local;
+#endif
+#if SLAB_GPU_PROFILE_WAVE_PHASES == 1
+    if (wave_phase_profile && threadIdx.x == 0)
+        wave_phase_profile[blockIdx.x] = wave_phase_local;
+#endif
 }
 
 // P1:多 block grid.sync 持久 kernel 驅動(cudaLaunchCooperativeKernel + 占用率 cap grid)。
 // 回傳 992 = 裝置不支援 cooperative launch(呼叫端 fallback run_persistent/run_iteration);
 //      993 = 裝置查詢失敗;其餘 = cudaError_t。
 // `phases` = down/terminal/up 工作遮罩(正常解 = 7;P4-B1 診斷用 0/1/5 量各相耗時)。
-static int run_wave_impl(SlabRiverState* s, const float* discount, uint32_t n_iters, uint32_t phases)
+static int run_wave_impl(
+    SlabRiverState* s,
+    const float* discount,
+    uint32_t n_iters,
+    uint32_t phases,
+    SlabWaveEventTiming* profile = nullptr)
 {
     if (!s || n_iters == 0) return 997;
+    if (profile) *profile = SlabWaveEventTiming{};
+    bool global_profile_enabled = false;
+    bool phase_profile_enabled = false;
+    auto read_profile_flag = [](const char* name, bool* enabled) -> bool {
+        const char* raw = std::getenv(name);
+        if (!raw) {
+            *enabled = false;
+            return true;
+        }
+        if (raw[0] != '0' && raw[0] != '1') return false;
+        if (raw[1] != '\0') return false;
+        *enabled = raw[0] == '1';
+        return true;
+    };
+    if (!read_profile_flag("SLAB_GPU_PROFILE_GLOBAL_SHOWDOWN", &global_profile_enabled)
+        || !read_profile_flag("SLAB_GPU_PROFILE_WAVE_PHASES", &phase_profile_enabled))
+        return RCFR_CUDA_EVENT_PROFILE_ERROR;
+    if (global_profile_enabled && phase_profile_enabled) return RCFR_CUDA_EVENT_PROFILE_ERROR;
+#if SLAB_GPU_PROFILE_GLOBAL_SHOWDOWN == 0
+    if (profile && global_profile_enabled) return RCFR_CUDA_EVENT_PROFILE_ERROR;
+#endif
+#if SLAB_GPU_PROFILE_WAVE_PHASES == 1
+    if (profile && phase_profile_enabled) {
+        const char* event_mode = std::getenv("SLAB_GPU_CUDA_EVENT_PROFILE_MODE");
+        if (!event_mode || std::strcmp(event_mode, "on") != 0)
+            return RCFR_CUDA_EVENT_PROFILE_ERROR;
+    }
+#else
+    if (profile && phase_profile_enabled) return RCFR_CUDA_EVENT_PROFILE_ERROR;
+#endif
     int dev; cudaDeviceProp prop;
     if (cudaGetDevice(&dev)) return 993;
     if (cudaGetDeviceProperties(&prop, dev)) return 993;
@@ -1739,27 +2617,68 @@ static int run_wave_impl(SlabRiverState* s, const float* discount, uint32_t n_it
     // 寬範圍 Part 3:依 fp16_scratch 選 wave kernel 實例(取址 → 強制實例化兩者)。占用率查詢與 launch 用**同一** kfn
     //   → grid 尺寸與 grid-導出的 global showdown scratch 配置對該實例自洽。CF=float 為預設(位元等同今碼)。
     void* kfn = s->fp16_scratch ? (void*)rcfr_persistent_wave<__half> : (void*)rcfr_persistent_wave<float>;
+    uint32_t sd_cap = s->sd_cap;
+    size_t dynamic_shared_bytes = 0;
+    cudaError_t e = showdown_dynamic_shared_bytes(sd_cap, prop, &dynamic_shared_bytes);
+    if (e) return (int)e;
+    cudaFuncAttributes wave_attr{};
+    e = cudaFuncGetAttributes(&wave_attr, kfn);
+    if (e) return 993;
+    const uint32_t static_smem = static_cast<uint32_t>(wave_attr.sharedSizeBytes);
+    uint32_t total_smem = 0;
+    e = showdown_total_shared_bytes(static_smem, dynamic_shared_bytes, prop, &total_smem);
+    if (e) return (int)e;
     int max_bpsm = 0;
-    if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&max_bpsm, kfn, block, 0)) return 993;
+    if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+            &max_bpsm, kfn, block, dynamic_shared_bytes)) return 993;
     int grid = max_bpsm * prop.multiProcessorCount;
     if (grid < 1) grid = 1;
 
-    cudaError_t e;
+    using ProfileClock = std::chrono::steady_clock;
+    ProfileClock::time_point prep_start;
+    if (profile) prep_start = ProfileClock::now();
     float* d_disc = nullptr;
-    e = cudaMalloc(&d_disc, sizeof(float) * 3 * n_iters);                                   if (e) return (int)e;
-    e = cudaMemcpy(d_disc, discount, sizeof(float) * 3 * n_iters, cudaMemcpyHostToDevice);  if (e) { cudaFree(d_disc); return (int)e; }
+    double* d_sd_pref = nullptr; double* d_sd_cardCfr = nullptr;
+    uint16_t* d_sd_str = nullptr; uint16_t* d_sd_cardStr = nullptr;
+#if SLAB_GPU_PROFILE_GLOBAL_SHOWDOWN == 1
+    SlabGlobalShowdownBlockTiming* d_global_showdown = nullptr;
+#endif
+#if SLAB_GPU_PROFILE_WAVE_PHASES == 1
+    SlabWavePhaseBlockTiming* d_wave_phase = nullptr;
+#endif
+    bool reuse_workspace = s->reuse_wave_workspace != 0;
+    if (reuse_workspace) {
+        s->workspace_wave_count++;
+        bool can_reuse = s->d_disc && s->d_disc_cap_iters >= n_iters
+            && (s->sd_cap <= RCFR_MAX_SD || (s->d_sd_pref && s->sd_grid_cap >= (uint32_t)grid));
+        e = ensure_disc_workspace(s, n_iters);
+        if (!e) e = ensure_showdown_workspace(s, (uint32_t)grid);
+        if (e) return (int)e;
+        if (can_reuse) s->workspace_reuse_count++;
+        d_disc = s->d_disc;
+        d_sd_pref = s->d_sd_pref; d_sd_cardCfr = s->d_sd_cardCfr;
+        d_sd_str = s->d_sd_str; d_sd_cardStr = s->d_sd_cardStr;
+        e = cudaMemcpy(d_disc, discount, sizeof(float) * 3 * n_iters, cudaMemcpyHostToDevice);
+        if (e) return (int)e;
+    } else {
+        e = cudaMalloc(&d_disc, sizeof(float) * 3 * n_iters);                                   if (e) return (int)e;
+        e = cudaMemcpy(d_disc, discount, sizeof(float) * 3 * n_iters, cudaMemcpyHostToDevice);  if (e) { cudaFree(d_disc); return (int)e; }
+    }
 
     // B2-大sol:M>RCFR_MAX_SD 的板才需 global showdown scratch(per-block × cap)。窄/中範圍(max_M≤256)
     //   全走 smem 快路 → 不配(指標 nullptr,kernel 內 guard)。每片大小依本次 launch 的 grid 決定。
-    uint32_t sd_cap = s->sd_cap;
-    double*   d_sd_pref = nullptr; double*   d_sd_cardCfr = nullptr;
-    uint16_t* d_sd_str  = nullptr; uint16_t* d_sd_cardStr = nullptr;
-    if (sd_cap > RCFR_MAX_SD) {
+    if (!reuse_workspace && sd_cap > RCFR_MAX_SD) {
         size_t nblk = (size_t)grid;
         e = cudaMalloc(&d_sd_pref,    sizeof(double)   * nblk * sd_cap);     if (e) { cudaFree(d_disc); return (int)e; }
         e = cudaMalloc(&d_sd_cardCfr, sizeof(double)   * nblk * 2 * sd_cap); if (e) { cudaFree(d_disc); cudaFree(d_sd_pref); return (int)e; }
+#if SLAB_GPU_STATIC_CARD_BUCKETS == 0
         e = cudaMalloc(&d_sd_str,     sizeof(uint16_t) * nblk * sd_cap);     if (e) { cudaFree(d_disc); cudaFree(d_sd_pref); cudaFree(d_sd_cardCfr); return (int)e; }
         e = cudaMalloc(&d_sd_cardStr, sizeof(uint16_t) * nblk * 2 * sd_cap); if (e) { cudaFree(d_disc); cudaFree(d_sd_pref); cudaFree(d_sd_cardCfr); cudaFree(d_sd_str); return (int)e; }
+#endif
+    }
+    if (profile) {
+        profile->alloc_h2d_host_ms =
+            std::chrono::duration<double, std::milli>(ProfileClock::now() - prep_start).count();
     }
 
     uint32_t stride = s->max_h;
@@ -1769,6 +2688,104 @@ static int run_wave_impl(SlabRiverState* s, const float* discount, uint32_t n_it
     GpuTermTables tt = make_term_tables(s);  // by-value 傳入 → args 指向本地 tt
     GpuIsoTables iso = make_iso_tables(s);   // 同上(up-sweep chance gather 用)
     GpuBunchTables bt = make_bunch_tables(s); // M2:bunching dense 終端(enabled=0 → 走 incl-excl)
+    auto cleanup_temporary = [&]() {
+        if (!reuse_workspace) {
+            cudaFree(d_disc);
+            cudaFree(d_sd_pref); cudaFree(d_sd_cardCfr);
+#if SLAB_GPU_STATIC_CARD_BUCKETS == 0
+            cudaFree(d_sd_str); cudaFree(d_sd_cardStr);
+#endif
+        }
+#if SLAB_GPU_PROFILE_GLOBAL_SHOWDOWN == 1
+        if (d_global_showdown) {
+            cudaFree(d_global_showdown);
+            d_global_showdown = nullptr;
+        }
+#endif
+#if SLAB_GPU_PROFILE_WAVE_PHASES == 1
+        if (d_wave_phase) {
+            cudaFree(d_wave_phase);
+            d_wave_phase = nullptr;
+        }
+#endif
+    };
+    cudaEvent_t event_start = nullptr;
+    cudaEvent_t event_end = nullptr;
+    auto cleanup_profile = [&]() {
+        cudaDeviceSynchronize();
+        if (event_start) cudaEventDestroy(event_start);
+        if (event_end) cudaEventDestroy(event_end);
+        cleanup_temporary();
+    };
+    if (profile) {
+#if SLAB_GPU_PROFILE_GLOBAL_SHOWDOWN == 1
+        if (global_profile_enabled) {
+            e = cudaMalloc(&d_global_showdown, sizeof(SlabGlobalShowdownBlockTiming) * static_cast<size_t>(grid));
+            if (e) { cleanup_temporary(); return RCFR_CUDA_EVENT_PROFILE_ERROR; }
+            e = cudaMemset(d_global_showdown, 0, sizeof(SlabGlobalShowdownBlockTiming) * static_cast<size_t>(grid));
+            if (e) { cleanup_temporary(); return RCFR_CUDA_EVENT_PROFILE_ERROR; }
+        }
+#endif
+#if SLAB_GPU_PROFILE_WAVE_PHASES == 1
+        if (phase_profile_enabled) {
+            e = cudaMalloc(&d_wave_phase, sizeof(SlabWavePhaseBlockTiming) * static_cast<size_t>(grid));
+            if (e) { cleanup_temporary(); return RCFR_CUDA_EVENT_PROFILE_ERROR; }
+            e = cudaMemset(d_wave_phase, 0, sizeof(SlabWavePhaseBlockTiming) * static_cast<size_t>(grid));
+            if (e) { cleanup_temporary(); return RCFR_CUDA_EVENT_PROFILE_ERROR; }
+        }
+#endif
+        const uint32_t thread_limit = static_cast<uint32_t>(prop.maxThreadsPerMultiProcessor / block);
+        const uint32_t register_limit = wave_attr.numRegs > 0
+            ? static_cast<uint32_t>(prop.regsPerMultiprocessor / (wave_attr.numRegs * block))
+            : thread_limit;
+        const uint32_t shared_limit = total_smem > 0
+            ? static_cast<uint32_t>(prop.sharedMemPerMultiprocessor / total_smem)
+            : thread_limit;
+        const uint32_t min_limit = std::min(thread_limit, std::min(register_limit, shared_limit));
+        profile->grid_x = static_cast<uint32_t>(grid);
+        profile->block_x = static_cast<uint32_t>(block);
+        profile->dynamic_shared_bytes = static_cast<uint32_t>(dynamic_shared_bytes);
+        profile->static_shared_bytes = static_smem;
+        profile->total_shared_bytes = total_smem;
+        profile->registers_per_thread = static_cast<uint32_t>(wave_attr.numRegs);
+        profile->max_threads_per_block = static_cast<uint32_t>(wave_attr.maxThreadsPerBlock);
+        profile->active_blocks_per_sm = static_cast<uint32_t>(max_bpsm);
+        profile->thread_block_limit = thread_limit;
+        profile->register_block_limit = register_limit;
+        profile->shared_block_limit = shared_limit;
+        profile->limiter_mask = (min_limit == thread_limit ? 1u : 0u)
+            | (min_limit == register_limit ? 2u : 0u)
+            | (min_limit == shared_limit ? 4u : 0u);
+        profile->theoretical_occupancy_pct = prop.maxThreadsPerMultiProcessor > 0
+            ? 100.0f * static_cast<float>(max_bpsm * block) / static_cast<float>(prop.maxThreadsPerMultiProcessor)
+            : 0.0f;
+        profile->sd_cap = sd_cap;
+        profile->launch_count = 1;
+        profile->showdown_global_scratch = sd_cap > RCFR_MAX_SD ? 1 : 0;
+#if SLAB_GPU_PROFILE_GLOBAL_SHOWDOWN == 1
+        profile->global_showdown_profile_enabled = global_profile_enabled ? 1 : 0;
+        profile->global_showdown_buffer_blocks = global_profile_enabled ? static_cast<uint32_t>(grid) : 0;
+#endif
+#if SLAB_GPU_PROFILE_WAVE_PHASES == 1
+        profile->phase_profile_enabled = phase_profile_enabled ? 1 : 0;
+        profile->phase_buffer_blocks = phase_profile_enabled ? static_cast<uint32_t>(grid) : 0;
+#endif
+        e = cudaEventCreate(&event_start);
+        if (e) {
+            cleanup_temporary();
+            return RCFR_CUDA_EVENT_PROFILE_ERROR;
+        }
+        e = cudaEventCreate(&event_end);
+        if (e) {
+            cleanup_profile();
+            return RCFR_CUDA_EVENT_PROFILE_ERROR;
+        }
+        e = cudaEventRecord(event_start, 0);
+        if (e) {
+            cleanup_profile();
+            return RCFR_CUDA_EVENT_PROFILE_ERROR;
+        }
+    }
     void* args[] = {
         (void*)&s->d_nodes, (void*)&s->d_topo, (void*)&s->num_nodes,
         (void*)&s->d_level_start, (void*)&s->num_levels, (void*)&s->root_index,
@@ -1783,17 +2800,119 @@ static int run_wave_impl(SlabRiverState* s, const float* discount, uint32_t n_it
         (void*)&batch, (void*)&spot_strat, (void*)&spot_scratch,
         (void*)&d_sd_pref, (void*)&d_sd_cardCfr, (void*)&d_sd_str, (void*)&d_sd_cardStr, (void*)&sd_cap,
         (void*)&phases
+#if SLAB_GPU_PROFILE_GLOBAL_SHOWDOWN == 1
+        , (void*)&d_global_showdown
+#endif
+#if SLAB_GPU_PROFILE_WAVE_PHASES == 1
+        RCFR_PHASE_PROFILE_ARG
+#endif
     };
-    e = cudaLaunchCooperativeKernel(kfn, dim3(grid), dim3(block), args, 0, 0);
-    if (!e) e = cudaDeviceSynchronize();
-    cudaFree(d_disc);
-    cudaFree(d_sd_pref); cudaFree(d_sd_cardCfr); cudaFree(d_sd_str); cudaFree(d_sd_cardStr);
+    e = cudaLaunchCooperativeKernel(
+        kfn, dim3(grid), dim3(block), args, dynamic_shared_bytes, 0);
+    if (e) {
+        if (profile) cleanup_profile(); else cleanup_temporary();
+        return (int)e;
+    }
+    if (profile) {
+        e = cudaEventRecord(event_end, 0);
+        if (e) { cleanup_profile(); return RCFR_CUDA_EVENT_PROFILE_ERROR; }
+        e = cudaEventSynchronize(event_end);
+        if (e) { cleanup_profile(); return RCFR_CUDA_EVENT_PROFILE_ERROR; }
+        e = cudaEventElapsedTime(&profile->kernel_event_ms, event_start, event_end);
+        if (e) { cleanup_profile(); return RCFR_CUDA_EVENT_PROFILE_ERROR; }
+#if SLAB_GPU_PROFILE_GLOBAL_SHOWDOWN == 1
+        if (global_profile_enabled) {
+            std::vector<SlabGlobalShowdownBlockTiming> host(static_cast<size_t>(grid));
+            e = cudaMemcpy(host.data(), d_global_showdown,
+                sizeof(SlabGlobalShowdownBlockTiming) * host.size(), cudaMemcpyDeviceToHost);
+            if (e) { cleanup_profile(); return RCFR_CUDA_EVENT_PROFILE_ERROR; }
+            uint64_t global_cycles = 0, total_cycles = 0, call_count = 0;
+            uint32_t block_count = 0;
+            for (const auto& row : host) {
+                if (row.call_count == 0) continue;
+                global_cycles = std::max(global_cycles, row.last_end - row.first_start);
+                total_cycles += row.total_cycles;
+                call_count += row.call_count;
+                block_count += 1;
+            }
+            profile->global_showdown_cycles = global_cycles;
+            profile->global_showdown_total_cycles = total_cycles;
+            profile->global_showdown_call_count = call_count;
+            profile->global_showdown_block_count = block_count;
+            profile->global_showdown_ratio = global_cycles
+                ? static_cast<float>(static_cast<double>(total_cycles) / static_cast<double>(global_cycles))
+                : 0.0f;
+        }
+#endif
+#if SLAB_GPU_PROFILE_WAVE_PHASES == 1
+        if (phase_profile_enabled) {
+            std::vector<SlabWavePhaseBlockTiming> host(static_cast<size_t>(grid));
+            e = cudaMemcpy(host.data(), d_wave_phase,
+                sizeof(SlabWavePhaseBlockTiming) * host.size(), cudaMemcpyDeviceToHost);
+            if (e) { cleanup_profile(); return RCFR_CUDA_EVENT_PROFILE_ERROR; }
+            double mean[4] = {0.0, 0.0, 0.0, 0.0};
+            double min_share[4] = {1.0, 1.0, 1.0, 1.0};
+            double max_share[4] = {0.0, 0.0, 0.0, 0.0};
+            uint32_t block_count = 0;
+            for (const auto& row : host) {
+                uint64_t remaining = row.total_cycles;
+                const uint64_t phases[3] = {
+                    row.down_cycles, row.terminal_cycles, row.up_cycles,
+                };
+                double share[4] = {};
+                if (remaining == 0) { cleanup_profile(); return RCFR_CUDA_EVENT_PROFILE_ERROR; }
+                for (int i = 0; i < 3; ++i) {
+                    if (phases[i] > remaining) { cleanup_profile(); return RCFR_CUDA_EVENT_PROFILE_ERROR; }
+                    share[i] = static_cast<double>(phases[i]) / static_cast<double>(row.total_cycles);
+                    remaining -= phases[i];
+                }
+                share[3] = static_cast<double>(remaining) / static_cast<double>(row.total_cycles);
+                double closure = share[0] + share[1] + share[2] + share[3];
+                if (!std::isfinite(closure) || std::abs(closure - 1.0) > 1e-6)
+                    { cleanup_profile(); return RCFR_CUDA_EVENT_PROFILE_ERROR; }
+                for (int i = 0; i < 4; ++i) {
+                    mean[i] += share[i];
+                    min_share[i] = std::min(min_share[i], share[i]);
+                    max_share[i] = std::max(max_share[i], share[i]);
+                }
+                block_count += 1;
+            }
+            if (block_count == 0 || block_count != static_cast<uint32_t>(grid))
+                { cleanup_profile(); return RCFR_CUDA_EVENT_PROFILE_ERROR; }
+            for (int i = 0; i < 4; ++i) {
+                mean[i] /= static_cast<double>(block_count);
+                if (!std::isfinite(mean[i]) || !std::isfinite(min_share[i]) || !std::isfinite(max_share[i])
+                    || min_share[i] > mean[i] || mean[i] > max_share[i])
+                    { cleanup_profile(); return RCFR_CUDA_EVENT_PROFILE_ERROR; }
+                profile->phase_mean_share[i] = static_cast<float>(mean[i]);
+                profile->phase_min_share[i] = static_cast<float>(min_share[i]);
+                profile->phase_max_share[i] = static_cast<float>(max_share[i]);
+            }
+            profile->phase_block_count = block_count;
+            profile->phase_buffer_blocks = static_cast<uint32_t>(grid);
+        }
+#endif
+    }
+    e = cudaDeviceSynchronize();
+    if (event_start) cudaEventDestroy(event_start);
+    if (event_end) cudaEventDestroy(event_end);
+    cleanup_temporary();
     return (int)e;
 }
 
 extern "C" int slab_river_run_persistent_wave(SlabRiverState* s, const float* discount, uint32_t n_iters)
 {
     return run_wave_impl(s, discount, n_iters, 7u);  // 全相(正常解)
+}
+
+extern "C" int slab_river_run_persistent_wave_profiled(
+    SlabRiverState* s,
+    const float* discount,
+    uint32_t n_iters,
+    SlabWaveEventTiming* out)
+{
+    if (!out) return RCFR_CUDA_EVENT_PROFILE_ERROR;
+    return run_wave_impl(s, discount, n_iters, 7u, out);
 }
 
 // 節點鎖定(study UI lock/re-solve):上傳鎖定策略表(strategy 同佈局,len 須 = strat_total_len;
@@ -2077,18 +3196,47 @@ done:
 
 // 解庫優化診斷:量 rcfr_persistent_wave 的占用率(blocks/SM)+ smem/暫存器限制 →
 //   判終端相是 latency/占用-bound(低占用、有 headroom)還是 compute-saturated。block=256。
-extern "C" int slab_river_wave_occupancy(int* out_bpsm, int* out_smem_bytes, int* out_regs, int* out_sm_count)
+extern "C" int slab_river_wave_occupancy(
+    uint32_t sd_cap,
+    int* out_bpsm, int* out_static_smem_bytes, int* out_regs, int* out_sm_count,
+    int* out_dynamic_smem_bytes, int* out_total_smem_bytes, int* out_grid_x,
+    int* out_shared_block_limit, int* out_limiter_mask)
 {
     int dev; cudaDeviceProp prop;
     if (cudaGetDevice(&dev)) return 993;
     if (cudaGetDeviceProperties(&prop, dev)) return 993;
     int block = 256, bpsm = 0;  // 診斷查 f32 實例(與歷史數字可比;Part 3 fp16 為 opt-in,不改此診斷基準)
-    if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&bpsm, (void*)rcfr_persistent_wave<float>, block, 0)) return 993;
     cudaFuncAttributes attr;
     if (cudaFuncGetAttributes(&attr, (void*)rcfr_persistent_wave<float>)) return 993;
+    size_t dynamic_bytes = 0;
+    cudaError_t e = showdown_dynamic_shared_bytes(sd_cap, prop, &dynamic_bytes);
+    if (e) return (int)e;
+    uint32_t total_bytes = 0;
+    e = showdown_total_shared_bytes(
+        static_cast<uint32_t>(attr.sharedSizeBytes), dynamic_bytes, prop, &total_bytes);
+    if (e) return (int)e;
+    if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+            &bpsm, (void*)rcfr_persistent_wave<float>, block, dynamic_bytes)) return 993;
+    const uint32_t thread_limit = static_cast<uint32_t>(prop.maxThreadsPerMultiProcessor / block);
+    const uint32_t register_limit = attr.numRegs > 0
+        ? static_cast<uint32_t>(prop.regsPerMultiprocessor / (attr.numRegs * block))
+        : thread_limit;
+    const uint32_t shared_limit = total_bytes > 0
+        ? static_cast<uint32_t>(prop.sharedMemPerMultiprocessor / total_bytes)
+        : thread_limit;
+    const uint32_t min_limit = std::min(thread_limit, std::min(register_limit, shared_limit));
+    const int grid = std::max(1, bpsm * prop.multiProcessorCount);
     if (out_bpsm) *out_bpsm = bpsm;
-    if (out_smem_bytes) *out_smem_bytes = (int)attr.sharedSizeBytes;
+    if (out_static_smem_bytes) *out_static_smem_bytes = (int)attr.sharedSizeBytes;
     if (out_regs) *out_regs = attr.numRegs;
     if (out_sm_count) *out_sm_count = prop.multiProcessorCount;
+    if (out_dynamic_smem_bytes) *out_dynamic_smem_bytes = (int)dynamic_bytes;
+    if (out_total_smem_bytes) *out_total_smem_bytes = (int)total_bytes;
+    if (out_grid_x) *out_grid_x = grid;
+    if (out_shared_block_limit) *out_shared_block_limit = (int)shared_limit;
+    if (out_limiter_mask) *out_limiter_mask =
+        (min_limit == thread_limit ? 1 : 0)
+        | (min_limit == register_limit ? 2 : 0)
+        | (min_limit == shared_limit ? 4 : 0);
     return 0;
 }

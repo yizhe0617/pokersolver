@@ -1,0 +1,21 @@
+[package]
+name = "slab-gpu-v2"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish = false
+description = "GPU v2 multi-spot compact CFR engine (FP32 compute + BF16 cfreach/cfv, sm_120)"
+
+[dependencies]
+slab-core = { workspace = true }
+slab-cfr = { workspace = true }
+slab-tree = { workspace = true }
+slab-nn = { workspace = true }
+rayon = { workspace = true }
+
+[build-dependencies]
+cc = "1"
+
+[[bin]]
+name = "bench_v2"
+path = "src/bin/bench_v2.rs"

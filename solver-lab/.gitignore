@@ -1,5 +1,6 @@
 # Rust 建置產物 —— 勿提交(大型二進位,違反本 repo「純文字、無大檔」紀律)
 /target/
+/target-gpu/
 **/*.rs.bk
 
 # 注意:Cargo.lock 為文字檔且本 workspace 含執行檔(slab-cli),故「保留」提交。
@@ -25,3 +26,4 @@ preflop_charts/*.png
 # 散落的編譯執行檔 / 除錯符號(非 target/ 下的暫存產物,如手動 rustc 的 test_*.exe;勿提交)
 *.exe
 *.pdb
+*.obj

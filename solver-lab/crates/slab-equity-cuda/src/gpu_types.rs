@@ -94,6 +94,12 @@ pub struct GpuUploadData {
     /// river/showdown 升冪 strength(含哨兵;**CSR by (turn,river) pair index**;off len 1327),每方一份。
     pub term_strength_river: [Vec<GpuStrengthItem>; 2],
     pub term_strength_river_off: [Vec<u32>; 2],
+    /// Stage1 static showdown buckets:per pair 52 card starts + 1 end offset.
+    pub showdown_bucket_off: [Vec<u32>; 2],
+    /// Stage1 static showdown buckets:original segment ranks,each item appears twice.
+    pub showdown_bucket_rank: [Vec<u16>; 2],
+    /// Stage3 static hero bounds: six u16 values per absolute river-strength CSR item.
+    pub hero_bounds: [Vec<u16>; 2],
     /// turn-fold board 有效手 index(CSR by turn card;off len 53;showdown 不在 turn → 無 strength),每方一份。
     pub term_valid_turn: [Vec<u16>; 2],
     pub term_valid_turn_off: [Vec<u32>; 2],

@@ -14,17 +14,24 @@ path = "src/lib.rs"
 name = "slab-nn-export"
 path = "src/main.rs"
 
+[[bin]]
+name = "bench_gpu_v2"
+path = "src/bin/bench_gpu_v2.rs"
+required-features = ["gpu-v2"]
+
 [features]
 # GPU 解算後端(opt-in;**預設 off → bare `cargo build` 不碰 CUDA,守隔離鐵律**)。
 # 啟用後 `solve_for_export` 改走 slab-cfr 的 `solve_gpu_blob`+`load_strategy_blob`
 # (需 CUDA toolkit + nvcc 建 slab-equity-cuda);用於大規模訓練集生成。
 gpu = ["slab-cfr/gpu"]
+gpu-v2 = ["dep:slab-gpu-v2"]
 
 [dependencies]
 slab-core = { workspace = true }
 slab-cfr = { workspace = true }
 slab-nn = { workspace = true }
 slab-tree = { workspace = true }
+slab-gpu-v2 = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 rayon = { workspace = true } # 跨 spot 平行生成(embarrassingly parallel;river solve 內部不平行 → 外層乾淨 ~N核×)

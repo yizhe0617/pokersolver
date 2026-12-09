@@ -121,7 +121,11 @@ fn normalized_strategy(strategy: &[f32], num_actions: usize) -> Vec<f32> {
         let base = a * row_size;
         for h in 0..row_size {
             let d = denom[h];
-            out[base + h] = if d > 0.0 { strategy[base + h] / d } else { default };
+            out[base + h] = if d > 0.0 {
+                strategy[base + h] / d
+            } else {
+                default
+            };
         }
     }
     out
@@ -164,7 +168,12 @@ pub(crate) fn tree_depth(arena: &[SlabNode], idx: usize) -> usize {
 
 /// regret-matching 寫入重用 buffer(語義同 [`regret_matching`],輸出位元一致)。
 /// pub(crate):tier-b `ddls_recursive` 共用(僅可見性;邏輯零變動 → oracle 逐位元不變)。
-pub(crate) fn regret_matching_into(out: &mut Vec<f32>, denom: &mut Vec<f32>, regret: &[f32], num_actions: usize) {
+pub(crate) fn regret_matching_into(
+    out: &mut Vec<f32>,
+    denom: &mut Vec<f32>,
+    regret: &[f32],
+    num_actions: usize,
+) {
     out.clear();
     out.extend(regret.iter().map(|&r| if r > 0.0 { r } else { 0.0 }));
     let row_size = regret.len() / num_actions;
@@ -181,7 +190,11 @@ pub(crate) fn regret_matching_into(out: &mut Vec<f32>, denom: &mut Vec<f32>, reg
         let base = a * row_size;
         for h in 0..row_size {
             let dd = denom[h];
-            out[base + h] = if dd > 0.0 { out[base + h] / dd } else { default };
+            out[base + h] = if dd > 0.0 {
+                out[base + h] / dd
+            } else {
+                default
+            };
         }
     }
 }
@@ -213,7 +226,11 @@ pub(crate) fn regret_matching_compressed_into(
         let base = a * row_size;
         for h in 0..row_size {
             let dd = denom[h];
-            out[base + h] = if dd > 0.0 { out[base + h] / dd } else { default };
+            out[base + h] = if dd > 0.0 {
+                out[base + h] / dd
+            } else {
+                default
+            };
         }
     }
 }
@@ -241,7 +258,11 @@ fn normalized_strategy_into(
         let base = a * row_size;
         for h in 0..row_size {
             let dd = denom[h];
-            out[base + h] = if dd > 0.0 { strategy[base + h] / dd } else { default };
+            out[base + h] = if dd > 0.0 {
+                strategy[base + h] / dd
+            } else {
+                default
+            };
         }
     }
 }
@@ -270,7 +291,11 @@ fn normalized_strategy_compressed_into(
         let base = a * row_size;
         for h in 0..row_size {
             let dd = denom[h];
-            out[base + h] = if dd > 0.0 { strategy[base + h] as f32 / dd } else { default };
+            out[base + h] = if dd > 0.0 {
+                strategy[base + h] as f32 / dd
+            } else {
+                default
+            };
         }
     }
 }
@@ -414,7 +439,11 @@ pub(crate) fn evaluate_terminal(
             d.valid_indices_flop
         };
         let folded_player = (node.player & PLAYER_MASK) as usize;
-        let payoff = if folded_player != player { amount_win } else { amount_lose };
+        let payoff = if folded_player != player {
+            amount_win
+        } else {
+            amount_lose
+        };
         slab_equity::terminal_fold(
             result,
             payoff,
@@ -461,11 +490,17 @@ fn evaluate_terminal_bunching(
 
     let opponent_len = d.private_cards[player ^ 1].len();
     let arena = d.bunching_arena.expect("bunching 啟用但 arena 為 None");
-    let num_river = d.bunching_num_river.expect("bunching 啟用但 num_river 為 None");
+    let num_river = d
+        .bunching_num_river
+        .expect("bunching 啟用但 num_river 為 None");
 
     if node.player & PLAYER_FOLD_FLAG == PLAYER_FOLD_FLAG {
         let folded_player = (node.player & PLAYER_MASK) as usize;
-        let payoff = if folded_player != player { amount_win } else { amount_lose };
+        let payoff = if folded_player != player {
+            amount_win
+        } else {
+            amount_lose
+        };
         // 📌 evaluation.rs:279-285:river-fold → num_river;turn-fold → num_turn;flop-fold → num_flop。
         let indices = if let Some(river) = node.river {
             let turn = node.turn.expect("river 已發 → turn 必已發");
@@ -483,7 +518,9 @@ fn evaluate_terminal_bunching(
         let river = node.river.expect("bunching showdown 必在 river");
         let turn = node.turn.expect("river 已發 → turn 必已發");
         let pair_idx = card_pair_idx(turn.index(), river.index());
-        let strength = d.bunching_strength.expect("bunching 啟用但 strength 為 None");
+        let strength = d
+            .bunching_strength
+            .expect("bunching 啟用但 strength 為 None");
         slab_equity::evaluate_showdown_bunching(
             result,
             amount_win,
@@ -516,10 +553,7 @@ fn apply_swap(slice: &mut [f32], swap_list: &[(u16, u16)]) {
 /// 取此 chance 節點的同構資料:(代表參照 refs、被消去牌 card_list、`[花色]`→swap 表)。
 /// turn-deal(`node.turn=None`)/ river-deal(`Some(t)`,按 turn 花色定址)。📌 base.rs:85-101。
 #[inline]
-fn chance_iso<'a>(
-    node: &SlabNode,
-    d: &'a EvalData,
-) -> (&'a [u8], &'a [u8], &'a [SwapList; 4]) {
+fn chance_iso<'a>(node: &SlabNode, d: &'a EvalData) -> (&'a [u8], &'a [u8], &'a [SwapList; 4]) {
     match node.turn {
         None => (d.iso_ref_turn, d.iso_card_turn, d.iso_swap_turn),
         Some(t) => {
@@ -606,7 +640,16 @@ fn solve_recursive(
 
     // 單動作直接遞迴(📌 solver.rs:153-158)— passthrough 不消耗 frame,傳整個 scratch。
     if num_actions == 1 && !is_chance {
-        solve_recursive(result, arena, children.start, player, cfreach, params, d, scratch);
+        solve_recursive(
+            result,
+            arena,
+            children.start,
+            player,
+            cfreach,
+            params,
+            d,
+            scratch,
+        );
         return;
     }
 
@@ -618,7 +661,11 @@ fn solve_recursive(
 
     if is_chance {
         // 機會節點。📌 solver.rs:166-224。cfreach_updated 寫進 frame.strat(重用)。
-        let cf = ((if arena[node_idx].turn.is_none() { 45 } else { 44 }) - d.bunching_dead) as f32;
+        let cf = ((if arena[node_idx].turn.is_none() {
+            45
+        } else {
+            44
+        }) - d.bunching_dead) as f32;
         frame.strat.clear();
         frame.strat.extend(cfreach.iter().map(|&x| x / cf));
         // M1-X3:chance fanout 平行。各代表子 = 不相交子樹 → 可跨執行緒(arena 共享唯讀拓樸,
@@ -635,10 +682,27 @@ fn solve_recursive(
             .enumerate()
             .for_each(|(a, out)| {
                 let mut local = vec![Scratch::default(); child_depth.max(1)];
-                solve_recursive(out, arena, children_start + a, player, strat, params, d, &mut local);
+                solve_recursive(
+                    out,
+                    arena,
+                    children_start + a,
+                    player,
+                    strat,
+                    params,
+                    d,
+                    &mut local,
+                );
             });
         // 代表子 f64 加總 + 被消去同構牌 swap 還原(📌 solver.rs:198-223)
-        chance_sum_with_iso(result, frame, &arena[node_idx], player, num_hands, num_actions, d);
+        chance_sum_with_iso(
+            result,
+            frame,
+            &arena[node_idx],
+            player,
+            num_hands,
+            num_actions,
+            d,
+        );
         return;
     }
 
@@ -662,8 +726,11 @@ fn solve_recursive(
         // 覆寫 regret-matching;未鎖手(部分鎖定)保留 regret-matching 繼續訓練。
         // `d.locked` 空(預設)→ 此分支恆 false,原路徑逐位元不變。
         let locked = !d.locked.is_empty() && d.locked[node_idx];
-        let lock_mask: Option<&[bool]> =
-            if locked { d.locked_masks.get(&node_idx).map(|v| v.as_slice()) } else { None };
+        let lock_mask: Option<&[bool]> = if locked {
+            d.locked_masks.get(&node_idx).map(|v| v.as_slice())
+        } else {
+            None
+        };
         // 策略 = regret-matching(寫進 frame.strat);壓縮模式讀 i16 regrets_c(scale 抵銷)。
         if d.compression {
             regret_matching_compressed_into(
@@ -693,7 +760,12 @@ fn solve_recursive(
         // frame.cfv 同池子片,LLVM 證不出不重疊 → 自動向量化失敗、退化純量)。沿 hand 維度向量化、
         // mul 後 add(非 FMA)、tail 走純量 → 每個 result[h] 的 a 加總序不變 → **逐位元等價**
         // (simd.rs bit_identity_mac + oracle gate 雙重把關)。非 AVX-512 建置 fallback 純量(行為不變)。
-        crate::simd::node_cfv_mac(&mut result[..num_hands], &frame.strat, &frame.cfv, num_actions);
+        crate::simd::node_cfv_mac(
+            &mut result[..num_hands],
+            &frame.strat,
+            &frame.cfv,
+            num_actions,
+        );
 
         if locked {
             // 鎖定節點:鎖定手凍結(累積儲存恆=鎖定分佈);**未鎖手**(部分鎖定 mask)照常
@@ -733,7 +805,11 @@ fn solve_recursive(
             // (frame.strat 此刻 = 本迭代 σ;decode 用「上一迭代的 scale」)
             let sc = &arena[node_idx].strategy_c;
             // 不變量:壓縮陣列與 frame buffer 等長(allocate_memory 保證);防繞過初始化的靜默越界。
-            debug_assert_eq!(sc.as_slice().len(), frame.strat.len(), "strategy_c 長度須 = frame.strat");
+            debug_assert_eq!(
+                sc.as_slice().len(),
+                frame.strat.len(),
+                "strategy_c 長度須 = frame.strat"
+            );
             let decoder = params.gamma_t * sc.scale() / compress::U16_MAX_F;
             {
                 let cum = sc.as_slice();
@@ -748,7 +824,11 @@ fn solve_recursive(
             // 累積遺憾:frame.cfv += (α|β)·decode(regrets_c)(符號取自儲存 i16,陷阱③);
             // 各動作列 − node CFV;再 encode_signed 回 regrets_c。
             let rc = &arena[node_idx].regrets_c;
-            debug_assert_eq!(rc.as_slice().len(), frame.cfv.len(), "regrets_c 長度須 = frame.cfv");
+            debug_assert_eq!(
+                rc.as_slice().len(),
+                frame.cfv.len(),
+                "regrets_c 長度須 = frame.cfv"
+            );
             let scale = rc.scale();
             let alpha_dec = params.alpha_t * scale / compress::I16_MAX_F;
             let beta_dec = params.beta_t * scale / compress::I16_MAX_F;
@@ -891,7 +971,11 @@ fn best_cfv_recursive(
 
     if is_chance {
         // 機會節點。📌 utility.rs:596-652。cfreach_updated 寫進 frame.strat(重用)。
-        let cf = ((if arena[node_idx].turn.is_none() { 45 } else { 44 }) - d.bunching_dead) as f32;
+        let cf = ((if arena[node_idx].turn.is_none() {
+            45
+        } else {
+            44
+        }) - d.bunching_dead) as f32;
         frame.strat.clear();
         frame.strat.extend(cfreach.iter().map(|&x| x / cf));
         // M1-X3:chance fanout 平行。best_cfv 唯讀 arena(&[SlabNode] Sync)→ 各代表子可跨執行緒並行。
@@ -908,7 +992,15 @@ fn best_cfv_recursive(
                 let mut local = vec![Scratch::default(); child_depth.max(1)];
                 best_cfv_recursive(out, arena, children_start + a, player, strat, d, &mut local);
             });
-        chance_sum_with_iso(result, frame, &arena[node_idx], player, num_hands, num_actions, d);
+        chance_sum_with_iso(
+            result,
+            frame,
+            &arena[node_idx],
+            player,
+            num_hands,
+            num_actions,
+            d,
+        );
     } else if arena[node_idx].player() == player {
         // 英雄節點:遞迴後各 hand 取「最佳動作」的 CFV(📌 utility.rs:653-677,max_slices)
         for a in 0..num_actions {
@@ -1064,7 +1156,16 @@ fn cfvalue_recursive(
     let num_hands = result.len();
 
     if num_actions == 1 && !is_chance {
-        cfvalue_recursive(result, arena, children.start, player, cfreach, d, save, scratch);
+        cfvalue_recursive(
+            result,
+            arena,
+            children.start,
+            player,
+            cfreach,
+            d,
+            save,
+            scratch,
+        );
         // M4-2:單動作節點亦須在 subgame-root 存 IP CFV(對齊 oracle 末端 IP save,不因早返略過)。
         save_cfvalues_ip(arena, node_idx, player, result, save, d.compression);
         return;
@@ -1076,7 +1177,11 @@ fn cfvalue_recursive(
     frame.cfv.resize(num_actions * num_hands, 0.0);
 
     if is_chance {
-        let cf = ((if arena[node_idx].turn.is_none() { 45 } else { 44 }) - d.bunching_dead) as f32;
+        let cf = ((if arena[node_idx].turn.is_none() {
+            45
+        } else {
+            44
+        }) - d.bunching_dead) as f32;
         frame.strat.clear();
         frame.strat.extend(cfreach.iter().map(|&x| x / cf));
         // M1-X3:chance fanout 平行(同 solve_recursive;save 時各子樹節點 cfvalues 寫入不相交)。
@@ -1091,9 +1196,26 @@ fn cfvalue_recursive(
             .enumerate()
             .for_each(|(a, out)| {
                 let mut local = vec![Scratch::default(); child_depth.max(1)];
-                cfvalue_recursive(out, arena, children_start + a, player, strat, d, save, &mut local);
+                cfvalue_recursive(
+                    out,
+                    arena,
+                    children_start + a,
+                    player,
+                    strat,
+                    d,
+                    save,
+                    &mut local,
+                );
             });
-        chance_sum_with_iso(result, frame, &arena[node_idx], player, num_hands, num_actions, d);
+        chance_sum_with_iso(
+            result,
+            frame,
+            &arena[node_idx],
+            player,
+            num_hands,
+            num_actions,
+            d,
+        );
         // M4-4:chance 節點存 storage player 的節點級逐手 CFV(供 interpreter expected_values 在 chance 節點查)。
         // 📌 oracle utility.rs:442-450。slab 用 node.cfvalues / cfvalues_c(chance 已於 allocate 配 storage-player 手數)。
         if save && arena[node_idx].cfvalue_storage_player() == Some(player) {
@@ -1139,7 +1261,10 @@ fn cfvalue_recursive(
             let base = a * num_hands;
             let strat = &frame.strat[base..base + num_hands];
             let cfv = &frame.cfv[base..base + num_hands];
-            res.iter_mut().zip(strat).zip(cfv).for_each(|((r, &s), &c)| *r += s * c);
+            res.iter_mut()
+                .zip(strat)
+                .zip(cfv)
+                .for_each(|((r, &s), &c)| *r += s * c);
         }
         // 存各動作 CFV(M4 查詢;僅在 allocate 過 cfvalues 時)。📌 utility.rs:489-497
         // 陷阱⑦:cfvalues 是 finalize-only(此處 save=true 僅 finalize 呼叫),非逐迭代。
@@ -1224,6 +1349,16 @@ impl crate::game::SlabGame {
     /// 跑一次 DCFR+ 迭代(alternating updates:player 0 與 1)。
     /// 借用模型:解構為**不相交欄位**——`&mut node_arena` + 唯讀牌資料(EvalData)。
     pub fn solve_iteration(&mut self, current_iteration: u32) {
+        self.assert_full_tree_api("SlabGame::solve_iteration");
+        let _ = self.solve_iteration_root_cfv(current_iteration);
+    }
+
+    /// 同 [`SlabGame::solve_iteration`],另回傳本迭代兩玩家的**根 CFV**(當前迭代策略下、
+    /// 單位=籌碼、未對 reach 加權;player 1 的值是在 player 0 本迭代更新後算的 = alternating 語意)。
+    /// 供「迭代 CFV 加權平均當標籤」研究(examples/value_avg_probe);更新路徑與 `solve_iteration` 逐位元相同。
+    pub fn solve_iteration_root_cfv(&mut self, current_iteration: u32) -> [Vec<f32>; 2] {
+        self.assert_full_tree_api("SlabGame::solve_iteration_root_cfv");
+        let mut roots: [Vec<f32>; 2] = [Vec::new(), Vec::new()];
         // 折扣模式:預設固定 DCFR+(oracle 逐位元);`hs_dcfr_n=Some(n)` → HS-DCFR(30) 時變排程(2-10× 少迭代)。
         let params = match self.hs_dcfr_n {
             Some(n) => DiscountParams::new_hs_g(current_iteration, n, self.hs_gamma0),
@@ -1271,14 +1406,26 @@ impl crate::game::SlabGame {
             let arena = &self.node_arena;
 
             let mut result = vec![0.0f32; num_hands];
-            solve_recursive(&mut result, arena, root, player, cfreach, &params, &d, &mut pool);
-            // result(根 CFV)不需保留;副作用是樹上累積策略/遺憾的更新。
+            solve_recursive(
+                &mut result,
+                arena,
+                root,
+                player,
+                cfreach,
+                &params,
+                &d,
+                &mut pool,
+            );
+            // 副作用是樹上累積策略/遺憾的更新;result = 本迭代根 CFV(`solve_iteration` 丟棄之)。
+            roots[player] = result;
         }
+        roots
     }
 
     /// 固定迭代求解(不早停、不 finalize)。回傳跑了幾次迭代。
     /// 早停 + 收尾請用 [`SlabGame::solve`]。
     pub fn run_iterations(&mut self, num_iterations: u32) -> u32 {
+        self.assert_full_tree_api("SlabGame::run_iterations");
         for t in 0..num_iterations {
             self.solve_iteration(t);
         }
@@ -1291,6 +1438,7 @@ impl crate::game::SlabGame {
     /// 對其 reach 加權和(終端金額已減去 pot/2 偏置 → 直接零和)。
     /// 唯讀(`&self`):best-response 不更新樹,可在 solve 迴圈中安全呼叫。
     pub fn compute_exploitability(&self) -> f32 {
+        self.assert_full_tree_api("SlabGame::compute_exploitability");
         let mut mes = [0.0f32; 2];
         // M1-X1:本地 scratch pool(每約 10 迭代呼叫一次,非熱路徑)。
         let mut pool = vec![Scratch::default(); self.max_solve_depth + 1];
@@ -1378,7 +1526,10 @@ impl crate::game::SlabGame {
     /// 存 **raw 累積**(非正規化)→ 查表端 [`load_strategy_blob`] 注回後讀取端**正規化一次** = 與重解
     /// **逐位元相同**(存正規化會在讀取端二次正規化 → f32 重正規化漂移、非位元等同)。**僅非壓縮**(查表 game 非壓縮重建)。
     pub fn strategy_blob(&self) -> Vec<f32> {
-        assert!(!self.compression_enabled, "strategy_blob:lib 以非壓縮解/存(v1;int16 lib 壓縮延後)");
+        assert!(
+            !self.compression_enabled,
+            "strategy_blob:lib 以非壓縮解/存(v1;int16 lib 壓縮延後)"
+        );
         let mut out = Vec::new();
         for n in &self.node_arena {
             if n.is_terminal() || n.is_chance() {
@@ -1393,7 +1544,10 @@ impl crate::game::SlabGame {
     /// —— 注後 `back_to_root`/`navigate`/`strategy`/`expected_values` 與原解**逐位元相同**)。`blob` 須來自
     /// **結構相同**的 spot(同樹 → 同 `strat_offset` 佈局);長度不符或壓縮模式 → panic。
     pub fn load_strategy_blob(&mut self, blob: &[f32]) {
-        assert!(!self.compression_enabled, "load_strategy_blob:查表 game 須非壓縮重建");
+        assert!(
+            !self.compression_enabled,
+            "load_strategy_blob:查表 game 須非壓縮重建"
+        );
         let mut off = 0usize;
         for n in &self.node_arena {
             if n.is_terminal() || n.is_chance() {
@@ -1404,7 +1558,12 @@ impl crate::game::SlabGame {
             dst.copy_from_slice(&blob[off..off + len]);
             off += len;
         }
-        assert_eq!(off, blob.len(), "load_strategy_blob:blob 長度 {} 須 = strat_total_len {off}(spot 結構須相同)", blob.len());
+        assert_eq!(
+            off,
+            blob.len(),
+            "load_strategy_blob:blob 長度 {} 須 = strat_total_len {off}(spot 結構須相同)",
+            blob.len()
+        );
     }
 
     /// **GPU 鎖定**:鎖定策略 blob([`strategy_blob`](Self::strategy_blob) **同佈局**;
@@ -1414,7 +1573,10 @@ impl crate::game::SlabGame {
         if !self.locked_nodes.iter().any(|&b| b) {
             return None;
         }
-        assert!(!self.compression_enabled, "locked_strategy_blob:鎖定僅非壓縮");
+        assert!(
+            !self.compression_enabled,
+            "locked_strategy_blob:鎖定僅非壓縮"
+        );
         let mut out = Vec::new();
         for (idx, n) in self.node_arena.iter().enumerate() {
             if n.is_terminal() || n.is_chance() {
@@ -1461,7 +1623,11 @@ impl crate::game::SlabGame {
             }
             off += len;
         }
-        assert_eq!(off, locked_blob.len(), "restore_locked_columns:blob 長度不符");
+        assert_eq!(
+            off,
+            locked_blob.len(),
+            "restore_locked_columns:blob 長度不符"
+        );
     }
 
     /// **解庫(int16 壓縮)**:全決策節點的**正規化平均策略**串成 flat blob(與 [`strategy_blob`] **同佈局**:
@@ -1469,7 +1635,10 @@ impl crate::game::SlabGame {
     /// `1/num_actions`)。int16 壓縮存 `round(p·32767)`,查表端 [`load_strategy_blob`] 注回(視為累積)+ 讀取端
     /// 再正規化(`normalized_strategy` 除 per-hand 總和)→ 還原機率(量化容差 ~1e-4)。**僅非壓縮**。
     pub fn normalized_strategy_blob(&self) -> Vec<f32> {
-        assert!(!self.compression_enabled, "normalized_strategy_blob:lib 以非壓縮解/存");
+        assert!(
+            !self.compression_enabled,
+            "normalized_strategy_blob:lib 以非壓縮解/存"
+        );
         let mut out = Vec::new();
         for n in &self.node_arena {
             if n.is_terminal() || n.is_chance() {
@@ -1489,7 +1658,10 @@ impl crate::game::SlabGame {
     /// 同 num_actions;花色對稱範圍 ⇒ 同 num_hands)。river-initial(無 chance 發牌)時必然成立;
     /// flop/turn-initial 因同構縮減可能逐節點不對應 → 不適用(留待後續 board-frame 翻譯)。**僅非壓縮**。
     pub fn load_translated_strategy_blob(&mut self, src: &[f32], hand_perm: &[Vec<usize>; 2]) {
-        assert!(!self.compression_enabled, "load_translated_strategy_blob:查表 game 須非壓縮重建");
+        assert!(
+            !self.compression_enabled,
+            "load_translated_strategy_blob:查表 game 須非壓縮重建"
+        );
         let mut off = 0usize;
         for n in &self.node_arena {
             if n.is_terminal() || n.is_chance() {
@@ -1545,9 +1717,11 @@ impl crate::game::SlabGame {
         self.turn_swapped_suit = None;
         self.turn_swap = None;
         self.river_swap = None;
-        self.total_bet_amount = [0, 0];
-        self.interp_weights =
-            [self.initial_weights[0].clone(), self.initial_weights[1].clone()];
+        self.total_bet_amount = self.root_bet_amount;
+        self.interp_weights = [
+            self.initial_weights[0].clone(),
+            self.initial_weights[1].clone(),
+        ];
         self.cfvalues_cache = [
             vec![0.0f32; self.private_cards[0].len()],
             vec![0.0f32; self.private_cards[1].len()],
@@ -1619,7 +1793,12 @@ impl crate::game::SlabGame {
         if self.compression_enabled {
             let mut out = Vec::new();
             let mut denom = Vec::new();
-            normalized_strategy_compressed_into(&mut out, &mut denom, node.strategy_c.as_slice(), na);
+            normalized_strategy_compressed_into(
+                &mut out,
+                &mut denom,
+                node.strategy_c.as_slice(),
+                na,
+            );
             out
         } else {
             normalized_strategy(node.strategy(), na)
@@ -1628,7 +1807,11 @@ impl crate::game::SlabGame {
 
     /// 更新下注額(`play` 內部用)。📌 interpreter.rs:401-415。
     fn update_bet_amount(&mut self, player: usize, cur_idx: usize, child_idx: usize) {
-        let prev_action_of_cur = self.node_arena[cur_idx].prev_action;
+        let prev_action_of_cur = if cur_idx == self.root_index {
+            self.root_prev_action
+        } else {
+            self.node_arena[cur_idx].prev_action
+        };
         let action_taken = self.node_arena[child_idx].prev_action;
         match action_taken {
             Action::Call => {
@@ -1735,13 +1918,16 @@ impl crate::game::SlabGame {
                     } else {
                         // river 被 swap:(turn 花色, 消去 river 花色)。📌 interpreter.rs:344-347。
                         let turn_idx = self.interp_turn.unwrap().index();
-                        let elim_suit =
-                            self.isomorphism_card_river[(turn_idx & 3) as usize][i] & 3;
+                        let elim_suit = self.isomorphism_card_river[(turn_idx & 3) as usize][i] & 3;
                         self.river_swap = Some((turn_idx & 3, elim_suit));
                     }
                 }
             }
-            assert_ne!(action_index, usize::MAX, "play: 無效 chance 牌 {actual_card:?}");
+            assert_ne!(
+                action_index,
+                usize::MAX,
+                "play: 無效 chance 牌 {actual_card:?}"
+            );
             // ③ 推進:child = 代表子;interp_turn/river = **actual 幀**牌(顯示用);發牌後歸零撞板手 reach。
             let child = self.node_arena[cur].children.start + action_index;
             self.node_history.push(child);
@@ -1835,9 +2021,9 @@ impl crate::game::SlabGame {
                 let indices: Vec<usize> = match (node_turn, node_river) {
                     (None, _) => self.bunching_num_flop[player].clone(),
                     (Some(t), None) => self.bunching_num_turn[player][t.index() as usize].clone(),
-                    (Some(t), Some(r)) => self.bunching_num_river[player]
-                        [card_pair_idx(t.index(), r.index())]
-                    .clone(),
+                    (Some(t), Some(r)) => {
+                        self.bunching_num_river[player][card_pair_idx(t.index(), r.index())].clone()
+                    }
                 };
                 let mut wbuf = self.interp_weights[player].clone();
                 self.apply_interp_swap(&mut wbuf, player, true);
@@ -1993,7 +2179,10 @@ impl crate::game::SlabGame {
 
     /// 當前導覽節點是否已鎖定。
     pub fn current_node_locked(&self) -> bool {
-        self.locked_nodes.get(self.current_node_idx()).copied().unwrap_or(false)
+        self.locked_nodes
+            .get(self.current_node_idx())
+            .copied()
+            .unwrap_or(false)
     }
 
     /// 鎖定節點總數。
@@ -2005,6 +2194,7 @@ impl crate::game::SlabGame {
     /// 鎖定節點保留鎖定分佈;`is_solved=false` 使重解後 `finalize` 重算 CFV 快取。
     /// 之後呼叫 [`solve`](Self::solve) 即為「以鎖定重解」。v1 僅非壓縮模式。
     pub fn reset_for_resolve(&mut self) -> Result<(), String> {
+        self.assert_full_tree_api("SlabGame::reset_for_resolve");
         if self.compression_enabled {
             return Err("鎖定重解僅支援非壓縮模式".into());
         }
@@ -2040,6 +2230,7 @@ impl crate::game::SlabGame {
     /// `player` 在根節點的**每手 CFV**(現行平均策略;EV per hand,單位=籌碼)。
     /// 📌 對應 compute_current_ev 的 per-hand 向量(未對 reach 加權)。`save=false` 不寫節點。
     pub fn expected_value_per_hand(&mut self, player: usize) -> Vec<f32> {
+        self.assert_full_tree_api("SlabGame::expected_value_per_hand");
         let num_hands = self.private_cards[player].len();
         // ── 不相交欄位借用(全表)──
         let d = EvalData {
@@ -2078,7 +2269,16 @@ impl crate::game::SlabGame {
         let mut pool = vec![Scratch::default(); self.max_solve_depth + 1];
         let arena = &self.node_arena;
         let mut result = vec![0.0f32; num_hands];
-        cfvalue_recursive(&mut result, arena, root, player, cfreach, &d, false, &mut pool);
+        cfvalue_recursive(
+            &mut result,
+            arena,
+            root,
+            player,
+            cfreach,
+            &d,
+            false,
+            &mut pool,
+        );
         result
     }
 
@@ -2087,6 +2287,7 @@ impl crate::game::SlabGame {
     /// `ev[p] = Σ_h cfv_root[p][h]·initial_weights[p][h]`(用**原始** range 權重,非正規化)。
     /// 此值在均衡點唯一 → 與 oracle 交叉驗收的主指標(E2)。
     pub fn current_ev(&mut self) -> [f32; 2] {
+        self.assert_full_tree_api("SlabGame::current_ev");
         let mut out = [0.0f32; 2];
         for (player, o) in out.iter_mut().enumerate() {
             let cfv = self.expected_value_per_hand(player);
@@ -2145,7 +2346,11 @@ impl crate::game::SlabGame {
     /// **M4-4 壓縮 decode cfvalues_ip_c**〕/ current_player→node.cfvalues〔壓縮 cfvalues_c〕/ else→cfvalues_cache。
     /// 同構 swap(M4-3/M4-3b)+ 壓縮 decode(M4-4)皆已支援。
     pub fn expected_values_detail(&self, player: usize) -> Vec<f32> {
-        assert!(self.is_solved, "expected_values_detail:需先 finalize()(已解)");
+        self.assert_full_tree_api("SlabGame::expected_values_detail");
+        assert!(
+            self.is_solved,
+            "expected_values_detail:需先 finalize()(已解)"
+        );
         assert!(
             self.is_normalized_weight_cached,
             "expected_values_detail:需先 cache_normalized_weights()"
@@ -2253,6 +2458,7 @@ impl crate::game::SlabGame {
     /// 行動方 → 對各動作以平均策略加權成逐手;終端 / chance / 非行動方 → 同 `expected_values_detail`。
     /// 📌 逐字移植 oracle `interpreter.rs:661-691`。前置:finalize() + cache_normalized_weights()。
     pub fn expected_values(&self, player: usize) -> Vec<f32> {
+        self.assert_full_tree_api("SlabGame::expected_values");
         let detail = self.expected_values_detail(player);
 
         if self.is_terminal_node() || self.is_chance_node() || self.current_player() != player {
@@ -2280,6 +2486,7 @@ impl crate::game::SlabGame {
     /// 📌 來源 utility.rs:245-275(compute_cfvalue_recursive save=true ×2 + set_solved)。
     /// 已解則為 no-op。
     pub fn finalize(&mut self) {
+        self.assert_full_tree_api("SlabGame::finalize");
         if self.is_solved {
             return;
         }
@@ -2322,7 +2529,16 @@ impl crate::game::SlabGame {
             let mut pool = vec![Scratch::default(); self.max_solve_depth + 1];
             let arena = &self.node_arena;
             let mut result = vec![0.0f32; num_hands];
-            cfvalue_recursive(&mut result, arena, root, player, cfreach, &d, true, &mut pool);
+            cfvalue_recursive(
+                &mut result,
+                arena,
+                root,
+                player,
+                cfreach,
+                &d,
+                true,
+                &mut pool,
+            );
         }
         self.is_solved = true;
     }
@@ -2331,6 +2547,7 @@ impl crate::game::SlabGame {
     /// 然後 `finalize`。回傳最終 exploitability(籌碼)。
     /// 📌 來源 solver.rs:43-105(每 10 迭代或末次重算 exploitability 早停)。
     pub fn solve(&mut self, max_iterations: u32, target_exploitability: f32) -> f32 {
+        self.assert_full_tree_api("SlabGame::solve");
         let mut exploitability = self.compute_exploitability();
         for t in 0..max_iterations {
             if exploitability <= target_exploitability {
@@ -2358,7 +2575,16 @@ mod tests {
     #[test]
     fn nlp4_values() {
         // 📌 N-H1 驗收點
-        for (t, e) in [(0, 0), (1, 1), (3, 1), (4, 4), (15, 4), (16, 16), (63, 16), (64, 64)] {
+        for (t, e) in [
+            (0, 0),
+            (1, 1),
+            (3, 1),
+            (4, 4),
+            (15, 4),
+            (16, 16),
+            (63, 16),
+            (64, 64),
+        ] {
             assert_eq!(nlp4(t), e, "nlp4({t})");
         }
     }

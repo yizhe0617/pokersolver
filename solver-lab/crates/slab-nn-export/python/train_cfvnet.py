@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Tier B CFVnet 訓練 + ONNX 匯出骨架(M-B1)。
 
-讀 `slab-nn-export` 產出的 `<prefix>.bin` + `<prefix>.json` → 訓練 river CFVnet → 匯出 ONNX。
+讀 `slab-nn-export` 產出的一或多組 `<prefix>.bin` + `<prefix>.json` → 訓練 CFVnet → 匯出 ONNX。
 **這支腳本是骨架**:在有 PyTorch/CUDA 的機器上可直接跑;Rust 端不依賴它。
 
 ────────────────────────────────────────────────────────────────────────────
@@ -30,6 +30,7 @@ go/no-go 裁決(2026-06-16,使用者):**主關卡是 TB-2 exploitability,不是�
 用法
   pip install torch numpy onnx onnxruntime
   python train_cfvnet.py --data ../../../data/river_train_1m --epochs 200 --out cfvnet_1m
+  python train_cfvnet.py --data turn_exact turn_gpu250 --val-data turn_exact --out cfvnet_turn
 產出:<out>.pt(checkpoint)、<out>.onnx(自含 de-standardization → 輸出 CFV 尺度)。
 
 決定性推論(study UI;設計書 §3.4.8 / H8):Rust 端用 CPU EP 或 deterministic cuDNN + 關 TF32
@@ -37,9 +38,13 @@ go/no-go 裁決(2026-06-16,使用者):**主關卡是 TB-2 exploitability,不是�
 """
 
 import argparse
+from bisect import bisect_right
 import json
 import math
+import os
+import pickle
 import sys
+import warnings
 
 # Windows console 預設 cp950 → 中文與 '«' 等字元 print 會 UnicodeEncodeError(訓練跑完最後一行崩潰、
 # 中文輸出亂碼)。強制 stdout/stderr 走 utf-8(Py3.7+;失敗則略過)。
@@ -59,32 +64,211 @@ except ImportError as e:  # 骨架:torch 缺席時給清楚指引而非堆疊追
 
 
 # ── 資料(memmap,不整包載入)────────────────────────────────────────────────
+MANIFEST_CONTRACT_FIELDS = (
+    "schema", "input_dim", "output_dim", "record_floats", "dtype", "byte_order",
+    "layout", "pot_normalized", "reach",
+)
+
+
+def _prefix_key(prefix: str) -> str:
+    return os.path.normcase(os.path.abspath(prefix))
+
+
 def read_manifest(prefix: str) -> dict:
-    with open(prefix + ".json", "r", encoding="utf-8") as f:
-        m = json.load(f)
-    assert m["dtype"] == "f32" and m["byte_order"] == "little_endian"
+    try:
+        with open(prefix + ".json", "r", encoding="utf-8") as f:
+            m = json.load(f)
+    except (OSError, json.JSONDecodeError) as e:
+        raise ValueError(f"無法讀取 manifest {prefix}.json: {e}") from e
+
+    if not isinstance(m, dict):
+        raise ValueError(f"manifest {prefix}.json 必須是 JSON object")
+    required = set(MANIFEST_CONTRACT_FIELDS) | {"num_samples"}
+    missing = sorted(required - m.keys())
+    if missing:
+        raise ValueError(f"manifest {prefix}.json 缺少欄位: {', '.join(missing)}")
+    if m["schema"] != "slab-nn-export/v1":
+        raise ValueError(f"manifest {prefix}.json schema 不支援: {m['schema']!r}")
+    if m["dtype"] != "f32" or m["byte_order"] != "little_endian":
+        raise ValueError(
+            f"manifest {prefix}.json 必須為 little-endian f32; "
+            f"實際 dtype={m['dtype']!r}, byte_order={m['byte_order']!r}"
+        )
+    for field in ("input_dim", "output_dim", "record_floats", "num_samples"):
+        if not isinstance(m[field], int) or m[field] <= 0:
+            raise ValueError(f"manifest {prefix}.json {field} 必須為正整數")
+    expected_record = m["input_dim"] + 2 * m["output_dim"]
+    if m["record_floats"] != expected_record:
+        raise ValueError(
+            f"manifest {prefix}.json record_floats={m['record_floats']} != "
+            f"input_dim+2*output_dim={expected_record}"
+        )
+    if m["layout"] != ["x", "y_oop", "y_ip"]:
+        raise ValueError(f"manifest {prefix}.json layout 不支援: {m['layout']!r}")
+    if m["pot_normalized"] is not True:
+        raise ValueError(f"manifest {prefix}.json 必須 pot_normalized=true")
+    if m["reach"] != "unnormalized_initial_weights":
+        raise ValueError(f"manifest {prefix}.json reach 契約不支援: {m['reach']!r}")
+    if m.get("status") not in (None, "VALID"):
+        raise ValueError(f"manifest {prefix}.json status invalid for training: {m['status']!r}")
     return m
 
 
 def open_memmap(prefix: str, manifest: dict):
     """惰性映射整個 `.bin`(`mode='r'`;行按需讀 → 支援 >RAM 資料集)。回 `(mm[N, rec], N)`。"""
     rec = manifest["record_floats"]
-    mm = np.memmap(prefix + ".bin", dtype="<f4", mode="r")
-    assert mm.size % rec == 0, f"{prefix}.bin 大小非 record_floats={rec} 的整數倍"
+    try:
+        mm = np.memmap(prefix + ".bin", dtype="<f4", mode="r")
+    except OSError as e:
+        raise ValueError(f"無法讀取資料 {prefix}.bin: {e}") from e
+    if mm.size % rec != 0:
+        raise ValueError(f"{prefix}.bin 大小非 record_floats={rec} 的整數倍")
     n = mm.size // rec
     if n != manifest["num_samples"]:
-        print(f"[warn] manifest num_samples={manifest['num_samples']} != 實際 {n}")
+        raise ValueError(
+            f"{prefix}.bin 實際 records={n} != manifest num_samples={manifest['num_samples']}"
+        )
     return mm.reshape(n, rec), n
 
 
-def streaming_label_stats(mm, idx, in_dim, out2, chunk):
-    """串流(分塊)算 train Y 的 per-column mean/std + 全域 scalar std(供標準化 + rel-RMSE 分母)。
+def proportional_counts(sizes, limit):
+    """依 shard 大小以 largest-remainder 分配 limit，並確保每 shard 至少一筆。"""
+    sizes = np.asarray(sizes, dtype=np.int64)
+    if sizes.ndim != 1 or len(sizes) == 0 or np.any(sizes <= 0):
+        raise ValueError("shard sizes 必須是非空的正整數清單")
+    target = min(int(limit), int(sizes.sum()))
+    if target < len(sizes):
+        raise ValueError(f"--limit={limit} 無法覆蓋 {len(sizes)} shards（每 shard 至少 1 筆）")
+
+    raw = sizes.astype(np.float64) * target / sizes.sum()
+    counts = np.floor(raw).astype(np.int64)
+    counts[counts == 0] = 1
+    while int(counts.sum()) > target:
+        candidates = np.flatnonzero(counts > 1)
+        i = max(candidates, key=lambda j: (counts[j] - raw[j], -int(j)))
+        counts[i] -= 1
+    while int(counts.sum()) < target:
+        candidates = np.flatnonzero(counts < sizes)
+        i = max(candidates, key=lambda j: (raw[j] - counts[j], -int(j)))
+        counts[i] += 1
+    return counts
+
+
+class ShardedMemmap:
+    """將多個 memmap 暴露為單一 global-index 資料集；只在批次讀取時複製 rows。"""
+
+    def __init__(self, prefixes):
+        self.prefixes = [str(p) for p in prefixes]
+        if not self.prefixes:
+            raise ValueError("至少需要一個 --data prefix")
+        keys = [_prefix_key(p) for p in self.prefixes]
+        if len(set(keys)) != len(keys):
+            raise ValueError("--data 不可重複指定同一 prefix")
+
+        self.manifests = [read_manifest(p) for p in self.prefixes]
+        reference = self.manifests[0]
+        for prefix, manifest in zip(self.prefixes[1:], self.manifests[1:]):
+            mismatches = [
+                f"{field}: {manifest[field]!r} != {reference[field]!r}"
+                for field in MANIFEST_CONTRACT_FIELDS
+                if manifest[field] != reference[field]
+            ]
+            if mismatches:
+                raise ValueError(
+                    f"manifest 契約不一致: {prefix}.json; " + "; ".join(mismatches)
+                )
+
+        opened = [open_memmap(p, m) for p, m in zip(self.prefixes, self.manifests)]
+        self.memmaps = [item[0] for item in opened]
+        self.sizes = np.asarray([item[1] for item in opened], dtype=np.int64)
+        self.ends = np.cumsum(self.sizes)
+        self.starts = self.ends - self.sizes
+        self.total = int(self.ends[-1])
+        self.record_floats = int(reference["record_floats"])
+        self._prefix_to_shard = {key: i for i, key in enumerate(keys)}
+
+    def shard_index(self, prefix):
+        try:
+            return self._prefix_to_shard[_prefix_key(prefix)]
+        except KeyError as e:
+            raise ValueError(f"--val-data {prefix!r} 必須同時出現在 --data") from e
+
+    def row(self, global_index):
+        i = int(global_index)
+        if i < 0 or i >= self.total:
+            raise IndexError(f"global index {i} 超出 [0, {self.total})")
+        shard = bisect_right(self.ends, i)
+        return self.memmaps[shard][i - self.starts[shard]]
+
+    def read_rows(self, global_indices):
+        indices = np.asarray(global_indices, dtype=np.int64)
+        if indices.ndim != 1:
+            raise ValueError("global indices 必須為一維")
+        if len(indices) == 0:
+            return np.empty((0, self.record_floats), dtype=np.float32)
+        if int(indices.min()) < 0 or int(indices.max()) >= self.total:
+            raise IndexError(f"global indices 超出 [0, {self.total})")
+
+        shard_ids = np.searchsorted(self.ends, indices, side="right")
+        rows = np.empty((len(indices), self.record_floats), dtype=np.float32)
+        for shard in np.unique(shard_ids):
+            positions = np.flatnonzero(shard_ids == shard)
+            local = indices[positions] - self.starts[shard]
+            order = np.argsort(local)
+            rows[positions[order]] = self.memmaps[shard][local[order]]
+        return rows
+
+    def select_indices(self, limit):
+        if limit <= 0 or limit >= self.total:
+            counts = self.sizes.copy()
+        elif len(self.sizes) == 1:
+            counts = np.asarray([min(int(limit), self.total)], dtype=np.int64)
+        else:
+            counts = proportional_counts(self.sizes, limit)
+        selected = [
+            self.starts[i] + np.arange(int(count), dtype=np.int64)
+            for i, count in enumerate(counts)
+        ]
+        return selected, counts
+
+    def checkpoint_summary(self, val_shard, selected_counts):
+        fields = MANIFEST_CONTRACT_FIELDS + ("num_samples",)
+        return {
+            "prefixes": list(self.prefixes),
+            "val_prefix": self.prefixes[val_shard],
+            "shards": [
+                {"prefix": prefix, "selected_samples": int(selected_counts[i]),
+                 **{field: manifest[field] for field in fields}}
+                for i, (prefix, manifest) in enumerate(zip(self.prefixes, self.manifests))
+            ],
+        }
+
+
+def split_train_val(selected, val_shard, val_frac):
+    """以指定 shard 產生 validation；其他 shards 全數保留在 train。"""
+    if not 0.0 < val_frac < 1.0:
+        raise ValueError("--val-frac 必須介於 0 與 1 之間")
+    val_rows = selected[val_shard]
+    if len(val_rows) < 2:
+        raise ValueError("validation shard 至少需要 2 筆 selected rows，請提高 --limit")
+    shuffled = np.random.permutation(val_rows)
+    n_val = max(1, min(len(shuffled) - 1, int(len(shuffled) * val_frac)))
+    val_idx = shuffled[:n_val]
+    train_parts = [
+        shuffled[n_val:] if i == val_shard else rows
+        for i, rows in enumerate(selected)
+    ]
+    return np.concatenate(train_parts), val_idx
+
+
+def streaming_label_stats(dataset, idx, in_dim, out2, chunk):
+    """串流(分塊)算 Y 的 per-column mean/std + 全域 scalar std。
     避免把 (N, out2) 全載入 RAM(1M×2652×4 ≈ 10GB)。float64 累積防數值漂移。"""
     n = len(idx)
     s1 = np.zeros(out2, dtype=np.float64)
     s2 = np.zeros(out2, dtype=np.float64)
     for st in range(0, n, chunk):
-        rows = np.asarray(mm[idx[st : st + chunk], in_dim:], dtype=np.float64)
+        rows = np.asarray(dataset.read_rows(idx[st : st + chunk])[:, in_dim:], dtype=np.float64)
         s1 += rows.sum(axis=0)
         s2 += (rows * rows).sum(axis=0)
     mean = s1 / n
@@ -94,6 +278,115 @@ def streaming_label_stats(mm, idx, in_dim, out2, chunk):
     tot_mean = s1.sum() / tot_n
     label_std = math.sqrt(max(s2.sum() / tot_n - tot_mean * tot_mean, 0.0))
     return mean.astype(np.float32), std.astype(np.float32), label_std
+
+
+def current_data_label_stds(dataset, train_idx, val_idx, in_dim, out2, chunk):
+    """Compute metric denominators from the current train/validation rows."""
+    _, _, train_std = streaming_label_stats(dataset, train_idx, in_dim, out2, chunk)
+    _, _, val_std = streaming_label_stats(dataset, val_idx, in_dim, out2, chunk)
+    return train_std, val_std
+
+
+def reachable_output_mask(x, output_dim=1326):
+    """Map the two input reach halves to the two output CFV heads."""
+    if x.shape[-1] < 2 * output_dim:
+        raise ValueError("reachable mask requires both OOP/IP reach halves")
+    return torch.cat((x[..., :output_dim] > 0, x[..., output_dim:2 * output_dim] > 0), dim=-1)
+
+
+def masked_mse_sum_count(pred, target, mask):
+    """Return reachable squared-error sum and active element count."""
+    active = int(mask.sum().item())
+    if active == 0:
+        raise ValueError("reachable loss has zero active labels")
+    diff = pred - target
+    return (diff.masked_select(mask).square().sum(), active)
+
+
+def summarize_validation_metrics(dense_se, dense_count, reachable_se, reachable_count,
+                                 dense_std, reachable_std):
+    """Summarize both validation populations and fail on empty denominators."""
+    if dense_count <= 0:
+        raise ValueError("dense validation population has zero labels")
+    if reachable_count <= 0:
+        raise ValueError("reachable validation population has zero active labels")
+    dense_rmse = math.sqrt(dense_se / dense_count)
+    reachable_rmse = math.sqrt(reachable_se / reachable_count)
+    result = {
+        "dense_rmse": dense_rmse,
+        "dense_rel_rmse": dense_rmse / dense_std,
+        "reachable_rmse": reachable_rmse,
+        "reachable_rel_rmse": reachable_rmse / reachable_std,
+    }
+    if not all(math.isfinite(value) for value in result.values()):
+        raise ValueError("validation metrics contain NaN/Inf")
+    return result
+
+
+def selected_metric(metrics, loss_mode):
+    """Select the checkpoint metric without changing dense default behavior."""
+    key = "reachable_rel_rmse" if loss_mode == "reachable" else "dense_rel_rmse"
+    return metrics[key], key
+
+
+def streaming_reachable_label_stats(dataset, idx, in_dim, output_dim, chunk,
+                                    fallback_mean=None, fallback_std=None,
+                                    return_meta=False):
+    """Compute per-output stats over active reach labels only."""
+    out2 = 2 * output_dim
+    count = np.zeros(out2, dtype=np.int64)
+    s1 = np.zeros(out2, dtype=np.float64)
+    s2 = np.zeros(out2, dtype=np.float64)
+    for st in range(0, len(idx), chunk):
+        rows = np.asarray(dataset.read_rows(idx[st : st + chunk]))
+        x = rows[:, :in_dim]
+        y = np.asarray(rows[:, in_dim:], dtype=np.float64)
+        active = np.concatenate((x[:, :output_dim] > 0, x[:, output_dim:2 * output_dim] > 0), axis=1)
+        count += active.sum(axis=0, dtype=np.int64)
+        s1 += np.where(active, y, 0.0).sum(axis=0)
+        s2 += np.where(active, y * y, 0.0).sum(axis=0)
+    total = int(count.sum())
+    if total == 0:
+        raise ValueError("reachable label population has zero active labels")
+    active_cols = count > 0
+    inactive_cols = ~active_cols
+    if fallback_mean is None or fallback_std is None:
+        if np.any(inactive_cols):
+            raise ValueError("reachable label stats have zero-active output channels; fallback is required")
+        mean = np.zeros(out2, dtype=np.float64)
+        std = np.zeros(out2, dtype=np.float64)
+        fallback_semantics = "none_all_channels_active"
+    else:
+        mean = np.asarray(fallback_mean, dtype=np.float64).copy()
+        std = np.asarray(fallback_std, dtype=np.float64).copy()
+        if mean.shape != (out2,) or std.shape != (out2,):
+            raise ValueError("reachable fallback stats shape does not match output dimension")
+        if not np.isfinite(mean).all() or not np.isfinite(std).all() or np.any(std <= 0.0):
+            raise ValueError("reachable fallback stats must be finite with positive std")
+        fallback_semantics = "inactive_channels_use_fallback_stats"
+    if np.any(active_cols):
+        mean[active_cols] = s1[active_cols] / count[active_cols]
+        active_var = np.maximum(
+            s2[active_cols] / count[active_cols] - mean[active_cols] ** 2, 0.0
+        )
+        std[active_cols] = np.maximum(np.sqrt(active_var), 1e-8)
+    # Inactive columns deliberately retain the supplied fallback mean/std.
+    scalar_mean = s1.sum() / total
+    scalar_std = math.sqrt(max(s2.sum() / total - scalar_mean * scalar_mean, 0.0))
+    if not math.isfinite(scalar_std) or scalar_std <= 0.0:
+        raise ValueError("reachable label std is non-positive")
+    meta = {
+        "active_label_count": total,
+        "active_channel_count": int(active_cols.sum()),
+        "inactive_channel_count": int(inactive_cols.sum()),
+        "inactive_channel_fallback": fallback_semantics,
+        "active_std_epsilon_floor": 1e-8,
+        "active_std_epsilon_floor_count": int(
+            np.count_nonzero(active_cols & (std <= 1e-8))
+        ),
+    }
+    result = (mean.astype(np.float32), std.astype(np.float32), scalar_std)
+    return (*result, meta) if return_meta else result
 
 
 # ── 模型 ────────────────────────────────────────────────────────────────────
@@ -126,6 +419,150 @@ class CfvNet(nn.Module):
 
 
 # ── 零和投影(可選;DeepStack §3.1.4 均勻純量版,預設不啟用)──────────────────
+def load_init_checkpoint(path):
+    """Load model/schema/stats only; optimizer state is intentionally ignored."""
+    try:
+        checkpoint = torch.load(path, map_location="cpu", weights_only=True)
+    except (OSError, RuntimeError, ValueError, EOFError, pickle.UnpicklingError) as e:
+        raise ValueError(f"cannot load init checkpoint {path}: {e}") from e
+    if not isinstance(checkpoint, dict):
+        raise ValueError("init checkpoint must be a mapping")
+    state = checkpoint.get("model")
+    saved_args = checkpoint.get("args")
+    manifest = checkpoint.get("manifest")
+    if not isinstance(state, dict) or not isinstance(saved_args, dict) or not isinstance(manifest, dict):
+        raise ValueError("init checkpoint requires model, args, and manifest metadata")
+    architecture = checkpoint.get("effective_architecture")
+    if isinstance(architecture, dict) and all(key in architecture for key in ("width", "depth")):
+        architecture_source = architecture
+    else:
+        architecture_source = saved_args
+    for key in ("width", "depth"):
+        if not isinstance(architecture_source.get(key), int) or architecture_source[key] <= 0:
+            raise ValueError(f"init checkpoint architecture {key} is missing or invalid")
+    for key in ("input_dim", "output_dim"):
+        if not isinstance(manifest.get(key), int) or manifest[key] <= 0:
+            raise ValueError(f"init checkpoint manifest.{key} is missing or invalid")
+    for key in ("y_mean", "y_std"):
+        if key not in state or not torch.is_tensor(state[key]):
+            raise ValueError(f"init checkpoint model.{key} is missing or invalid")
+    if state["y_mean"].shape != state["y_std"].shape:
+        raise ValueError("init checkpoint y_mean/y_std shapes differ")
+    expected = 2 * manifest["output_dim"]
+    if tuple(state["y_mean"].shape) != (expected,):
+        raise ValueError(
+            f"init checkpoint normalization shape {tuple(state['y_mean'].shape)} != ({expected},)"
+        )
+    if not torch.isfinite(state["y_mean"]).all() or not torch.isfinite(state["y_std"]).all():
+        raise ValueError("init checkpoint normalization contains NaN/Inf")
+    if bool((state["y_std"] <= 0).any()):
+        raise ValueError("init checkpoint y_std must be positive")
+    return checkpoint
+
+
+def init_architecture(args, checkpoint):
+    """Checkpoint architecture wins over CLI width/depth."""
+    architecture = checkpoint.get("effective_architecture")
+    if isinstance(architecture, dict) and all(key in architecture for key in ("width", "depth")):
+        return int(architecture["width"]), int(architecture["depth"])
+    saved_args = checkpoint["args"]
+    return int(saved_args["width"]), int(saved_args["depth"])
+
+
+def init_schema_contract(checkpoint):
+    """Return source contract; legacy missing fields use the known v1 schema with a warning."""
+    manifest = checkpoint["manifest"]
+    defaults = {
+        "schema": "slab-nn-export/v1",
+        "input_dim": manifest["input_dim"],
+        "output_dim": manifest["output_dim"],
+        "record_floats": manifest["input_dim"] + 2 * manifest["output_dim"],
+        "layout": ["x", "y_oop", "y_ip"],
+        "dtype": "f32",
+        "byte_order": "little_endian",
+        "pot_normalized": True,
+        "reach": "unknown_legacy",
+    }
+    missing = [key for key in defaults if key not in manifest]
+    if missing:
+        warnings.warn(
+            f"init checkpoint lacks schema fields {missing}; using known slab-nn-export/v1 defaults",
+            RuntimeWarning,
+        )
+    return {key: manifest.get(key, value) for key, value in defaults.items()}
+
+
+def validate_init_schema(checkpoint, target_manifest):
+    source = init_schema_contract(checkpoint)
+    fields = ("schema", "input_dim", "output_dim", "record_floats", "layout",
+              "dtype", "byte_order", "pot_normalized")
+    mismatches = [
+        f"{field}: source={source[field]!r}, target={target_manifest[field]!r}"
+        for field in fields if source[field] != target_manifest[field]
+    ]
+    if mismatches:
+        raise ValueError("init checkpoint schema contract mismatch: " + "; ".join(mismatches))
+    return {"source_reach": source["reach"], "target_reach": target_manifest["reach"]}
+
+
+def load_init_model(model, checkpoint):
+    try:
+        model.load_state_dict(checkpoint["model"])
+    except RuntimeError as e:
+        raise ValueError(f"init checkpoint architecture/state mismatch: {e}") from e
+
+
+def renormalize_init_model(model, old_mean, old_std, new_mean, new_std):
+    """Change output normalization while preserving raw CFV forward values."""
+    old_mean = torch.as_tensor(old_mean, dtype=model.head.weight.dtype, device=model.head.weight.device)
+    old_std = torch.as_tensor(old_std, dtype=model.head.weight.dtype, device=model.head.weight.device)
+    new_mean = torch.as_tensor(new_mean, dtype=model.head.weight.dtype, device=model.head.weight.device)
+    new_std = torch.as_tensor(new_std, dtype=model.head.weight.dtype, device=model.head.weight.device)
+    if not (old_mean.shape == old_std.shape == new_mean.shape == new_std.shape == model.head.bias.shape):
+        raise ValueError("init normalization/head output shapes differ")
+    if not all(torch.isfinite(t).all() for t in (old_mean, old_std, new_mean, new_std)):
+        raise ValueError("init normalization contains NaN/Inf")
+    if bool((old_std <= 0).any()) or bool((new_std <= 0).any()):
+        raise ValueError("init normalization std must be positive")
+    with torch.no_grad():
+        scale = old_std / new_std
+        model.head.weight.mul_(scale[:, None])
+        model.head.bias.copy_((model.head.bias * old_std + old_mean - new_mean) / new_std)
+        model.y_mean.copy_(new_mean)
+        model.y_std.copy_(new_std)
+
+
+def build_checkpoint_metadata(model, args, width, depth, manifest, dataset_meta,
+                              best_rel, best_metrics, optimizer_steps, epoch, init_path,
+                              normalization_meta):
+    cli_args = vars(args).copy()
+    saved_args = cli_args.copy()
+    saved_args.update({"width": width, "depth": depth})
+    metadata = {"model": model.state_dict(), "args": saved_args,
+                "cli_args": cli_args,
+                "effective_architecture": {"width": width, "depth": depth},
+                "manifest": manifest, "dataset": dataset_meta,
+                "normalization": {
+                    "source": normalization_meta["source"],
+                    "checkpoint": os.path.abspath(init_path) if init_path else None,
+                "stats": "model.y_mean/model.y_std",
+                "renormalized": normalization_meta["renormalized"],
+                "reachable_stats": normalization_meta.get("reachable_stats"),
+            },
+                "data_stats": dataset_meta["current_data_stats"],
+                "metrics": {"best_val_rel_rmse": best_rel,
+                            "best_metric": best_metrics["best_metric"],
+                            "best_val_dense_rmse": best_metrics["dense_rmse"],
+                            "best_val_dense_rel_rmse": best_metrics["dense_rel_rmse"],
+                            "best_val_reachable_rmse": best_metrics["reachable_rmse"],
+                            "best_val_reachable_rel_rmse": best_metrics["reachable_rel_rmse"],
+                            "optimizer_steps": optimizer_steps, "epoch": epoch}}
+    if init_path:
+        metadata["init"] = {"source": os.path.abspath(init_path),
+                             "optimizer_reinitialized": True, "epoch_start": 0}
+    return metadata
+
+
 def zero_sum_project(x: np.ndarray, cfv_oop: np.ndarray, cfv_ip: np.ndarray,
                      n_combos: int = 1326):
     """uniform-scalar 零和修正:G_p=Σ range_p·v_p、error=(G1+G2)/2、各手 v_p -= error。
@@ -141,16 +578,26 @@ def zero_sum_project(x: np.ndarray, cfv_oop: np.ndarray, cfv_ip: np.ndarray,
 
 # ── 訓練 ────────────────────────────────────────────────────────────────────
 def main():
-    ap = argparse.ArgumentParser(description="Tier B river CFVnet 訓練 + ONNX 匯出(骨架;memmap)")
-    ap.add_argument("--data", required=True, help="資料 prefix(讀 <prefix>.bin/.json)")
+    ap = argparse.ArgumentParser(description="Tier B CFVnet 訓練 + ONNX 匯出(memmap)")
+    ap.add_argument("--data", required=True, nargs="+", metavar="PREFIX",
+                    help="一或多個資料 prefix(讀 <prefix>.bin/.json)")
+    ap.add_argument("--val-data", metavar="PREFIX",
+                    help="validation 來源 prefix;多 shard 時必填且必須為 --data 之一")
     ap.add_argument("--out", default="cfvnet", help="輸出 prefix(<out>.pt / <out>.onnx)")
+    ap.add_argument("--init", metavar="CHECKPOINT",
+                    help="load model weights and normalization stats; reset optimizer/epoch")
+    ap.add_argument("--loss-mode", choices=("dense", "reachable"), default="dense",
+                    help="dense MSE (default) or MSE over positive OOP/IP reach outputs")
+    ap.add_argument("--renorm-init-current", action="store_true",
+                    help="with --init, recompute output normalization from current training labels")
     ap.add_argument("--epochs", type=int, default=100)
     ap.add_argument("--batch", type=int, default=256)
     ap.add_argument("--lr", type=float, default=1e-3)
     ap.add_argument("--width", type=int, default=2048)
     ap.add_argument("--depth", type=int, default=5)
     ap.add_argument("--val-frac", type=float, default=0.1)
-    ap.add_argument("--limit", type=int, default=0, help=">0 則只取前 N 筆(快速 smoke)")
+    ap.add_argument("--limit", type=int, default=0,
+                    help=">0 則限制總筆數;多 shard 依大小確定性比例分配")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--stat-chunk", type=int, default=16384, help="標準化串流分塊列數")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
@@ -160,21 +607,53 @@ def main():
                     help="bf16 autocast(MLP matmul ~1.5-2×;Ampere/Blackwell+)")
     args = ap.parse_args()
 
+    if args.renorm_init_current and not args.init:
+        ap.error("--renorm-init-current requires --init")
+
+    if len(args.data) > 1 and not args.val_data:
+        ap.error("多 shard --data 必須指定 --val-data")
+    if args.val_data and _prefix_key(args.val_data) not in {_prefix_key(p) for p in args.data}:
+        ap.error("--val-data 必須同時出現在 --data")
+
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
 
-    manifest = read_manifest(args.data)
-    mm, n_total = open_memmap(args.data, manifest)
+    try:
+        init_checkpoint = load_init_checkpoint(args.init) if args.init else None
+    except ValueError as e:
+        ap.error(str(e))
+
+    try:
+        dataset = ShardedMemmap(args.data)
+        val_shard = dataset.shard_index(args.val_data) if args.val_data else 0
+        selected, selected_counts = dataset.select_indices(args.limit)
+        tr_idx, val_idx = split_train_val(selected, val_shard, args.val_frac)
+    except ValueError as e:
+        ap.error(str(e))
+
+    manifest = dataset.manifests[0]
     in_dim = manifest["input_dim"]
     out2 = 2 * manifest["output_dim"]
-    n = n_total if args.limit <= 0 else min(args.limit, n_total)
-    print(f"資料(memmap):{n}/{n_total} 筆,X={in_dim},Y={out2}(schema {manifest['schema']})")
-
-    # train/val split(決定性 shuffle;只存 int 索引,不複製資料)
-    perm = np.random.permutation(n)
-    n_val = max(1, int(n * args.val_frac))
-    val_idx = perm[:n_val]
-    tr_idx = perm[n_val:]
+    if init_checkpoint:
+        try:
+            schema_meta = validate_init_schema(init_checkpoint, manifest)
+        except ValueError as e:
+            ap.error(str(e))
+    else:
+        schema_meta = {"source_reach": None, "target_reach": manifest["reach"]}
+    selected_idx = np.concatenate(selected)
+    n = len(selected_idx)
+    print(f"資料(memmap):{n}/{dataset.total} 筆,{len(dataset.prefixes)} shards,"
+          f"X={in_dim},Y={out2}(schema {manifest['schema']})")
+    for i, prefix in enumerate(dataset.prefixes):
+        role = "train+exact-val" if i == val_shard and args.val_data else "train"
+        if len(dataset.prefixes) == 1 and not args.val_data:
+            role = "random train/val"
+        print(f"SHARD {i} {int(selected_counts[i])}/{int(dataset.sizes[i])} {role} {prefix}")
+    print(f"SPLIT train={len(tr_idx)} val={len(val_idx)} val_prefix={dataset.prefixes[val_shard]}")
+    dataset_meta = dataset.checkpoint_summary(val_shard, selected_counts)
+    dataset_meta.update({"train_samples": len(tr_idx), "val_samples": len(val_idx),
+                         "explicit_val_data": bool(args.val_data)})
 
     dev = torch.device(args.device)
     in_gpu = args.in_gpu and dev.type == "cuda"
@@ -182,79 +661,197 @@ def main():
     # 資料常駐策略:--in-gpu → 整包搬上 GPU(消 per-batch 磁碟 gather + H2D);否則 memmap 按需 gather。
     X_gpu = Y_gpu = None
     if in_gpu:
-        full = np.asarray(mm[:n])  # materialize n×rec f32 到 RAM(再上 GPU)
+        full = dataset.read_rows(selected_idx)  # 只 materialize 明確選取的 rows
         X_gpu = torch.from_numpy(np.ascontiguousarray(full[:, :in_dim])).to(dev)
         Y_gpu = torch.from_numpy(np.ascontiguousarray(full[:, in_dim:])).to(dev)
         del full
         gb = (X_gpu.numel() + Y_gpu.numel()) * 4 / 1e9
         print(f"資料常駐 GPU:{gb:.1f} GB(X+Y);per-batch 零磁碟 I/O")
 
-    # 標籤標準化統計(in_gpu → 直接 GPU 算 train-only;否則串流 over train。eps 防 always-zero combo std=0)
-    if in_gpu:
-        idx_t = torch.as_tensor(tr_idx, device=dev, dtype=torch.long)
-        Ytr = Y_gpu[idx_t]
-        y_mean = Ytr.mean(0).cpu()
-        y_std = Ytr.std(0, unbiased=False).clamp_min(1e-8).cpu()
-        label_std = float(Ytr.std(unbiased=False))
-        del Ytr
+    mode_reachable = args.loss_mode == "reachable"
+    if init_checkpoint:
+        state = init_checkpoint["model"]
+        init_mean = state["y_mean"].detach().float().clone()
+        init_std = state["y_std"].detach().float().clone().clamp_min(1e-8)
+        print(f"INIT {args.init} (model weights + normalization; optimizer/epoch reset)")
     else:
-        ym_np, ys_np, label_std = streaming_label_stats(mm, tr_idx, in_dim, out2, args.stat_chunk)
-        ys_np = np.maximum(ys_np, 1e-8)
-        y_mean = torch.from_numpy(ym_np)
-        y_std = torch.from_numpy(ys_np)
+        init_mean = init_std = None
+    dense_mean_np, dense_std_np, dense_train_std = streaming_label_stats(
+        dataset, tr_idx, in_dim, out2, args.stat_chunk
+    )
+    dense_std_np = np.maximum(dense_std_np, 1e-8)
+    _, _, dense_val_std = streaming_label_stats(
+        dataset, val_idx, in_dim, out2, args.stat_chunk
+    )
+    reach_fallback_mean = (
+        init_mean.numpy() if mode_reachable and args.renorm_init_current
+        else dense_mean_np
+    )
+    reach_fallback_std = (
+        init_std.numpy() if mode_reachable and args.renorm_init_current
+        else dense_std_np
+    )
+    reach_mean_np, reach_std_np, reach_train_std, reach_train_meta = streaming_reachable_label_stats(
+        dataset, tr_idx, in_dim, manifest["output_dim"], args.stat_chunk,
+        fallback_mean=reach_fallback_mean, fallback_std=reach_fallback_std,
+        return_meta=True
+    )
+    _, _, reach_val_std = streaming_reachable_label_stats(
+        dataset, val_idx, in_dim, manifest["output_dim"], args.stat_chunk,
+        fallback_mean=dense_mean_np, fallback_std=dense_std_np
+    )
 
-    model = CfvNet(in_dim, out2, args.width, args.depth, y_mean, y_std).to(dev)
+    if init_checkpoint:
+        y_mean = init_mean.clone()
+        y_std = init_std.clone()
+    else:
+        y_mean = torch.from_numpy(reach_mean_np if mode_reachable else dense_mean_np)
+        y_std = torch.from_numpy(reach_std_np if mode_reachable else dense_std_np)
+
+    current_mean_np = reach_mean_np if mode_reachable else dense_mean_np
+    current_std_np = reach_std_np if mode_reachable else dense_std_np
+    renorm_requested = bool(init_checkpoint and args.renorm_init_current)
+    train_label_std = reach_train_std if mode_reachable else dense_train_std
+    val_label_std = reach_val_std if mode_reachable else dense_val_std
+    if not math.isfinite(val_label_std) or val_label_std <= 0.0:
+        raise RuntimeError(f"validation label std invalid: {val_label_std}")
+    print(f"LABEL_STD train={train_label_std:.8g} val_metric={val_label_std:.8g} "
+          f"dense_val={dense_val_std:.8g} reachable_val={reach_val_std:.8g}")
+    dataset_meta.update({"train_label_std": train_label_std,
+                         "validation_label_std": val_label_std,
+                         "current_data_stats": {
+                             "train_label_std": train_label_std,
+                             "validation_label_std": val_label_std,
+                             "dense_train_label_std": dense_train_std,
+                             "dense_validation_label_std": dense_val_std,
+                             "reachable_train_label_std": reach_train_std,
+                             "reachable_validation_label_std": reach_val_std,
+                             "reachable_active_label_count": reach_train_meta["active_label_count"],
+                             "reachable_active_channel_count": reach_train_meta["active_channel_count"],
+                             "reachable_inactive_channel_count": reach_train_meta["inactive_channel_count"],
+                             "reachable_inactive_channel_fallback": reach_train_meta["inactive_channel_fallback"],
+                             "reachable_active_std_epsilon_floor": reach_train_meta["active_std_epsilon_floor"],
+                         },
+                         "reach_semantics": schema_meta})
+
+    width, depth = init_architecture(args, init_checkpoint) if init_checkpoint else (args.width, args.depth)
+    if init_checkpoint and (width != args.width or depth != args.depth):
+        print(f"INIT architecture wins: width={width} depth={depth} (CLI ignored)")
+    model = CfvNet(in_dim, out2, width, depth, y_mean, y_std).to(dev)
+    if init_checkpoint:
+        load_init_model(model, init_checkpoint)
+    renormalized = renorm_requested
+    if renormalized:
+        renormalize_init_model(model, init_mean, init_std,
+                               torch.from_numpy(current_mean_np),
+                               torch.from_numpy(current_std_np))
+        print(f"INIT normalization renormalized from current {args.loss_mode} label population")
+    normalization_meta = {
+        "source": "current_data_renormalized" if renormalized
+        else ("init_checkpoint" if init_checkpoint else "current_data"),
+        "renormalized": renormalized,
+        "reachable_stats": reach_train_meta,
+    }
     opt = torch.optim.Adam(model.parameters(), lr=args.lr)
-    loss_fn = nn.MSELoss()
-    ymd, ysd = y_mean.to(dev), y_std.to(dev)
+    ymd, ysd = model.y_mean, model.y_std
 
     def read_batch(idx_arr):
         if in_gpu:
-            idx_t = torch.as_tensor(idx_arr, device=dev, dtype=torch.long)
+            dense_idx = np.searchsorted(selected_idx, np.asarray(idx_arr, dtype=np.int64))
+            idx_t = torch.as_tensor(dense_idx, device=dev, dtype=torch.long)
             return X_gpu[idx_t], Y_gpu[idx_t]
-        # memmap gather(sort → I/O 順序友善;batch 為集合,序不影響 SGD)→ 拷成連續 → GPU。
-        rows = np.asarray(mm[np.sort(idx_arr)])
+        rows = dataset.read_rows(idx_arr)
         xb = torch.from_numpy(rows[:, :in_dim]).to(dev)
         yb = torch.from_numpy(rows[:, in_dim:]).to(dev)
         return xb, yb
 
     use_amp = args.amp and dev.type == "cuda"
     best_rel = math.inf
+    best_metrics = None
+    optimizer_steps = 0
+    val_name = "exact val" if args.val_data else "val"
     for ep in range(1, args.epochs + 1):
         model.train()
         np.random.shuffle(tr_idx)
+        train_se, train_cnt = 0.0, 0
         for st in range(0, len(tr_idx), args.batch):
             xb, yb = read_batch(tr_idx[st : st + args.batch])
             yb_std = (yb - ymd) / ysd
             opt.zero_grad()
             with torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=use_amp):
-                loss = loss_fn(model(xb, raw=True), yb_std)  # 標準化空間訓練(穩定)
+                pred_std = model(xb, raw=True)
+                if mode_reachable:
+                    mask = reachable_output_mask(xb, manifest["output_dim"])
+                    loss_sum, active = masked_mse_sum_count(pred_std, yb_std, mask)
+                    loss = loss_sum / active
+                else:
+                    loss = (pred_std - yb_std).square().mean()
+            if not bool(torch.isfinite(loss)):
+                raise RuntimeError(f"nonfinite training loss at epoch={ep}, step={optimizer_steps + 1}")
             loss.backward()
             opt.step()
+            train_se += float(loss.detach()) * (active if mode_reachable else yb.numel())
+            train_cnt += active if mode_reachable else yb.numel()
+            optimizer_steps += 1
+        train_mse = train_se / train_cnt
 
         # val(串流;單次前傳取 CFV 尺度,標準化空間誤差由反正規化導出)
         model.eval()
-        se, se_std, cnt = 0.0, 0.0, 0
+        dense_se, reachable_se, se_std = 0.0, 0.0, 0.0
+        dense_cnt, reachable_cnt = 0, 0
         with torch.no_grad():
             for st in range(0, len(val_idx), args.batch):
                 xb, yb = read_batch(val_idx[st : st + args.batch])
                 pred = model(xb)  # CFV 尺度
-                se += float(((pred - yb) ** 2).sum())
+                diff = pred - yb
+                dense_se += float(diff.square().sum())
+                dense_cnt += yb.numel()
+                mask = reachable_output_mask(xb, manifest["output_dim"])
+                reachable_se += float(diff.masked_select(mask).square().sum())
+                reachable_cnt += int(mask.sum().item())
                 se_std += float((((pred - yb) / ysd) ** 2).sum())  # = 標準化空間平方誤差
-                cnt += yb.numel()
-        raw_rmse = math.sqrt(se / cnt)
-        rel_rmse = raw_rmse / label_std if label_std > 0 else float("nan")
-        std_rmse = math.sqrt(se_std / cnt)
+        metrics = summarize_validation_metrics(
+            dense_se, dense_cnt, reachable_se, reachable_cnt, dense_val_std, reach_val_std
+        )
+        dense_rmse = metrics["dense_rmse"]
+        dense_rel_rmse = metrics["dense_rel_rmse"]
+        reachable_rmse = metrics["reachable_rmse"]
+        reachable_rel_rmse = metrics["reachable_rel_rmse"]
+        rel_rmse, best_metric_key = selected_metric(metrics, args.loss_mode)
+        std_rmse = math.sqrt(se_std / dense_cnt)
+        if not all(math.isfinite(v) for v in (
+                train_mse, dense_rmse, dense_rel_rmse, reachable_rmse,
+                reachable_rel_rmse, std_rmse)):
+            raise RuntimeError(f"nonfinite metric at epoch={ep}")
         if rel_rmse < best_rel:
             best_rel = rel_rmse
-            torch.save({"model": model.state_dict(), "args": vars(args),
-                        "manifest": manifest}, args.out + ".pt")
+            best_metrics = {
+                "best_metric": best_metric_key,
+                **metrics,
+            }
+            metadata = build_checkpoint_metadata(
+                model, args, width, depth, manifest, dataset_meta, best_rel,
+                best_metrics, optimizer_steps, ep, args.init if init_checkpoint else None,
+                normalization_meta
+            )
+            torch.save(metadata, args.out + ".pt")
         if ep % 5 == 0 or ep == 1 or ep == args.epochs:
-            print(f"ep {ep:3d}  val 相對RMSE={rel_rmse:.4f}  raw RMSE={raw_rmse:.5f} pot  "
-                  f"(標準化空間 RMSE={std_rmse:.4f})  best 相對RMSE={best_rel:.4f}")
+            print(f"ep {ep:3d} train MSE={train_mse:.6f} {val_name} "
+                  f"dense RMSE={dense_rmse:.5f} rel={dense_rel_rmse:.4f} "
+                  f"reachable RMSE={reachable_rmse:.5f} rel={reachable_rel_rmse:.4f} "
+                  f"best={best_rel:.4f} ({'reachable' if mode_reachable else 'dense'}) "
+                  f"steps={optimizer_steps}")
 
-    print(f"\n最佳 val 相對 RMSE = {best_rel:.4f}(裸 RMSE 僅進度信號;"
-          f"go/no-go 看 Rust 端 TB-2 exploitability)")
+    if args.val_data:
+        print(f"\n最佳 exact val 相對 RMSE = {best_rel:.4f}"
+              f"(只由 {dataset.prefixes[val_shard]} 計算)")
+    else:
+        print(f"\n最佳 val 相對 RMSE = {best_rel:.4f}(裸 RMSE 僅進度信號;"
+              f"go/no-go 看 Rust 端 TB-2 exploitability)")
+
+    # 匯出與 checkpoint 同一個最佳 validation 模型，不讓最後一個 epoch 覆蓋它。
+    best_checkpoint = torch.load(args.out + ".pt", map_location=dev, weights_only=True)
+    model.load_state_dict(best_checkpoint["model"])
 
     # ── ONNX 匯出(自含 de-standardization → 輸出 CFV 尺度)──
     model.eval()

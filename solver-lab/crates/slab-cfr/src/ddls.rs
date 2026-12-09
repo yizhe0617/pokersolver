@@ -15,9 +15,7 @@
 //! - [`ddls_walk_eval`]:**mock-net 走樹評估骨架** —— 證截斷在 river-root 命中、river 下注子樹完全不進入
 //!   ([`DdlsWalkStats::river_subtree_entries`] 恆 0)、splice 良構。**只驗 plumbing,非 DCFR+**(見下)。
 //!
-//! **參考實作 option (a) — chance 節點邊界(設計 §3.2.2,未採為主路徑):**
-//! [`is_truncation_boundary`](含 H4 `prev_player` 守衛)/ [`boundary_pbs`] / [`cfvnet_boundary`] 保留供對照;
-//! 其 NN 須輸出 chance-summed-over-next-card CFV(M-B1 未訓此標籤)→ 故未採用。
+//! **主路徑為 option (b) river-root 截斷**(設計 §3.2.2 早期草擬之 option (a) chance-node 邊界因 M-B1 未訓 chance-summed 標籤而未採用,相關死碼已移除)。
 //!
 //! ## 待整合(M-B2 核心,非本骨架範圍)
 //! 完整 `ddls_recursive`(option (b)):與 `solve_recursive` **並存**的**完整自我遞迴** DCFR+ 走樹,
@@ -38,8 +36,6 @@
 //!    主路徑機制:[`is_river_root_boundary`] / [`river_root_pbs`] / [`cfvnet_river_boundary`] / [`ddls_walk_eval`]。
 //!    chance-summing-over-river 交由**外層 river chance 節點**正常聚合(復用 oracle 44-divisor + 同構)→
 //!    NN 只需輸出**單一 river-root CFV**(M-B1 已訓的),無需 chance-summed 標籤。
-//!    > 設計 §3.2.2 的 option (a)「chance 節點邊界 + chance-summed NN」對應的
-//!    > [`is_truncation_boundary`] / [`boundary_pbs`] / [`cfvnet_boundary`] **保留作參考實作**(未採為主路徑)。
 //! 2. **CfvOutput 單位 → 已定案於 option (b) 邊界內換算**:`CfvOutput` 為 pot-normalised(訓練 ÷pot),
 //!    [`cfvnet_river_boundary`] 內 **×river-root pot 還原為籌碼單位**後回傳 → `ddls_recursive` 可直接逐手寫入
 //!    `result`(gate B:免再乘除 cf、免對子節點求和;單位已對齊)。「直接寫入」指對映直接,單位換算在邊界函式內完成。
@@ -68,12 +64,12 @@
 //! 再 (a) 逐玩家正規化 或 (b) 用部署式 reach 分佈重訓。[`ddls_walk_eval`] 骨架仍原樣傳 root reach 為**佔位**
 //! (真傳播在 `ddls_recursive` 補)。
 
+use slab_core::game::GameNode; // is_terminal/is_chance/player/regrets 等 trait 方法(ddls_recursive 用)
 use slab_core::{
     combo_index, Action, Card, HoleCards, Street, NUM_COMBOS, PLAYER_CHANCE_FLAG, PLAYER_IP,
     PLAYER_MASK, PLAYER_OOP, PLAYER_TERMINAL_FLAG,
 };
-use slab_core::game::GameNode; // is_terminal/is_chance/player/regrets 等 trait 方法(ddls_recursive 用)
-use slab_nn::{pbs_features, CfvNet, CfvOutput, PbsInput};
+use slab_nn::{pbs_features, CfvNet, CfvOutput, PbsInput, PBS_INPUT_DIM};
 
 use crate::game::SlabGame;
 use crate::node::SlabNode;
@@ -97,97 +93,11 @@ impl DdlsConfig {
     /// 註:**turn-initial 樹中 `truncate_at_turn` 無命中**(樹中不含 turn-deal chance 節點)→ 實效僅 river-deal;
     /// flop-initial 樹則兩者皆可命中。同一 config 在兩種起始下行為**非對稱**(由樹結構決定)。
     pub fn next_street() -> Self {
-        Self { truncate_at_turn: true, truncate_at_river: true }
+        Self {
+            truncate_at_turn: true,
+            truncate_at_river: true,
+        }
     }
-}
-
-/// 判別一個節點是否為**策略性發牌**截斷邊界(設計書 §3.2.1)。
-///
-/// 條件:① 是 chance 節點;② **prev_player ∈ {OOP, IP}**(排除 all-in 跨街自動發牌鏈,
-/// 其 `prev_player == PLAYER_CHANCE` —— H4 守衛);③ 該 chance 所發的街與 `cfg` 啟用的截斷街相符
-/// (turn-deal:`turn` 未發;river-deal:`turn` 已發、`river` 未發)。
-#[inline]
-pub fn is_truncation_boundary(node: &SlabNode, cfg: &DdlsConfig) -> bool {
-    // ① chance 節點(player bit2)。
-    if node.player & PLAYER_CHANCE_FLAG == 0 {
-        return false;
-    }
-    // ② prev_player 守衛:chance 節點 player = PLAYER_CHANCE_FLAG | prev_player;
-    //    prev == PLAYER_CHANCE(2)= all-in 自動發牌鏈 → 非策略性 → 不截斷(H4)。
-    let prev = node.player & PLAYER_MASK;
-    if prev != PLAYER_OOP && prev != PLAYER_IP {
-        return false;
-    }
-    // ③ 街道(節點自帶 turn/river,發牌前)。
-    let turn_deal = node.turn.is_none();
-    let river_deal = node.turn.is_some() && node.river.is_none();
-    (cfg.truncate_at_turn && turn_deal) || (cfg.truncate_at_river && river_deal)
-}
-
-/// 在邊界節點組 2920 維 PBS 向量(復用 `slab_nn::pbs_features`)。
-///
-/// board / street 由**節點自帶** `turn`/`river` + `card_config.flop` 推導(river 在邊界恒未發);
-/// pot / stack 由 `tree_config` + `node.amount`(每方累積下注差額)推導;reach 由呼叫端(未來 `ddls_recursive`)
-/// 沿樹傳入(各長 [`NUM_COMBOS`]);行動視角取 OOP(街道根 OOP 先行)。
-pub fn boundary_pbs(game: &SlabGame, node: &SlabNode, r_oop: &[f32], r_ip: &[f32]) -> Vec<f32> {
-    // 先決條件:截斷邊界 chance 節點 river 必未發。誤用於已發 river 節點會少推一張牌 → street 靜默編錯(無 panic)。
-    debug_assert!(
-        node.river.is_none(),
-        "boundary_pbs 僅限截斷邊界節點(river 未發);誤用於已發 river 節點會靜默編錯 street"
-    );
-    let cc = &game.card_config;
-    let mut board = vec![cc.flop[0], cc.flop[1], cc.flop[2]];
-    if let Some(t) = node.turn {
-        board.push(t);
-    }
-    // street = 邊界**發牌前**狀態之街道(設計 §3.2.2 chance-summed 解讀:PBS 描述「發該街牌完成前」的公共狀態):
-    //   turn-deal(turn 未發,3 牌)→ Street::Flop;river-deal(turn 已發、river 未發,4 牌)→ Street::Turn。
-    //   ⚠️ 見模組頂「開放設計決策」#1:若改用 river-root NN(M-B1 exporter 現訓練的),邊界須移至 river-root
-    //   (5 牌、Street::River),屆時此處需改寫。`_` 在合法邊界不可達 → `unreachable!` 防未來誤用靜默錯。
-    let street = match board.len() {
-        3 => Street::Flop,
-        4 => Street::Turn,
-        n => unreachable!("邊界 board 長度 {n} 不合法(river 未發 → 只能 3 或 4)"),
-    };
-    // node.amount = 自初始籌碼計的每方累積下注差額 → pot 加 2×、stack 減 1×。
-    let amt = node.amount.max(0);
-    let pot = (game.tree_config.starting_pot + 2 * amt).max(0) as u32;
-    let stack = (game.tree_config.effective_stack - amt).max(0) as u32;
-    pbs_features(&PbsInput {
-        r_oop,
-        r_ip,
-        board: &board,
-        street,
-        acting_position: PLAYER_OOP as usize,
-        pot,
-        stack,
-        rake_rate: game.tree_config.rake_rate as f32,
-    })
-}
-
-/// 邊界 splice:組 PBS → 查 `CfvNet` → 回兩玩家 chance-summed per-hand CFV([`CfvOutput`])。
-///
-/// **gate B 契約**:`CfvOutput` 為 **per-hand 直接對映**(已含 cf 除數 + 下一張牌期望)→ 未來 `ddls_recursive`
-/// 呼叫端**逐手直接對應**,**不再乘除 cf 或對子節點求和**。
-/// ⚠️ **但單位**:`CfvOutput` 為 **pot-normalised**(訓練標籤 ÷pot),oracle `result` 為**籌碼單位** →
-/// `ddls_recursive` 寫入前**必須 ×pot 還原**(見模組頂「開放設計決策」#2)。「直接寫入」指對映直接,非免單位換算。
-pub fn cfvnet_boundary(
-    game: &SlabGame,
-    node: &SlabNode,
-    r_oop: &[f32],
-    r_ip: &[f32],
-    net: &dyn CfvNet,
-) -> CfvOutput {
-    let pbs = boundary_pbs(game, node, r_oop, r_ip);
-    // 快速失敗:PBS 維度須與 NN input_dim 一致(否則延遲到 ort 推論才 shape-mismatch panic,難定位根因)。
-    debug_assert_eq!(
-        pbs.len(),
-        slab_nn::PBS_INPUT_DIM,
-        "PBS 維度({})須 == NN input_dim {}",
-        pbs.len(),
-        slab_nn::PBS_INPUT_DIM
-    );
-    net.boundary_cfv(&pbs)
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -217,6 +127,91 @@ pub fn is_river_root_boundary(node: &SlabNode, cfg: &DdlsConfig) -> bool {
     matches!(node.prev_action, Action::Chance(_)) && node.river.is_some()
 }
 
+/// Turn 發出後第一個策略決策節點的 option (b) 邊界。
+#[inline]
+pub fn is_turn_root_boundary(node: &SlabNode, cfg: &DdlsConfig) -> bool {
+    if !cfg.truncate_at_turn || node.turn.is_none() || node.river.is_some() {
+        return false;
+    }
+    if node.player & (PLAYER_CHANCE_FLAG | PLAYER_TERMINAL_FLAG) != 0 {
+        return false;
+    }
+    matches!(node.prev_action, Action::Chance(_))
+}
+
+/// Turn-root pot in chip units, matching the river-root scale convention.
+#[inline]
+fn turn_root_pot(game: &SlabGame, node: &SlabNode) -> f32 {
+    let amt = node.amount.max(0);
+    (game.tree_config.starting_pot + 2 * amt).max(0) as f32
+}
+
+/// Scatter local forward reach to canonical 1326, zeroing combos blocked by turn.
+fn scatter_reach_turn_blocked(reach: &[f32], cards: &[(Card, Card)], turn: Card) -> Vec<f32> {
+    assert_eq!(reach.len(), cards.len(), "turn scatter reach/cards length");
+    let mut out = vec![0.0f32; NUM_COMBOS];
+    for (&weight, &(a, b)) in reach.iter().zip(cards.iter()) {
+        if a != turn && b != turn {
+            out[combo_index(HoleCards::new(a, b).expect("private_cards combo"))] = weight;
+        }
+    }
+    out
+}
+
+/// Build the Turn-Net PBS from local game hands and forward reach.
+pub fn turn_root_pbs(game: &SlabGame, node: &SlabNode, r_oop: &[f32], r_ip: &[f32]) -> Vec<f32> {
+    debug_assert!(is_turn_root_boundary(
+        node,
+        &DdlsConfig {
+            truncate_at_turn: true,
+            truncate_at_river: false
+        }
+    ));
+    let turn = node.turn.expect("turn-root turn");
+    let r_oop_1326 =
+        scatter_reach_turn_blocked(r_oop, &game.private_cards[PLAYER_OOP as usize], turn);
+    let r_ip_1326 = scatter_reach_turn_blocked(r_ip, &game.private_cards[PLAYER_IP as usize], turn);
+    let cc = &game.card_config;
+    let board = [cc.flop[0], cc.flop[1], cc.flop[2], turn];
+    let amt = node.amount.max(0);
+    let pot = (game.tree_config.starting_pot + 2 * amt).max(0) as u32;
+    let stack = (game.tree_config.effective_stack - amt).max(0) as u32;
+    pbs_features(&PbsInput {
+        r_oop: &r_oop_1326,
+        r_ip: &r_ip_1326,
+        board: &board,
+        street: Street::Turn,
+        acting_position: PLAYER_OOP as usize,
+        pot,
+        stack,
+        rake_rate: game.tree_config.rake_rate as f32,
+    })
+}
+
+/// Gather a Turn-Net canonical CFV back to local hands; turn-blocked hands are zero.
+fn gather_turn_boundary_cfv_into(
+    dst: &mut [f32],
+    out: &CfvOutput,
+    player: usize,
+    node: &SlabNode,
+    pot: f32,
+    game: &SlabGame,
+) {
+    let turn = node.turn.expect("turn-root turn");
+    let cfv = if player == PLAYER_OOP as usize {
+        &out.cfv_oop
+    } else {
+        &out.cfv_ip
+    };
+    for (h, &(a, b)) in game.private_cards[player].iter().enumerate() {
+        dst[h] = if a == turn || b == turn {
+            0.0
+        } else {
+            cfv[combo_index(HoleCards::new(a, b).expect("private_cards combo"))] * pot
+        };
+    }
+}
+
 /// river-root(5 牌)PBS 向量(option (b))。board = flop(3)+turn+river,`street = Street::River`。
 ///
 /// turn/river 取**節點自帶**(`build_tree_recursive` 在 river-deal 子設 `turn=parent_turn`、`river=Some(card)`);
@@ -233,6 +228,8 @@ pub fn is_river_root_boundary(node: &SlabNode, cfg: &DdlsConfig) -> bool {
 /// 為**佔位**(僅在字面 root 正確)。PBS reach 究竟是 range 抑或正規化 cfreach,屬設計書 §M10「PBS reach 定義未定」,
 /// 與 fork #1/#2 不同、**尚未定案**。
 pub fn river_root_pbs(game: &SlabGame, node: &SlabNode, r_oop: &[f32], r_ip: &[f32]) -> Vec<f32> {
+    assert_eq!(r_oop.len(), NUM_COMBOS, "river_root_pbs OOP reach length");
+    assert_eq!(r_ip.len(), NUM_COMBOS, "river_root_pbs IP reach length");
     debug_assert!(
         node.turn.is_some() && node.river.is_some(),
         "river_root_pbs 僅限 river-root(turn/river 皆已發);誤用於未發 river 節點會少推一張牌 → street 靜默編錯"
@@ -297,6 +294,7 @@ pub fn cfvnet_river_boundary(
         slab_nn::PBS_INPUT_DIM
     );
     let mut out = net.boundary_cfv(&pbs);
+    validate_cfv_output(&out, "river boundary");
     // ×pot 還原(fork #2):pot-normalised → chip-unit。pot 與 river_root_pbs 同式(同一 river-root)。
     let amt = node.amount.max(0);
     let pot = (game.tree_config.starting_pot + 2 * amt).max(0) as f32;
@@ -306,6 +304,7 @@ pub fn cfvnet_river_boundary(
     for v in out.cfv_ip.iter_mut() {
         *v *= pot;
     }
+    validate_cfv_output(&out, "river boundary scaled");
     out
 }
 
@@ -364,7 +363,7 @@ fn ddls_walk_node(
     if is_river_root_boundary(node, cfg) {
         stats.river_boundaries += 1;
         let out = cfvnet_river_boundary(game, node, r_oop, r_ip, net);
-        debug_assert!(out.is_well_formed(), "river-root splice 須 oop/ip 各 {NUM_COMBOS} 長");
+        validate_cfv_output(&out, "ddls_walk river boundary");
         return;
     }
 
@@ -429,10 +428,36 @@ fn boundary_pbs_scattered(
     r_ip: &[f32],
     d: &EvalData,
 ) -> Vec<f32> {
-    let river = node.river.expect("river-root river 已發(is_river_root_boundary 保證)");
-    let r_oop_1326 = scatter_reach_river_blocked(r_oop, &d.private_cards[PLAYER_OOP as usize], river);
-    let r_ip_1326 = scatter_reach_river_blocked(r_ip, &d.private_cards[PLAYER_IP as usize], river);
+    let river = node
+        .river
+        .expect("river-root river 已發(is_river_root_boundary 保證)");
+    let blocked = [node.turn, Some(river)]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>();
+    let r_oop_1326 = scatter_reach_blocked(r_oop, &d.private_cards[PLAYER_OOP as usize], &blocked);
+    let r_ip_1326 = scatter_reach_blocked(r_ip, &d.private_cards[PLAYER_IP as usize], &blocked);
     river_root_pbs(game, node, &r_oop_1326, &r_ip_1326)
+}
+
+fn validate_cfv_output(out: &CfvOutput, context: &str) {
+    assert_eq!(out.cfv_oop.len(), NUM_COMBOS, "{context}: cfv_oop length");
+    assert_eq!(out.cfv_ip.len(), NUM_COMBOS, "{context}: cfv_ip length");
+    assert!(
+        out.cfv_oop.iter().all(|v| v.is_finite()),
+        "{context}: cfv_oop contains NaN/Inf"
+    );
+    assert!(
+        out.cfv_ip.iter().all(|v| v.is_finite()),
+        "{context}: cfv_ip contains NaN/Inf"
+    );
+}
+
+fn validate_cfv_batch(outs: &[CfvOutput], n: usize, context: &str) {
+    assert_eq!(outs.len(), n, "{context}: output count");
+    for out in outs {
+        validate_cfv_output(out, context);
+    }
 }
 
 /// NN **原始**(pot-normalised)`CfvOutput` → **×pot 還原籌碼單位 + gather** 回 `dst`
@@ -446,10 +471,18 @@ fn gather_boundary_cfv_into(
     d: &EvalData,
 ) {
     let river = node.river.expect("river-root river 已發");
-    let cfv = if player == PLAYER_OOP as usize { &out.cfv_oop } else { &out.cfv_ip };
-    // river 阻擋手 → 0(其 reach=0、上游 river chance 聚合亦不計;與全解該手 CFV→0 一致)。
+    let blocked = [node.turn, Some(river)]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>();
+    let cfv = if player == PLAYER_OOP as usize {
+        &out.cfv_oop
+    } else {
+        &out.cfv_ip
+    };
+    // flop-initial river boundary 同時排除已發 turn 與 river。
     for (h, &(a, b)) in d.private_cards[player].iter().enumerate() {
-        dst[h] = if a == river || b == river {
+        dst[h] = if blocked.contains(&a) || blocked.contains(&b) {
             0.0
         } else {
             cfv[combo_index(HoleCards::new(a, b).expect("private_cards combo 必相異"))] * pot
@@ -472,17 +505,38 @@ fn ddls_river_root_splice(
 ) {
     let pbs = boundary_pbs_scattered(game, node, r_oop, r_ip, d);
     let out = net.boundary_cfv(&pbs);
+    validate_cfv_output(&out, "river boundary");
     gather_boundary_cfv_into(result, &out, player, node, river_root_pot(game, node), d);
+}
+
+fn ddls_turn_root_splice(
+    result: &mut [f32],
+    game: &SlabGame,
+    node: &SlabNode,
+    player: usize,
+    r_oop: &[f32],
+    r_ip: &[f32],
+    _d: &EvalData,
+    net: &dyn CfvNet,
+) {
+    let pbs = turn_root_pbs(game, node, r_oop, r_ip);
+    let out = net.boundary_cfv(&pbs);
+    validate_cfv_output(&out, "turn boundary");
+    gather_turn_boundary_cfv_into(result, &out, player, node, turn_root_pot(game, node), game);
 }
 
 /// forward reach(private_cards 順序)→ 1326 canonical,且**含 `river` 的 combo 歸 0**
 /// (對齊 exporter 5-board 過濾:訓練時 river 子博弈的 private_cards 已排除 river 阻擋手)。
-fn scatter_reach_river_blocked(reach: &[f32], cards: &[(Card, Card)], river: Card) -> Vec<f32> {
+fn scatter_reach_blocked(reach: &[f32], cards: &[(Card, Card)], blocked: &[Card]) -> Vec<f32> {
     // 防上游傳入長度不符的 reach 被 zip 靜默截斷(否則部分 combo reach 悄悄歸 0、PBS 失真)。
-    debug_assert_eq!(reach.len(), cards.len(), "reach 長度須 == private_cards[player] 手數");
+    assert_eq!(
+        reach.len(),
+        cards.len(),
+        "reach 長度須 == private_cards[player] 手數"
+    );
     let mut out = vec![0.0f32; NUM_COMBOS];
     for (&w, &(a, b)) in reach.iter().zip(cards.iter()) {
-        if a != river && b != river {
+        if !blocked.contains(&a) && !blocked.contains(&b) {
             out[combo_index(HoleCards::new(a, b).expect("private_cards combo 必相異"))] = w;
         }
     }
@@ -502,14 +556,19 @@ fn ddls_recursive(
     params: &DiscountParams,
     d: &EvalData,
     cfg: &DdlsConfig,
-    net: &dyn CfvNet,
+    turn_net: &dyn CfvNet,
+    river_net: &dyn CfvNet,
     scratch: &mut [Scratch],
 ) {
     let node = &game.node_arena[node_idx];
 
     // 截斷:river-root 邊界 → NN splice → **不遞迴**(整條 river 下注子樹被截掉)。
+    if is_turn_root_boundary(node, cfg) {
+        ddls_turn_root_splice(result, game, node, player, r_oop, r_ip, d, turn_net);
+        return;
+    }
     if is_river_root_boundary(node, cfg) {
-        ddls_river_root_splice(result, game, node, player, r_oop, r_ip, d, net);
+        ddls_river_root_splice(result, game, node, player, r_oop, r_ip, d, river_net);
         return;
     }
 
@@ -531,7 +590,18 @@ fn ddls_recursive(
     // 單動作直接遞迴(σ=1 → forward reach 不變)。
     if num_actions == 1 && !is_chance {
         ddls_recursive(
-            result, game, children.start, player, cfreach, r_oop, r_ip, params, d, cfg, net,
+            result,
+            game,
+            children.start,
+            player,
+            cfreach,
+            r_oop,
+            r_ip,
+            params,
+            d,
+            cfg,
+            turn_net,
+            river_net,
             scratch,
         );
         return;
@@ -551,12 +621,22 @@ fn ddls_recursive(
         frame.strat.extend(cfreach.iter().map(|&x| x / cf));
         let mut batch_pbs: Vec<f32> = Vec::new();
         let mut batch_actions: Vec<usize> = Vec::new();
+        let mut turn_batch_pbs: Vec<f32> = Vec::new();
+        let mut turn_batch_actions: Vec<usize> = Vec::new();
         {
             let cfv = &mut frame.cfv; // 與 frame.strat 為不相交欄位 → 同時借用無衝突。
             let strat: &[f32] = &frame.strat;
             for a in 0..num_actions {
                 let child = children.start + a;
-                if is_river_root_boundary(&game.node_arena[child], cfg) {
+                if is_turn_root_boundary(&game.node_arena[child], cfg) {
+                    turn_batch_pbs.extend_from_slice(&turn_root_pbs(
+                        game,
+                        &game.node_arena[child],
+                        r_oop,
+                        r_ip,
+                    ));
+                    turn_batch_actions.push(a);
+                } else if is_river_root_boundary(&game.node_arena[child], cfg) {
                     // 邊界子:收集 PBS,NN 延到批次(此 slot 暫不填,批次後 gather)。
                     batch_pbs.extend_from_slice(&boundary_pbs_scattered(
                         game,
@@ -571,15 +651,32 @@ fn ddls_recursive(
                     // (chance 牌不改 belief;river 阻擋於邊界處理)。
                     let (lo, hi) = (a * num_hands, (a + 1) * num_hands);
                     ddls_recursive(
-                        &mut cfv[lo..hi], game, child, player, strat, r_oop, r_ip, params, d, cfg,
-                        net, tail,
+                        &mut cfv[lo..hi],
+                        game,
+                        child,
+                        player,
+                        strat,
+                        r_oop,
+                        r_ip,
+                        params,
+                        d,
+                        cfg,
+                        turn_net,
+                        river_net,
+                        tail,
                     );
                 }
             }
         }
         // 批次 NN → 分發(×pot + gather)到各邊界子的 cfv slot。
         if !batch_actions.is_empty() {
-            let outs = net.boundary_cfv_batch(&batch_pbs, batch_actions.len());
+            assert_eq!(
+                batch_pbs.len(),
+                batch_actions.len() * PBS_INPUT_DIM,
+                "river batch PBS count"
+            );
+            let outs = river_net.boundary_cfv_batch(&batch_pbs, batch_actions.len());
+            validate_cfv_batch(&outs, batch_actions.len(), "river batch");
             for (i, &a) in batch_actions.iter().enumerate() {
                 let node_child = &game.node_arena[children.start + a];
                 let (lo, hi) = (a * num_hands, (a + 1) * num_hands);
@@ -600,6 +697,30 @@ fn ddls_recursive(
                 }
             }
         }
+        if !turn_batch_actions.is_empty() {
+            assert_eq!(
+                turn_batch_pbs.len(),
+                turn_batch_actions.len() * PBS_INPUT_DIM,
+                "turn batch PBS count"
+            );
+            let outs = turn_net.boundary_cfv_batch(&turn_batch_pbs, turn_batch_actions.len());
+            validate_cfv_batch(&outs, turn_batch_actions.len(), "turn batch");
+            for (i, &a) in turn_batch_actions.iter().enumerate() {
+                let node_child = &game.node_arena[children.start + a];
+                let (lo, hi) = (a * num_hands, (a + 1) * num_hands);
+                gather_turn_boundary_cfv_into(
+                    &mut frame.cfv[lo..hi],
+                    &outs[i],
+                    player,
+                    node_child,
+                    turn_root_pot(game, node_child),
+                    game,
+                );
+                for v in frame.cfv[lo..hi].iter_mut() {
+                    *v /= cf;
+                }
+            }
+        }
         chance_sum_with_iso(result, frame, node, player, num_hands, num_actions, d);
         return;
     }
@@ -608,27 +729,53 @@ fn ddls_recursive(
         // 英雄節點(共用 oracle 路徑;無鎖無壓縮)。
         // ②b §M10:regret-matching **上移到子遞迴前**(本節點 regrets 子遞迴期間不變 → frame.strat
         // 與「移後計算」逐位元相同;提早取得 σ 僅為 forward-reach 傳播)。
-        regret_matching_into(&mut frame.strat, &mut frame.denom, node.regrets(), num_actions);
+        regret_matching_into(
+            &mut frame.strat,
+            &mut frame.denom,
+            node.regrets(),
+            num_actions,
+        );
         // forward reach:acting(= 英雄)reach × σ[a] 傳入子,對手 reach 原樣(§M10)。
         let acting = node.player();
-        let r_acting = if acting == PLAYER_OOP as usize { r_oop } else { r_ip };
+        let r_acting = if acting == PLAYER_OOP as usize {
+            r_oop
+        } else {
+            r_ip
+        };
         for a in 0..num_actions {
             let (lo, hi) = (a * num_hands, (a + 1) * num_hands);
             let base = a * num_hands;
-            let child_acting: Vec<f32> =
-                (0..num_hands).map(|h| r_acting[h] * frame.strat[base + h]).collect();
+            let child_acting: Vec<f32> = (0..num_hands)
+                .map(|h| r_acting[h] * frame.strat[base + h])
+                .collect();
             let (cro, cri) = if acting == PLAYER_OOP as usize {
                 (child_acting.as_slice(), r_ip)
             } else {
                 (r_oop, child_acting.as_slice())
             };
             ddls_recursive(
-                &mut frame.cfv[lo..hi], game, children.start + a, player, cfreach, cro, cri,
-                params, d, cfg, net, tail,
+                &mut frame.cfv[lo..hi],
+                game,
+                children.start + a,
+                player,
+                cfreach,
+                cro,
+                cri,
+                params,
+                d,
+                cfg,
+                turn_net,
+                river_net,
+                tail,
             );
         }
         // node CFV = Σ_a σ[a]·cfv[a](共用 oracle SIMD)。
-        crate::simd::node_cfv_mac(&mut result[..num_hands], &frame.strat, &frame.cfv, num_actions);
+        crate::simd::node_cfv_mac(
+            &mut result[..num_hands],
+            &frame.strat,
+            &frame.cfv,
+            num_actions,
+        );
         // DCFR+ 累積更新(f32 路徑,逐字鏡像 oracle solver.rs:765-790)。
         let gamma = params.gamma_t;
         {
@@ -653,11 +800,20 @@ fn ddls_recursive(
         }
     } else {
         // 對手節點(共用 oracle 路徑;無鎖):策略乘進 reach,遞迴後加總,不更新累積量。
-        regret_matching_into(&mut frame.strat, &mut frame.denom, node.regrets(), num_actions);
+        regret_matching_into(
+            &mut frame.strat,
+            &mut frame.denom,
+            node.regrets(),
+            num_actions,
+        );
         let row_size = cfreach.len();
         // ②b §M10:對手(= acting)forward reach 需 **純** σ → 於 cfreach 乘入前快照。
         let acting = node.player();
-        let r_acting = if acting == PLAYER_OOP as usize { r_oop } else { r_ip };
+        let r_acting = if acting == PLAYER_OOP as usize {
+            r_oop
+        } else {
+            r_ip
+        };
         let pure_sigma = frame.strat.clone();
         // oracle:σ ← σ × cfreach(= 子 cfreach)—— 原樣不動。
         for a in 0..num_actions {
@@ -672,16 +828,28 @@ fn ddls_recursive(
             // forward reach:對手 reach × 純 σ[a];英雄 reach 原樣。
             // ⚠️ 用 row_size(= acting 對手手數),非 num_hands(= 英雄手數):OOP/IP range 手數常不同,
             // 誤用 num_hands 會越界 panic(num_hands>row_size)或截斷 reach(num_hands<row_size)。
-            let child_acting: Vec<f32> =
-                (0..row_size).map(|h| r_acting[h] * pure_sigma[a * row_size + h]).collect();
+            let child_acting: Vec<f32> = (0..row_size)
+                .map(|h| r_acting[h] * pure_sigma[a * row_size + h])
+                .collect();
             let (cro, cri) = if acting == PLAYER_OOP as usize {
                 (child_acting.as_slice(), r_ip)
             } else {
                 (r_oop, child_acting.as_slice())
             };
             ddls_recursive(
-                &mut frame.cfv[lo..hi], game, children.start + a, player, &frame.strat[rlo..rhi],
-                cro, cri, params, d, cfg, net, tail,
+                &mut frame.cfv[lo..hi],
+                game,
+                children.start + a,
+                player,
+                &frame.strat[rlo..rhi],
+                cro,
+                cri,
+                params,
+                d,
+                cfg,
+                turn_net,
+                river_net,
+                tail,
             );
         }
         crate::simd::node_cfv_sum(&mut result[..num_hands], &frame.cfv, num_actions);
@@ -692,7 +860,42 @@ fn ddls_recursive(
 ///
 /// `cfg` 全 false ⇒ 無截斷 ⇒ 與 `run_iterations` **逐位元相等(TB-1)**。副作用 = 樹上累積策略/遺憾更新;
 /// 收尾平均策略仍用既有 [`SlabGame::finalize`]。**前提**:非壓縮、無鎖(`debug_assert` 於 `ddls_recursive`)。
-pub fn ddls_run_iterations(game: &mut SlabGame, net: &dyn CfvNet, cfg: &DdlsConfig, num_iterations: u32) {
+pub fn ddls_run_iterations(
+    game: &mut SlabGame,
+    net: &dyn CfvNet,
+    cfg: &DdlsConfig,
+    num_iterations: u32,
+) {
+    assert!(
+        !game.turn_subtrees_truncated(),
+        "ddls_run_iterations requires a full arena; use ddls_run_iterations_flop"
+    );
+    ddls_run_iterations_core(game, net, net, cfg, num_iterations);
+}
+
+pub fn ddls_run_iterations_flop(
+    game: &mut SlabGame,
+    turn_net: &dyn CfvNet,
+    river_net: &dyn CfvNet,
+    cfg: &DdlsConfig,
+    num_iterations: u32,
+) {
+    if game.turn_subtrees_truncated() {
+        assert!(
+            cfg.truncate_at_turn,
+            "ddls_run_iterations_flop truncated arena requires cfg.truncate_at_turn=true"
+        );
+    }
+    ddls_run_iterations_core(game, turn_net, river_net, cfg, num_iterations);
+}
+
+fn ddls_run_iterations_core(
+    game: &mut SlabGame,
+    turn_net: &dyn CfvNet,
+    river_net: &dyn CfvNet,
+    cfg: &DdlsConfig,
+    num_iterations: u32,
+) {
     let mut pool = vec![Scratch::default(); game.max_solve_depth + 1];
     for t in 0..num_iterations {
         // 折扣模式須鏡像 oracle solve_iteration:hs_dcfr_n=Some 時走 HS-DCFR,否則固定 DCFR+。
@@ -711,7 +914,18 @@ pub fn ddls_run_iterations(game: &mut SlabGame, net: &dyn CfvNet, cfg: &DdlsConf
             let root = game.root_index;
             let mut result = vec![0.0f32; num_hands];
             ddls_recursive(
-                &mut result, game, root, player, cfreach, r_oop, r_ip, &params, &d, cfg, net,
+                &mut result,
+                game,
+                root,
+                player,
+                cfreach,
+                r_oop,
+                r_ip,
+                &params,
+                &d,
+                cfg,
+                turn_net,
+                river_net,
                 &mut pool,
             );
         }
@@ -745,7 +959,11 @@ fn avg_strategy_local_into(out: &mut Vec<f32>, node: &SlabNode, num_actions: usi
         let base = a * row_size;
         for h in 0..row_size {
             let de = denom[h];
-            out[base + h] = if de > 0.0 { strategy[base + h] / de } else { default };
+            out[base + h] = if de > 0.0 {
+                strategy[base + h] / de
+            } else {
+                default
+            };
         }
     }
 }
@@ -762,13 +980,18 @@ fn ddls_avg_cfv_recursive(
     r_ip: &[f32],
     d: &EvalData,
     cfg: &DdlsConfig,
-    net: &dyn CfvNet,
+    turn_net: &dyn CfvNet,
+    river_net: &dyn CfvNet,
     scratch: &mut [Scratch],
 ) {
     let node = &game.node_arena[node_idx];
 
+    if is_turn_root_boundary(node, cfg) {
+        ddls_turn_root_splice(result, game, node, player, r_oop, r_ip, d, turn_net);
+        return;
+    }
     if is_river_root_boundary(node, cfg) {
-        ddls_river_root_splice(result, game, node, player, r_oop, r_ip, d, net);
+        ddls_river_root_splice(result, game, node, player, r_oop, r_ip, d, river_net);
         return;
     }
     if node.is_terminal() {
@@ -785,7 +1008,18 @@ fn ddls_avg_cfv_recursive(
 
     if num_actions == 1 && !is_chance {
         ddls_avg_cfv_recursive(
-            result, game, children.start, player, cfreach, r_oop, r_ip, d, cfg, net, scratch,
+            result,
+            game,
+            children.start,
+            player,
+            cfreach,
+            r_oop,
+            r_ip,
+            d,
+            cfg,
+            turn_net,
+            river_net,
+            scratch,
         );
         return;
     }
@@ -802,12 +1036,22 @@ fn ddls_avg_cfv_recursive(
         frame.strat.extend(cfreach.iter().map(|&x| x / cf));
         let mut batch_pbs: Vec<f32> = Vec::new();
         let mut batch_actions: Vec<usize> = Vec::new();
+        let mut turn_batch_pbs: Vec<f32> = Vec::new();
+        let mut turn_batch_actions: Vec<usize> = Vec::new();
         {
             let cfv = &mut frame.cfv;
             let strat: &[f32] = &frame.strat;
             for a in 0..num_actions {
                 let child = children.start + a;
-                if is_river_root_boundary(&game.node_arena[child], cfg) {
+                if is_turn_root_boundary(&game.node_arena[child], cfg) {
+                    turn_batch_pbs.extend_from_slice(&turn_root_pbs(
+                        game,
+                        &game.node_arena[child],
+                        r_oop,
+                        r_ip,
+                    ));
+                    turn_batch_actions.push(a);
+                } else if is_river_root_boundary(&game.node_arena[child], cfg) {
                     batch_pbs.extend_from_slice(&boundary_pbs_scattered(
                         game,
                         &game.node_arena[child],
@@ -819,13 +1063,30 @@ fn ddls_avg_cfv_recursive(
                 } else {
                     let (lo, hi) = (a * num_hands, (a + 1) * num_hands);
                     ddls_avg_cfv_recursive(
-                        &mut cfv[lo..hi], game, child, player, strat, r_oop, r_ip, d, cfg, net, tail,
+                        &mut cfv[lo..hi],
+                        game,
+                        child,
+                        player,
+                        strat,
+                        r_oop,
+                        r_ip,
+                        d,
+                        cfg,
+                        turn_net,
+                        river_net,
+                        tail,
                     );
                 }
             }
         }
         if !batch_actions.is_empty() {
-            let outs = net.boundary_cfv_batch(&batch_pbs, batch_actions.len());
+            assert_eq!(
+                batch_pbs.len(),
+                batch_actions.len() * PBS_INPUT_DIM,
+                "avg river batch PBS count"
+            );
+            let outs = river_net.boundary_cfv_batch(&batch_pbs, batch_actions.len());
+            validate_cfv_batch(&outs, batch_actions.len(), "avg river batch");
             for (i, &a) in batch_actions.iter().enumerate() {
                 let node_child = &game.node_arena[children.start + a];
                 let (lo, hi) = (a * num_hands, (a + 1) * num_hands);
@@ -844,6 +1105,30 @@ fn ddls_avg_cfv_recursive(
                 }
             }
         }
+        if !turn_batch_actions.is_empty() {
+            assert_eq!(
+                turn_batch_pbs.len(),
+                turn_batch_actions.len() * PBS_INPUT_DIM,
+                "avg turn batch PBS count"
+            );
+            let outs = turn_net.boundary_cfv_batch(&turn_batch_pbs, turn_batch_actions.len());
+            validate_cfv_batch(&outs, turn_batch_actions.len(), "avg turn batch");
+            for (i, &a) in turn_batch_actions.iter().enumerate() {
+                let node_child = &game.node_arena[children.start + a];
+                let (lo, hi) = (a * num_hands, (a + 1) * num_hands);
+                gather_turn_boundary_cfv_into(
+                    &mut frame.cfv[lo..hi],
+                    &outs[i],
+                    player,
+                    node_child,
+                    turn_root_pot(game, node_child),
+                    game,
+                );
+                for v in frame.cfv[lo..hi].iter_mut() {
+                    *v /= cf;
+                }
+            }
+        }
         chance_sum_with_iso(result, frame, node, player, num_hands, num_actions, d);
         return;
     }
@@ -852,29 +1137,53 @@ fn ddls_avg_cfv_recursive(
         // 英雄節點:平均策略 σ̄(取代 regret-matching);node CFV = Σ σ̄[a]·cfv[a];**不**累積。
         avg_strategy_local_into(&mut frame.strat, node, num_actions);
         let acting = node.player();
-        let r_acting = if acting == PLAYER_OOP as usize { r_oop } else { r_ip };
+        let r_acting = if acting == PLAYER_OOP as usize {
+            r_oop
+        } else {
+            r_ip
+        };
         for a in 0..num_actions {
             let (lo, hi) = (a * num_hands, (a + 1) * num_hands);
             let base = a * num_hands;
-            let child_acting: Vec<f32> =
-                (0..num_hands).map(|h| r_acting[h] * frame.strat[base + h]).collect();
+            let child_acting: Vec<f32> = (0..num_hands)
+                .map(|h| r_acting[h] * frame.strat[base + h])
+                .collect();
             let (cro, cri) = if acting == PLAYER_OOP as usize {
                 (child_acting.as_slice(), r_ip)
             } else {
                 (r_oop, child_acting.as_slice())
             };
             ddls_avg_cfv_recursive(
-                &mut frame.cfv[lo..hi], game, children.start + a, player, cfreach, cro, cri, d, cfg,
-                net, tail,
+                &mut frame.cfv[lo..hi],
+                game,
+                children.start + a,
+                player,
+                cfreach,
+                cro,
+                cri,
+                d,
+                cfg,
+                turn_net,
+                river_net,
+                tail,
             );
         }
-        crate::simd::node_cfv_mac(&mut result[..num_hands], &frame.strat, &frame.cfv, num_actions);
+        crate::simd::node_cfv_mac(
+            &mut result[..num_hands],
+            &frame.strat,
+            &frame.cfv,
+            num_actions,
+        );
     } else {
         // 對手節點:σ̄ 乘進 cfreach(子 cfreach);forward reach × 純 σ̄;node CFV = Σ cfv[a];**不**累積。
         avg_strategy_local_into(&mut frame.strat, node, num_actions);
         let row_size = cfreach.len();
         let acting = node.player();
-        let r_acting = if acting == PLAYER_OOP as usize { r_oop } else { r_ip };
+        let r_acting = if acting == PLAYER_OOP as usize {
+            r_oop
+        } else {
+            r_ip
+        };
         let pure_sigma = frame.strat.clone();
         for a in 0..num_actions {
             let base = a * row_size;
@@ -885,16 +1194,27 @@ fn ddls_avg_cfv_recursive(
         for a in 0..num_actions {
             let (lo, hi) = (a * num_hands, (a + 1) * num_hands);
             let (rlo, rhi) = (a * row_size, (a + 1) * row_size);
-            let child_acting: Vec<f32> =
-                (0..row_size).map(|h| r_acting[h] * pure_sigma[a * row_size + h]).collect();
+            let child_acting: Vec<f32> = (0..row_size)
+                .map(|h| r_acting[h] * pure_sigma[a * row_size + h])
+                .collect();
             let (cro, cri) = if acting == PLAYER_OOP as usize {
                 (child_acting.as_slice(), r_ip)
             } else {
                 (r_oop, child_acting.as_slice())
             };
             ddls_avg_cfv_recursive(
-                &mut frame.cfv[lo..hi], game, children.start + a, player, &frame.strat[rlo..rhi],
-                cro, cri, d, cfg, net, tail,
+                &mut frame.cfv[lo..hi],
+                game,
+                children.start + a,
+                player,
+                &frame.strat[rlo..rhi],
+                cro,
+                cri,
+                d,
+                cfg,
+                turn_net,
+                river_net,
+                tail,
             );
         }
         crate::simd::node_cfv_sum(&mut result[..num_hands], &frame.cfv, num_actions);
@@ -909,6 +1229,36 @@ pub fn ddls_bootstrap_root_cfv(
     cfg: &DdlsConfig,
     player: usize,
 ) -> Vec<f32> {
+    assert!(
+        !game.turn_subtrees_truncated(),
+        "ddls_bootstrap_root_cfv requires a full arena; use ddls_bootstrap_root_cfv_flop"
+    );
+    ddls_bootstrap_root_cfv_core(game, net, net, cfg, player)
+}
+
+pub fn ddls_bootstrap_root_cfv_flop(
+    game: &SlabGame,
+    turn_net: &dyn CfvNet,
+    river_net: &dyn CfvNet,
+    cfg: &DdlsConfig,
+    player: usize,
+) -> Vec<f32> {
+    if game.turn_subtrees_truncated() {
+        assert!(
+            cfg.truncate_at_turn,
+            "ddls_bootstrap_root_cfv_flop truncated arena requires cfg.truncate_at_turn=true"
+        );
+    }
+    ddls_bootstrap_root_cfv_core(game, turn_net, river_net, cfg, player)
+}
+
+fn ddls_bootstrap_root_cfv_core(
+    game: &SlabGame,
+    turn_net: &dyn CfvNet,
+    river_net: &dyn CfvNet,
+    cfg: &DdlsConfig,
+    player: usize,
+) -> Vec<f32> {
     let num_hands = game.private_cards[player].len();
     let d = game.eval_data();
     let cfreach = &game.initial_weights[player ^ 1];
@@ -917,7 +1267,18 @@ pub fn ddls_bootstrap_root_cfv(
     let mut pool = vec![Scratch::default(); game.max_solve_depth + 1];
     let mut result = vec![0.0f32; num_hands];
     ddls_avg_cfv_recursive(
-        &mut result, game, game.root_index, player, cfreach, r_oop, r_ip, &d, cfg, net, &mut pool,
+        &mut result,
+        game,
+        game.root_index,
+        player,
+        cfreach,
+        r_oop,
+        r_ip,
+        &d,
+        cfg,
+        turn_net,
+        river_net,
+        &mut pool,
     );
     result
 }
@@ -928,19 +1289,28 @@ pub fn ddls_bootstrap_root_cfv(
 struct HarvestNoNet;
 impl CfvNet for HarvestNoNet {
     fn boundary_cfv(&self, _pbs: &[f32]) -> CfvOutput {
-        CfvOutput { cfv_oop: vec![0.0; NUM_COMBOS], cfv_ip: vec![0.0; NUM_COMBOS] }
+        CfvOutput {
+            cfv_oop: vec![0.0; NUM_COMBOS],
+            cfv_ip: vec![0.0; NUM_COMBOS],
+        }
     }
 }
 
 /// per `private_cards[player]` 序 CFV → scatter 1326(÷pot;river 阻擋手歸 0),對齊 exporter 訓練標籤
 /// convention(river-initial 的 private_cards 本就無 river-阻擋手 → 1326 對應位 = 0)。
-fn scatter_cfv_river_blocked(cfv_ph: &[f32], cards: &[(Card, Card)], river: Card, pot: f32) -> Vec<f32> {
+fn scatter_cfv_blocked(
+    cfv_ph: &[f32],
+    cards: &[(Card, Card)],
+    blocked: &[Card],
+    pot: f32,
+) -> Vec<f32> {
     let mut out = vec![0.0f32; NUM_COMBOS];
     for (h, &(a, b)) in cards.iter().enumerate() {
-        if a == river || b == river {
+        if blocked.contains(&a) || blocked.contains(&b) {
             continue;
         }
-        out[combo_index(HoleCards::new(a, b).expect("private_cards combo 必相異"))] = cfv_ph[h] / pot;
+        out[combo_index(HoleCards::new(a, b).expect("private_cards combo 必相異"))] =
+            cfv_ph[h] / pot;
     }
     out
 }
@@ -957,7 +1327,15 @@ pub fn ddls_harvest_river_roots(game: &SlabGame) -> Vec<(Vec<f32>, Vec<f32>, Vec
     let mut pool = vec![Scratch::default(); game.max_solve_depth + 1];
     let r_oop = game.initial_weights[PLAYER_OOP as usize].clone();
     let r_ip = game.initial_weights[PLAYER_IP as usize].clone();
-    harvest_walk(game, game.root_index, &r_oop, &r_ip, &d, &mut pool, &mut out);
+    harvest_walk(
+        game,
+        game.root_index,
+        &r_oop,
+        &r_ip,
+        &d,
+        &mut pool,
+        &mut out,
+    );
     out
 }
 
@@ -974,26 +1352,64 @@ fn harvest_walk(
     out: &mut Vec<(Vec<f32>, Vec<f32>, Vec<f32>)>,
 ) {
     let node = &game.node_arena[node_idx];
-    let on = DdlsConfig { truncate_at_turn: false, truncate_at_river: true };
+    let on = DdlsConfig {
+        truncate_at_turn: false,
+        truncate_at_river: true,
+    };
     if is_river_root_boundary(node, &on) {
         let pbs = boundary_pbs_scattered(game, node, r_oop, r_ip, d);
         let pot = river_root_pot(game, node);
-        let off = DdlsConfig { truncate_at_turn: false, truncate_at_river: false };
+        let off = DdlsConfig {
+            truncate_at_turn: false,
+            truncate_at_river: false,
+        };
         let no_net = HarvestNoNet;
         let no = d.private_cards[PLAYER_OOP as usize].len();
         let ni = d.private_cards[PLAYER_IP as usize].len();
         // CFV rooted 於 river-root:player=OOP → hero 節點(cfreach=對手 IP reach);player=IP → 對手節點。
         let mut cfv_oop = vec![0.0f32; no];
         ddls_avg_cfv_recursive(
-            &mut cfv_oop, game, node_idx, PLAYER_OOP as usize, r_ip, r_oop, r_ip, d, &off, &no_net, pool,
+            &mut cfv_oop,
+            game,
+            node_idx,
+            PLAYER_OOP as usize,
+            r_ip,
+            r_oop,
+            r_ip,
+            d,
+            &off,
+            &no_net,
+            &no_net,
+            pool,
         );
         let mut cfv_ip = vec![0.0f32; ni];
         ddls_avg_cfv_recursive(
-            &mut cfv_ip, game, node_idx, PLAYER_IP as usize, r_oop, r_oop, r_ip, d, &off, &no_net, pool,
+            &mut cfv_ip,
+            game,
+            node_idx,
+            PLAYER_IP as usize,
+            r_oop,
+            r_oop,
+            r_ip,
+            d,
+            &off,
+            &no_net,
+            &no_net,
+            pool,
         );
         let river = node.river.expect("river-root river 已發");
-        let y_oop = scatter_cfv_river_blocked(&cfv_oop, &d.private_cards[PLAYER_OOP as usize], river, pot);
-        let y_ip = scatter_cfv_river_blocked(&cfv_ip, &d.private_cards[PLAYER_IP as usize], river, pot);
+        let blocked = [node.turn, Some(river)]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>();
+        let y_oop = scatter_cfv_blocked(
+            &cfv_oop,
+            &d.private_cards[PLAYER_OOP as usize],
+            &blocked,
+            pot,
+        );
+        let y_ip =
+            scatter_cfv_blocked(&cfv_ip, &d.private_cards[PLAYER_IP as usize], &blocked, pot);
         out.push((pbs, y_oop, y_ip));
         return;
     }
@@ -1011,7 +1427,11 @@ fn harvest_walk(
     let na = node.num_actions;
     let mut strat = Vec::new();
     avg_strategy_local_into(&mut strat, node, na);
-    let r_acting = if acting == PLAYER_OOP as usize { r_oop } else { r_ip };
+    let r_acting = if acting == PLAYER_OOP as usize {
+        r_oop
+    } else {
+        r_ip
+    };
     let nh = r_acting.len();
     let children = node.children.clone();
     for a in 0..na {
@@ -1060,6 +1480,43 @@ pub fn belief_update_action(
         new_acting.fill(u);
     }
     (new_acting, opponent_range.to_vec())
+}
+
+/// 依 acting range 對每手平均策略加權後，取樣一個公開動作。
+///
+/// `sample` 為 `[0, 1]` 的均勻樣本；range 不必已正規化，總權重只影響比例。
+/// 無有效機率時回傳動作 0，讓呼叫端可在合法樹上安全退化。
+pub fn sample_action_by_reach(
+    reach: &[f32],
+    strategy: &[f32],
+    num_actions: usize,
+    sample: f32,
+) -> usize {
+    assert!(num_actions > 0, "至少須有一個動作");
+    let num_hands = reach.len();
+    assert_eq!(
+        strategy.len(),
+        num_actions * num_hands,
+        "策略長度須 = num_actions × reach 長度"
+    );
+    let action_mass = |action: usize| {
+        (0..num_hands)
+            .map(|hand| reach[hand] * strategy[action * num_hands + hand])
+            .sum::<f32>()
+    };
+    let total: f32 = (0..num_actions).map(action_mass).sum();
+    if !total.is_finite() || total <= 0.0 {
+        return 0;
+    }
+    let target = sample.clamp(0.0, 1.0) * total;
+    let mut cumulative = 0.0;
+    for action in 0..num_actions {
+        cumulative += action_mass(action);
+        if target < cumulative {
+            return action;
+        }
+    }
+    num_actions - 1
 }
 
 /// **機會觀測 belief 更新**:chance 發了牌 `card`。
@@ -1171,6 +1628,30 @@ mod tests {
     use slab_nn::PBS_INPUT_DIM;
     use slab_tree::action_tree::{ActionTree, BoardState, TreeConfig};
     use slab_tree::bet_size::BetSizeOptions;
+    use std::panic::AssertUnwindSafe;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    #[cfg(feature = "inference")]
+    fn onnx_path_from_env() -> Option<String> {
+        let raw = std::env::var("SLAB_CFVNET_ONNX").ok()?;
+        let direct = std::path::Path::new(&raw);
+        if direct.is_absolute() || direct.exists() {
+            return Some(raw);
+        }
+
+        // cargo test 的 CWD 是 crate；讓 data/... 也能從 solver-lab 根目錄指定。
+        let workspace_relative = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join(direct);
+        if workspace_relative.exists() {
+            Some(workspace_relative.to_string_lossy().into_owned())
+        } else {
+            Some(raw)
+        }
+    }
 
     /// mock CfvNet:回 pot-normalised 全 0(證 splice plumbing,不需訓練網路)。
     struct ZeroNet;
@@ -1178,53 +1659,319 @@ mod tests {
         fn boundary_cfv(&self, pbs: &[f32]) -> CfvOutput {
             // mock 也驗 PBS 維度 → 讓 boundary_pbs/splice 維度錯在測試即曝露(非靜默忽略)。
             assert_eq!(pbs.len(), PBS_INPUT_DIM, "mock 驗 PBS 維度");
-            CfvOutput { cfv_oop: vec![0.0; NUM_COMBOS], cfv_ip: vec![0.0; NUM_COMBOS] }
+            CfvOutput {
+                cfv_oop: vec![0.0; NUM_COMBOS],
+                cfv_ip: vec![0.0; NUM_COMBOS],
+            }
         }
     }
 
-    fn chance_node(prev_player: u8, turn: Option<Card>, river: Option<Card>) -> SlabNode {
-        let mut n = SlabNode { player: PLAYER_CHANCE_FLAG | prev_player, ..Default::default() };
-        n.turn = turn;
-        n.river = river;
-        n
+    struct CountingNet {
+        calls: Arc<AtomicUsize>,
+        batch_calls: Arc<AtomicUsize>,
     }
 
+    impl CfvNet for CountingNet {
+        fn boundary_cfv(&self, pbs: &[f32]) -> CfvOutput {
+            assert_eq!(pbs.len(), PBS_INPUT_DIM);
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            CfvOutput {
+                cfv_oop: vec![0.0; NUM_COMBOS],
+                cfv_ip: vec![0.0; NUM_COMBOS],
+            }
+        }
+
+        fn boundary_cfv_batch(&self, pbs: &[f32], n: usize) -> Vec<CfvOutput> {
+            assert_eq!(pbs.len(), n * PBS_INPUT_DIM);
+            self.batch_calls.fetch_add(1, Ordering::Relaxed);
+            (0..n)
+                .map(|i| self.boundary_cfv(&pbs[i * PBS_INPUT_DIM..(i + 1) * PBS_INPUT_DIM]))
+                .collect()
+        }
+    }
+
+    #[cfg(feature = "inference")]
+    struct CountingOnnxNet {
+        inner: slab_nn::OnnxCfvNet,
+        single_calls: Arc<AtomicUsize>,
+        batch_calls: Arc<AtomicUsize>,
+        batch_samples: Arc<AtomicUsize>,
+        capture_armed: Arc<AtomicBool>,
+        captured: Arc<Mutex<Option<(ReachBatchStats, ReachBatchStats)>>>,
+    }
+
+    #[cfg(feature = "inference")]
+    #[derive(Clone, Debug)]
+    struct ReachBatchStats {
+        sum_min: f32,
+        sum_median: f32,
+        sum_max: f32,
+        nonzero_min: usize,
+        nonzero_median: usize,
+        nonzero_max: usize,
+        fractional_count_min: usize,
+        fractional_count_median: usize,
+        fractional_count_max: usize,
+        positive_min: f32,
+        positive_max: f32,
+    }
+
+    #[cfg(feature = "inference")]
+    fn capture_reach_stats(values: &[f32], n: usize, offset: usize) -> ReachBatchStats {
+        let mut sums = Vec::with_capacity(n);
+        let mut nonzeros = Vec::with_capacity(n);
+        let mut fractional = Vec::with_capacity(n);
+        let mut positives = Vec::new();
+        for row in values.chunks_exact(PBS_INPUT_DIM).take(n) {
+            let reach = &row[offset..offset + NUM_COMBOS];
+            sums.push(reach.iter().sum::<f32>());
+            nonzeros.push(reach.iter().filter(|&&v| v.abs() > 1e-7).count());
+            fractional.push(
+                reach
+                    .iter()
+                    .filter(|&&v| v > 1e-7 && v < 1.0 - 1e-7)
+                    .count(),
+            );
+            positives.extend(reach.iter().copied().filter(|&v| v > 1e-7));
+        }
+        sums.sort_by(f32::total_cmp);
+        nonzeros.sort_unstable();
+        fractional.sort_unstable();
+        let mid = n / 2;
+        ReachBatchStats {
+            sum_min: sums[0],
+            sum_median: sums[mid],
+            sum_max: sums[n - 1],
+            nonzero_min: nonzeros[0],
+            nonzero_median: nonzeros[mid],
+            nonzero_max: nonzeros[n - 1],
+            fractional_count_min: fractional[0],
+            fractional_count_median: fractional[mid],
+            fractional_count_max: fractional[n - 1],
+            positive_min: positives.iter().copied().fold(f32::INFINITY, f32::min),
+            positive_max: positives.iter().copied().fold(f32::NEG_INFINITY, f32::max),
+        }
+    }
+
+    #[cfg(feature = "inference")]
+    fn median_stats_key(prefix: &str, player: &str, s: &ReachBatchStats) -> String {
+        format!(
+            "{prefix}_reach_sum_{player}_min={:.6} {prefix}_reach_sum_{player}_median={:.6} {prefix}_reach_sum_{player}_max={:.6} {prefix}_reach_nonzero_{player}_min={} {prefix}_reach_nonzero_{player}_median={} {prefix}_reach_nonzero_{player}_max={} {prefix}_reach_fractional_{player}_min={} {prefix}_reach_fractional_{player}_median={} {prefix}_reach_fractional_{player}_max={} {prefix}_reach_positive_{player}_min={:.6} {prefix}_reach_positive_{player}_max={:.6}",
+            s.sum_min, s.sum_median, s.sum_max,
+            s.nonzero_min, s.nonzero_median, s.nonzero_max,
+            s.fractional_count_min, s.fractional_count_median, s.fractional_count_max,
+            s.positive_min, s.positive_max,
+        )
+    }
+
+    #[cfg(feature = "inference")]
+    impl CfvNet for CountingOnnxNet {
+        fn boundary_cfv(&self, pbs: &[f32]) -> CfvOutput {
+            self.single_calls.fetch_add(1, Ordering::Relaxed);
+            self.inner.boundary_cfv(pbs)
+        }
+
+        fn boundary_cfv_batch(&self, pbs: &[f32], n: usize) -> Vec<CfvOutput> {
+            self.batch_calls.fetch_add(1, Ordering::Relaxed);
+            self.batch_samples.fetch_add(n, Ordering::Relaxed);
+            if self.capture_armed.swap(false, Ordering::Relaxed) {
+                assert_eq!(n, 49, "TB-5 capture batch 須為 49 samples");
+                let oop = capture_reach_stats(pbs, n, 0);
+                let ip = capture_reach_stats(pbs, n, NUM_COMBOS);
+                let mut captured = self.captured.lock().unwrap();
+                *captured = Some((oop, ip));
+            }
+            self.inner.boundary_cfv_batch(pbs, n)
+        }
+    }
+
+    struct MalformedNet {
+        nan: bool,
+        short: bool,
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl CfvNet for MalformedNet {
+        fn boundary_cfv(&self, _pbs: &[f32]) -> CfvOutput {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            let len = if self.short {
+                NUM_COMBOS - 1
+            } else {
+                NUM_COMBOS
+            };
+            let value = if self.nan { f32::NAN } else { 1.0 };
+            CfvOutput {
+                cfv_oop: vec![value; len],
+                cfv_ip: vec![value; len],
+            }
+        }
+    }
+
+    fn tb3_e3_flop_game() -> SlabGame {
+        let card_config = CardConfig {
+            range: [
+                "QQ,99,AQs,KQs".parse::<Range>().unwrap(),
+                "QQ,99,AQs,KQs".parse::<Range>().unwrap(),
+            ],
+            flop: [
+                Card::new(Rank::Queen, Suit::Hearts),
+                Card::new(Rank::Eight, Suit::Diamonds),
+                Card::new(Rank::Three, Suit::Clubs),
+            ],
+            turn: None,
+            river: None,
+        };
+        let bet = BetSizeOptions::try_from(("75%", "")).unwrap();
+        let config = TreeConfig {
+            initial_state: BoardState::Flop,
+            starting_pot: 60,
+            effective_stack: 200,
+            rake_rate: 0.0,
+            rake_cap: 0.0,
+            flop_bet_sizes: [bet.clone(), bet.clone()],
+            turn_bet_sizes: [bet.clone(), bet.clone()],
+            river_bet_sizes: [bet.clone(), bet.clone()],
+            turn_donk_sizes: None,
+            river_donk_sizes: None,
+            add_allin_threshold: 0.0,
+            force_allin_threshold: 0.0,
+            merging_threshold: 0.1,
+        };
+        SlabGame::new(card_config, ActionTree::new(config).unwrap()).unwrap()
+    }
+
+    fn tb4_e3_flop_truncated_game() -> SlabGame {
+        let full = tb3_e3_flop_game();
+        SlabGame::new_ddls_flop_truncated(full.card_config, full.action_root).unwrap()
+    }
+
+    #[cfg(feature = "inference")]
     #[test]
-    fn boundary_detection_logic() {
-        let c = Card::new(Rank::Queen, Suit::Clubs);
-        let turn_cfg = DdlsConfig { truncate_at_turn: true, truncate_at_river: false };
-        let river_cfg = DdlsConfig { truncate_at_turn: false, truncate_at_river: true };
-        let both = DdlsConfig::next_street();
-        let none = DdlsConfig::default();
+    #[ignore = "TB-5 formal profile probe:需 cfvnet_turn.onnx"]
+    fn tb5_e3_truncated_onnx_profile_probe() {
+        let path = std::env::var("SLAB_TURN_CFVNET_ONNX")
+            .or_else(|_| std::env::var("SLAB_CFVNET_ONNX"))
+            .expect("需設定 SLAB_TURN_CFVNET_ONNX 或 SLAB_CFVNET_ONNX");
+        let iters = std::env::var("SLAB_TB5_ITERS")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or(1);
+        assert!(iters > 0, "SLAB_TB5_ITERS 必須 > 0");
 
-        // turn-deal(turn 未發,prev=OOP)。
-        let turn_deal = chance_node(PLAYER_OOP, None, None);
-        assert!(is_truncation_boundary(&turn_deal, &turn_cfg));
-        assert!(is_truncation_boundary(&turn_deal, &both));
-        assert!(!is_truncation_boundary(&turn_deal, &river_cfg));
-        assert!(!is_truncation_boundary(&turn_deal, &none));
+        let load_start = std::time::Instant::now();
+        let turn_net = CountingOnnxNet {
+            inner: slab_nn::OnnxCfvNet::from_file(&path).expect("載入 Turn-Net ONNX"),
+            single_calls: Arc::new(AtomicUsize::new(0)),
+            batch_calls: Arc::new(AtomicUsize::new(0)),
+            batch_samples: Arc::new(AtomicUsize::new(0)),
+            capture_armed: Arc::new(AtomicBool::new(true)),
+            captured: Arc::new(Mutex::new(None)),
+        };
+        let load_s = load_start.elapsed().as_secs_f64();
+        let river_calls = Arc::new(AtomicUsize::new(0));
+        let river_batches = Arc::new(AtomicUsize::new(0));
+        let river_net = CountingNet {
+            calls: river_calls.clone(),
+            batch_calls: river_batches.clone(),
+        };
+        let mut game = tb4_e3_flop_truncated_game();
+        let cfg = DdlsConfig {
+            truncate_at_turn: true,
+            truncate_at_river: false,
+        };
 
-        // river-deal(turn 已發、river 未發,prev=IP)。
-        let river_deal = chance_node(PLAYER_IP, Some(c), None);
-        assert!(is_truncation_boundary(&river_deal, &river_cfg));
-        assert!(is_truncation_boundary(&river_deal, &both));
-        assert!(!is_truncation_boundary(&river_deal, &turn_cfg));
+        let run_start = std::time::Instant::now();
+        ddls_run_iterations_flop(&mut game, &turn_net, &river_net, &cfg, iters);
+        let run_s = run_start.elapsed().as_secs_f64();
+        let run_reach = turn_net
+            .captured
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("run 首個 turn batch capture");
+        turn_net.captured.lock().unwrap().take();
+        turn_net.capture_armed.store(true, Ordering::Relaxed);
 
-        // all-in 跨街自動發牌(prev = PLAYER_CHANCE=2)→ 守衛排除。
-        let allin_deal = chance_node(slab_core::PLAYER_CHANCE, None, None);
-        assert!(!is_truncation_boundary(&allin_deal, &both), "all-in 自動發牌不可為邊界(H4)");
-
-        // 非 chance(player 節點)→ 永不為邊界。
-        let player_node = SlabNode { player: PLAYER_OOP, ..Default::default() };
-        assert!(!is_truncation_boundary(&player_node, &both));
-        // 終端 → 永不為邊界。
-        let terminal = SlabNode { player: slab_core::PLAYER_TERMINAL_FLAG | PLAYER_OOP, ..Default::default() };
-        assert!(!is_truncation_boundary(&terminal, &both));
+        let profile_start = std::time::Instant::now();
+        let oop =
+            ddls_bootstrap_root_cfv_flop(&game, &turn_net, &river_net, &cfg, PLAYER_OOP as usize);
+        let ip =
+            ddls_bootstrap_root_cfv_flop(&game, &turn_net, &river_net, &cfg, PLAYER_IP as usize);
+        let profile_s = profile_start.elapsed().as_secs_f64();
+        let profile_reach = turn_net
+            .captured
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("profile 首個 turn batch capture");
+        let scalar = |values: &[f32], weights: &[f32]| {
+            values
+                .iter()
+                .zip(weights)
+                .map(|(v, w)| *v * *w)
+                .sum::<f32>()
+        };
+        let oop_value = scalar(&oop, &game.initial_weights[PLAYER_OOP as usize]);
+        let ip_value = scalar(&ip, &game.initial_weights[PLAYER_IP as usize]);
+        let pot = game.tree_config.starting_pot as f32;
+        let zero_sum_gap = oop_value + ip_value;
+        let root = game.root_average_strategy();
+        let hands = game.private_cards[PLAYER_OOP as usize].len();
+        let root_freqs: Vec<f32> = (0..game.node_arena[game.root_index].num_actions)
+            .map(|a| {
+                root[a * hands..(a + 1) * hands]
+                    .iter()
+                    .zip(&game.initial_weights[PLAYER_OOP as usize])
+                    .map(|(s, w)| s * w)
+                    .sum::<f32>()
+                    / game.initial_weights[PLAYER_OOP as usize]
+                        .iter()
+                        .sum::<f32>()
+            })
+            .collect();
+        let finite = [load_s, run_s, profile_s].into_iter().all(f64::is_finite)
+            && [oop_value, ip_value, zero_sum_gap]
+                .into_iter()
+                .all(f32::is_finite)
+            && root_freqs.iter().all(|v| v.is_finite())
+            && oop.iter().chain(&ip).all(|v| v.is_finite());
+        assert!(finite, "TB-5 profile 數值必須 finite");
+        assert!(!root_freqs.is_empty() && root_freqs.iter().all(|v| *v >= 0.0 && *v <= 1.0));
+        assert!(zero_sum_gap.is_finite());
+        assert_eq!(
+            river_calls.load(Ordering::Relaxed),
+            0,
+            "river ZeroNet wrapper 不應被呼叫"
+        );
+        assert_eq!(
+            river_batches.load(Ordering::Relaxed),
+            0,
+            "river batch 不應被呼叫"
+        );
+        eprintln!(
+            "TB5_PROFILE load_s={load_s:.6} run_s={run_s:.6} profile_s={profile_s:.6} iters={iters} nodes={} arena_bytes={} turn_single_calls={} turn_batch_calls={} turn_batch_samples={} root_freqs={:?} oop_value={oop_value:.6} ip_value={ip_value:.6} zero_sum_gap={zero_sum_gap:.6} oop_value_per_pot={:.6} ip_value_per_pot={:.6} zero_sum_gap_per_pot={:.6} {} {} {} {}",
+            game.node_arena.len(),
+            game.memory_usage(),
+            turn_net.single_calls.load(Ordering::Relaxed),
+            turn_net.batch_calls.load(Ordering::Relaxed),
+            turn_net.batch_samples.load(Ordering::Relaxed),
+            root_freqs,
+            oop_value / pot,
+            ip_value / pot,
+            zero_sum_gap / pot,
+            median_stats_key("run", "oop", &run_reach.0),
+            median_stats_key("run", "ip", &run_reach.1),
+            median_stats_key("profile", "oop", &profile_reach.0),
+            median_stats_key("profile", "ip", &profile_reach.1),
+        );
     }
 
     fn tiny_turn_game() -> SlabGame {
         let card_config = CardConfig {
-            range: ["QQ+,AKs".parse::<Range>().unwrap(), "KK+,AQs+".parse::<Range>().unwrap()],
+            range: [
+                "QQ+,AKs".parse::<Range>().unwrap(),
+                "KK+,AQs+".parse::<Range>().unwrap(),
+            ],
             flop: [
                 Card::new(Rank::Ten, Suit::Diamonds),
                 Card::new(Rank::Nine, Suit::Diamonds),
@@ -1252,43 +1999,6 @@ mod tests {
         SlabGame::new(card_config, ActionTree::new(config).unwrap()).unwrap()
     }
 
-    #[test]
-    fn boundary_pbs_and_splice_well_formed() {
-        let game = tiny_turn_game();
-        // river-deal 邊界節點(turn = 賽局的 turn、river 未發)。
-        let node = chance_node(PLAYER_OOP, game.card_config.turn, None);
-        let r = vec![0.25f32; NUM_COMBOS];
-        let pbs = boundary_pbs(&game, &node, &r, &r);
-        assert_eq!(pbs.len(), PBS_INPUT_DIM, "PBS 須 {PBS_INPUT_DIM} 維");
-
-        let out = cfvnet_boundary(&game, &node, &r, &r, &ZeroNet);
-        assert!(out.is_well_formed(), "splice 輸出須 oop/ip 各 {NUM_COMBOS} 長");
-    }
-
-    /// 整合 sanity:真 turn-initial 樹掃 node_arena → river-deal chance 節點在 truncate_at_river 下為邊界,
-    /// 且 player/terminal 節點永不為邊界;truncate_at_turn-only / 全 false 時 0 邊界(turn 已發,無 turn-deal)。
-    #[test]
-    fn boundary_scan_on_real_turn_tree() {
-        let game = tiny_turn_game();
-        let river_cfg = DdlsConfig { truncate_at_turn: false, truncate_at_river: true };
-        let turn_only = DdlsConfig { truncate_at_turn: true, truncate_at_river: false };
-        let none = DdlsConfig::default();
-
-        let mut n_river = 0usize;
-        for node in &game.node_arena {
-            if is_truncation_boundary(node, &river_cfg) {
-                n_river += 1;
-                // 邊界必為 chance + river-deal。
-                assert!(node.player & PLAYER_CHANCE_FLAG != 0);
-                assert!(node.turn.is_some() && node.river.is_none());
-            }
-            // turn-only 與 none 在 turn-initial 樹中應 0 邊界(無 turn-deal chance)。
-            assert!(!is_truncation_boundary(node, &turn_only));
-            assert!(!is_truncation_boundary(node, &none));
-        }
-        assert!(n_river > 0, "turn-initial 樹應有 ≥1 river-deal 邊界");
-    }
-
     // ── option (b) river-root 截斷主路徑 ──────────────────────────────────────
 
     /// mock CfvNet:回 pot-normalised 常數 `c`(供驗 ×pot 換算)。
@@ -1296,13 +2006,19 @@ mod tests {
     impl CfvNet for ConstNet {
         fn boundary_cfv(&self, pbs: &[f32]) -> CfvOutput {
             assert_eq!(pbs.len(), PBS_INPUT_DIM, "mock 驗 PBS 維度");
-            CfvOutput { cfv_oop: vec![self.0; NUM_COMBOS], cfv_ip: vec![self.0; NUM_COMBOS] }
+            CfvOutput {
+                cfv_oop: vec![self.0; NUM_COMBOS],
+                cfv_ip: vec![self.0; NUM_COMBOS],
+            }
         }
     }
 
     /// 合成 river-root 節點(turn=Qc、river=Ah,與 tiny_turn_game flop Td9d6h 不衝突)。
     fn river_root_node(player: u8, prev: Action, amount: i32) -> SlabNode {
-        let mut n = SlabNode { player, ..Default::default() };
+        let mut n = SlabNode {
+            player,
+            ..Default::default()
+        };
         n.prev_action = prev;
         n.turn = Some(Card::new(Rank::Queen, Suit::Clubs));
         n.river = Some(Card::new(Rank::Ace, Suit::Hearts));
@@ -1314,7 +2030,10 @@ mod tests {
     fn river_root_boundary_detection() {
         let river = Card::new(Rank::Ace, Suit::Hearts);
         let turn = Card::new(Rank::Queen, Suit::Clubs);
-        let on = DdlsConfig { truncate_at_turn: false, truncate_at_river: true };
+        let on = DdlsConfig {
+            truncate_at_turn: false,
+            truncate_at_river: true,
+        };
         let off = DdlsConfig::default();
 
         // 策略性 river-root(決策、prev=Chance(river)、river 已發)→ 邊界。
@@ -1323,7 +2042,10 @@ mod tests {
         assert!(!is_river_root_boundary(&rr, &off), "truncate 關 → 非邊界");
 
         // truncate_at_turn-only 不啟用 river 截斷(option (b) 只看 truncate_at_river)。
-        let turn_only = DdlsConfig { truncate_at_turn: true, truncate_at_river: false };
+        let turn_only = DdlsConfig {
+            truncate_at_turn: true,
+            truncate_at_river: false,
+        };
         assert!(!is_river_root_boundary(&rr, &turn_only));
 
         // turn-root(prev=Chance(turn)、river 未發)→ 非 river-root 邊界。
@@ -1332,8 +2054,15 @@ mod tests {
         assert!(!is_river_root_boundary(&tr, &on));
 
         // all-in showdown river-root(終端)→ 終端排除(H4 免守衛)。
-        let term = river_root_node(slab_core::PLAYER_TERMINAL_FLAG | PLAYER_OOP, Action::Chance(river), 0);
-        assert!(!is_river_root_boundary(&term, &on), "all-in showdown river-root 非邊界(H4)");
+        let term = river_root_node(
+            slab_core::PLAYER_TERMINAL_FLAG | PLAYER_OOP,
+            Action::Chance(river),
+            0,
+        );
+        assert!(
+            !is_river_root_boundary(&term, &on),
+            "all-in showdown river-root 非邊界(H4)"
+        );
 
         // river chance 節點(chance、river 未發)→ 非邊界(chance 排除)。
         let mut rc = river_root_node(PLAYER_CHANCE_FLAG | PLAYER_OOP, Action::Chance(turn), 0);
@@ -1342,11 +2071,15 @@ mod tests {
 
         // river 內較深決策(prev≠Chance)→ 非街道根 → 非邊界。
         let deep = river_root_node(PLAYER_IP, Action::Bet(60), 60);
-        assert!(!is_river_root_boundary(&deep, &on), "river 內較深決策非 river-root");
+        assert!(
+            !is_river_root_boundary(&deep, &on),
+            "river 內較深決策非 river-root"
+        );
 
         // 病態:chance 旗標 + prev=Chance + river 已發(架構上不存在 → river chance 節點 river 必未發;
         //   但驗 chance 守衛優先短路,即使 prev/river 同時成立也排除)。
-        let chance_with_river = river_root_node(PLAYER_CHANCE_FLAG | PLAYER_OOP, Action::Chance(river), 0);
+        let chance_with_river =
+            river_root_node(PLAYER_CHANCE_FLAG | PLAYER_OOP, Action::Chance(river), 0);
         assert!(
             !is_river_root_boundary(&chance_with_river, &on),
             "chance 旗標優先排除(即使 prev=Chance、river 已發)"
@@ -1354,19 +2087,570 @@ mod tests {
     }
 
     #[test]
+    fn tb2_turn_root_boundary_detection() {
+        let turn = Card::new(Rank::Queen, Suit::Clubs);
+        let on = DdlsConfig {
+            truncate_at_turn: true,
+            truncate_at_river: false,
+        };
+        let off = DdlsConfig::default();
+
+        let mut root = river_root_node(PLAYER_OOP, Action::Chance(turn), 30);
+        root.river = None;
+        assert!(is_turn_root_boundary(&root, &on));
+        assert!(!is_turn_root_boundary(&root, &off));
+
+        let mut chance = river_root_node(PLAYER_CHANCE_FLAG | PLAYER_OOP, Action::Chance(turn), 30);
+        chance.river = None;
+        chance.player |= PLAYER_CHANCE_FLAG;
+        assert!(!is_turn_root_boundary(&chance, &on));
+        let mut terminal =
+            river_root_node(PLAYER_TERMINAL_FLAG | PLAYER_OOP, Action::Chance(turn), 30);
+        terminal.river = None;
+        terminal.player |= PLAYER_TERMINAL_FLAG;
+        assert!(!is_turn_root_boundary(&terminal, &on));
+        let mut all_in = river_root_node(PLAYER_OOP, Action::Chance(turn), 30);
+        all_in.river = None;
+        all_in.prev_action = Action::AllIn(200);
+        assert!(!is_turn_root_boundary(&all_in, &on));
+        let river = river_root_node(PLAYER_OOP, Action::Chance(turn), 30);
+        assert!(!is_turn_root_boundary(&river, &on));
+    }
+
+    #[test]
+    fn tb2_turn_root_pbs_and_gather_map_sentinel_values() {
+        let game = tiny_turn_game();
+        let turn = game.card_config.turn.unwrap();
+        let mut node = river_root_node(PLAYER_OOP, Action::Chance(turn), 30);
+        node.river = None;
+        let oop_reach: Vec<f32> = (0..game.private_cards[0].len())
+            .map(|i| 1000.0 + i as f32)
+            .collect();
+        let ip_reach: Vec<f32> = (0..game.private_cards[1].len())
+            .map(|i| 2000.0 + i as f32)
+            .collect();
+        let pbs = turn_root_pbs(&game, &node, &oop_reach, &ip_reach);
+        assert_eq!(pbs.len(), PBS_INPUT_DIM);
+        let board = &pbs[2652..2912];
+        for (slot, card) in game.card_config.flop.iter().enumerate() {
+            let row = &board[slot * 52..(slot + 1) * 52];
+            assert_eq!(row[card.index() as usize], 1.0);
+            assert_eq!(row.iter().filter(|&&v| v != 0.0).count(), 1);
+        }
+        let turn_row = &board[3 * 52..4 * 52];
+        assert_eq!(turn_row[turn.index() as usize], 1.0);
+        assert_eq!(turn_row.iter().filter(|&&v| v != 0.0).count(), 1);
+        assert!(board[4 * 52..5 * 52].iter().all(|&v| v == 0.0));
+        assert_eq!(&pbs[2912..2915], &[0.0, 1.0, 0.0]);
+        for (i, &(a, b)) in game.private_cards[0].iter().enumerate() {
+            let k = combo_index(HoleCards::new(a, b).unwrap());
+            assert_eq!(
+                pbs[k],
+                if a == turn || b == turn {
+                    0.0
+                } else {
+                    oop_reach[i]
+                }
+            );
+        }
+        for (i, &(a, b)) in game.private_cards[1].iter().enumerate() {
+            let k = combo_index(HoleCards::new(a, b).unwrap());
+            assert_eq!(
+                pbs[NUM_COMBOS + k],
+                if a == turn || b == turn {
+                    0.0
+                } else {
+                    ip_reach[i]
+                }
+            );
+        }
+        let mut out = CfvOutput {
+            cfv_oop: vec![0.0; NUM_COMBOS],
+            cfv_ip: vec![0.0; NUM_COMBOS],
+        };
+        for (k, v) in out.cfv_oop.iter_mut().enumerate() {
+            *v = 3000.0 + k as f32;
+        }
+        for (k, v) in out.cfv_ip.iter_mut().enumerate() {
+            *v = 7000.0 + k as f32;
+        }
+        let expected_pot = 160.0f32;
+        assert_eq!(turn_root_pot(&game, &node), expected_pot);
+        let mut gathered = vec![f32::NAN; game.private_cards[0].len()];
+        gather_turn_boundary_cfv_into(
+            &mut gathered,
+            &out,
+            PLAYER_OOP as usize,
+            &node,
+            expected_pot,
+            &game,
+        );
+        for (i, &(a, b)) in game.private_cards[0].iter().enumerate() {
+            let k = combo_index(HoleCards::new(a, b).unwrap());
+            assert_eq!(
+                gathered[i],
+                if a == turn || b == turn {
+                    0.0
+                } else {
+                    (3000.0 + k as f32) * expected_pot
+                }
+            );
+        }
+        let mut gathered_ip = vec![f32::NAN; game.private_cards[1].len()];
+        gather_turn_boundary_cfv_into(
+            &mut gathered_ip,
+            &out,
+            PLAYER_IP as usize,
+            &node,
+            expected_pot,
+            &game,
+        );
+        for (i, &(a, b)) in game.private_cards[1].iter().enumerate() {
+            let k = combo_index(HoleCards::new(a, b).unwrap());
+            assert_eq!(
+                gathered_ip[i],
+                if a == turn || b == turn {
+                    0.0
+                } else {
+                    (7000.0 + k as f32) * expected_pot
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn tb3_flop_runtime_routes_boundary_batches_by_street() {
+        let turn_calls = Arc::new(AtomicUsize::new(0));
+        let turn_batches = Arc::new(AtomicUsize::new(0));
+        let river_calls = Arc::new(AtomicUsize::new(0));
+        let river_batches = Arc::new(AtomicUsize::new(0));
+        let turn_net = CountingNet {
+            calls: turn_calls.clone(),
+            batch_calls: turn_batches.clone(),
+        };
+        let river_net = CountingNet {
+            calls: river_calls.clone(),
+            batch_calls: river_batches.clone(),
+        };
+
+        let mut turn_only = tb3_e3_flop_game();
+        ddls_run_iterations_flop(
+            &mut turn_only,
+            &turn_net,
+            &river_net,
+            &DdlsConfig {
+                truncate_at_turn: true,
+                truncate_at_river: false,
+            },
+            2,
+        );
+        assert!(turn_batches.load(Ordering::Relaxed) > 0);
+        assert!(turn_calls.load(Ordering::Relaxed) > 0);
+        assert_eq!(river_batches.load(Ordering::Relaxed), 0);
+        assert_eq!(river_calls.load(Ordering::Relaxed), 0);
+        assert!(turn_only
+            .node_arena
+            .iter()
+            .flat_map(|n| n.strategy())
+            .all(|v| v.is_finite()));
+
+        let turn_calls = Arc::new(AtomicUsize::new(0));
+        let turn_batches = Arc::new(AtomicUsize::new(0));
+        let river_calls = Arc::new(AtomicUsize::new(0));
+        let river_batches = Arc::new(AtomicUsize::new(0));
+        let turn_net = CountingNet {
+            calls: turn_calls.clone(),
+            batch_calls: turn_batches.clone(),
+        };
+        let river_net = CountingNet {
+            calls: river_calls.clone(),
+            batch_calls: river_batches.clone(),
+        };
+        let avg_game = tb3_e3_flop_game();
+        let d = avg_game.eval_data();
+        let mut avg_result = vec![0.0; avg_game.private_cards[0].len()];
+        let mut scratch = vec![Scratch::default(); avg_game.max_solve_depth + 1];
+        let avg_cfg = DdlsConfig {
+            truncate_at_turn: true,
+            truncate_at_river: false,
+        };
+        ddls_avg_cfv_recursive(
+            &mut avg_result,
+            &avg_game,
+            avg_game.root_index,
+            PLAYER_OOP as usize,
+            &avg_game.initial_weights[PLAYER_IP as usize],
+            &avg_game.initial_weights[PLAYER_OOP as usize],
+            &avg_game.initial_weights[PLAYER_IP as usize],
+            &d,
+            &avg_cfg,
+            &turn_net,
+            &river_net,
+            &mut scratch,
+        );
+        assert!(turn_batches.load(Ordering::Relaxed) > 0);
+        assert!(turn_calls.load(Ordering::Relaxed) > 0);
+        assert_eq!(river_batches.load(Ordering::Relaxed), 0);
+        assert_eq!(river_calls.load(Ordering::Relaxed), 0);
+        assert!(avg_result.iter().all(|v| v.is_finite()));
+
+        let turn_calls = Arc::new(AtomicUsize::new(0));
+        let turn_batches = Arc::new(AtomicUsize::new(0));
+        let river_calls = Arc::new(AtomicUsize::new(0));
+        let river_batches = Arc::new(AtomicUsize::new(0));
+        let turn_net = CountingNet {
+            calls: turn_calls.clone(),
+            batch_calls: turn_batches.clone(),
+        };
+        let river_net = CountingNet {
+            calls: river_calls.clone(),
+            batch_calls: river_batches.clone(),
+        };
+        let mut river_only = tb3_e3_flop_game();
+        ddls_run_iterations_flop(
+            &mut river_only,
+            &turn_net,
+            &river_net,
+            &DdlsConfig {
+                truncate_at_turn: false,
+                truncate_at_river: true,
+            },
+            2,
+        );
+        assert_eq!(turn_batches.load(Ordering::Relaxed), 0);
+        assert_eq!(turn_calls.load(Ordering::Relaxed), 0);
+        assert!(river_batches.load(Ordering::Relaxed) > 0);
+        assert!(river_calls.load(Ordering::Relaxed) > 0);
+        assert!(river_only
+            .node_arena
+            .iter()
+            .flat_map(|n| n.strategy())
+            .all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn tb4_truncated_flop_retains_only_turn_boundaries_and_reduces_memory() {
+        let full = tb3_e3_flop_game();
+        let full_nodes = full.node_arena.len();
+        let full_memory = full.memory_usage();
+        let truncated = tb4_e3_flop_truncated_game();
+        let truncated_nodes = truncated.node_arena.len();
+        let truncated_memory = truncated.memory_usage();
+        assert!(truncated_nodes < full_nodes);
+        assert!(truncated_memory < full_memory);
+        let mut boundaries = 0usize;
+        for node in &truncated.node_arena {
+            if node.turn.is_some()
+                && node.river.is_none()
+                && matches!(node.prev_action, Action::Chance(_))
+            {
+                assert!(!node.is_terminal() && !node.is_chance());
+                assert!(node.children.is_empty());
+                assert_eq!(node.num_actions, 0);
+                boundaries += 1;
+            }
+            assert!(
+                node.river.is_none(),
+                "truncated flop arena must contain no river node"
+            );
+        }
+        assert!(boundaries > 0);
+        eprintln!(
+            "[TB-4] full nodes={full_nodes} truncated nodes={truncated_nodes} reduction={:.2}% full_mem={} truncated_mem={} reduction={:.2}%",
+            100.0 * (full_nodes - truncated_nodes) as f64 / full_nodes as f64,
+            full_memory,
+            truncated_memory,
+            100.0 * (full_memory - truncated_memory) as f64 / full_memory as f64,
+        );
+    }
+
+    #[test]
+    fn tb4_truncated_ddls_turn_net_runs_finite_and_full_apis_fail_fast() {
+        let mut game = tb4_e3_flop_truncated_game();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let batches = Arc::new(AtomicUsize::new(0));
+        let net = CountingNet {
+            calls: calls.clone(),
+            batch_calls: batches.clone(),
+        };
+        ddls_run_iterations_flop(
+            &mut game,
+            &net,
+            &net,
+            &DdlsConfig {
+                truncate_at_turn: true,
+                truncate_at_river: false,
+            },
+            2,
+        );
+        assert!(calls.load(Ordering::Relaxed) > 0);
+        assert!(batches.load(Ordering::Relaxed) > 0);
+        assert!(game
+            .node_arena
+            .iter()
+            .flat_map(|n| n.strategy())
+            .all(|v| v.is_finite()));
+
+        let mut full = tb3_e3_flop_game();
+        assert!(std::panic::catch_unwind(AssertUnwindSafe(|| full.run_iterations(1))).is_ok());
+        let mut truncated = tb4_e3_flop_truncated_game();
+        assert!(
+            std::panic::catch_unwind(AssertUnwindSafe(|| truncated.run_iterations(1))).is_err()
+        );
+        let panic = std::panic::catch_unwind(AssertUnwindSafe(|| truncated.solve_iteration(1)))
+            .expect_err("truncated solve_iteration must fail fast");
+        let message = panic
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| panic.downcast_ref::<&str>().copied())
+            .unwrap_or("");
+        assert!(
+            message.contains("SlabGame::solve_iteration is unavailable on a turn-truncated arena"),
+            "unexpected solve_iteration guard panic: {message}"
+        );
+        assert!(std::panic::catch_unwind(AssertUnwindSafe(|| truncated.finalize())).is_err());
+        assert!(
+            std::panic::catch_unwind(AssertUnwindSafe(|| truncated.compute_exploitability()))
+                .is_err()
+        );
+        assert!(std::panic::catch_unwind(
+            AssertUnwindSafe(|| truncated.expected_value_per_hand(0))
+        )
+        .is_err());
+        assert!(std::panic::catch_unwind(AssertUnwindSafe(|| truncated.current_ev())).is_err());
+        assert!(
+            std::panic::catch_unwind(AssertUnwindSafe(|| truncated.expected_values(0))).is_err()
+        );
+        assert!(
+            std::panic::catch_unwind(AssertUnwindSafe(|| truncated.reset_for_resolve())).is_err()
+        );
+        assert!(
+            std::panic::catch_unwind(AssertUnwindSafe(|| ddls_run_iterations(
+                &mut truncated,
+                &ZeroNet,
+                &DdlsConfig::default(),
+                1
+            )))
+            .is_err()
+        );
+        let mut truncated = tb4_e3_flop_truncated_game();
+        assert!(
+            std::panic::catch_unwind(AssertUnwindSafe(|| ddls_run_iterations_flop(
+                &mut truncated,
+                &ZeroNet,
+                &ZeroNet,
+                &DdlsConfig::default(),
+                1,
+            )))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn tb3_flop_river_only_blocks_turn_and_river_in_shared_helpers() {
+        let game = tb3_e3_flop_game();
+        let d = game.eval_data();
+        let node = river_root_node(
+            PLAYER_OOP,
+            Action::Chance(Card::new(Rank::Ace, Suit::Hearts)),
+            30,
+        );
+        let turn = node.turn.unwrap();
+        let river = node.river.unwrap();
+        let reach = vec![1.0f32; d.private_cards[PLAYER_OOP as usize].len()];
+        let scattered = boundary_pbs_scattered(&game, &node, &reach, &reach, &d);
+        for (i, &(a, b)) in d.private_cards[PLAYER_OOP as usize].iter().enumerate() {
+            let combo = combo_index(HoleCards::new(a, b).unwrap());
+            let expected = if a == turn || b == turn || a == river || b == river {
+                0.0
+            } else {
+                1.0
+            };
+            assert_eq!(scattered[combo], expected, "PBS blocked mapping combo {i}");
+        }
+        let out = CfvOutput {
+            cfv_oop: vec![7.0; NUM_COMBOS],
+            cfv_ip: vec![11.0; NUM_COMBOS],
+        };
+        let mut gathered = vec![0.0; d.private_cards[PLAYER_OOP as usize].len()];
+        gather_boundary_cfv_into(&mut gathered, &out, PLAYER_OOP as usize, &node, 1.0, &d);
+        for (i, &(a, b)) in d.private_cards[PLAYER_OOP as usize].iter().enumerate() {
+            assert_eq!(
+                gathered[i],
+                if a == turn || b == turn || a == river || b == river {
+                    0.0
+                } else {
+                    7.0
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn tb3_bootstrap_flop_routes_distinct_turn_and_river_nets() {
+        let turn_calls = Arc::new(AtomicUsize::new(0));
+        let river_calls = Arc::new(AtomicUsize::new(0));
+        let turn_batches = Arc::new(AtomicUsize::new(0));
+        let river_batches = Arc::new(AtomicUsize::new(0));
+        let turn_net = CountingNet {
+            calls: turn_calls.clone(),
+            batch_calls: turn_batches.clone(),
+        };
+        let river_net = CountingNet {
+            calls: river_calls.clone(),
+            batch_calls: river_batches.clone(),
+        };
+        let game = tb3_e3_flop_game();
+        let result = ddls_bootstrap_root_cfv_flop(
+            &game,
+            &turn_net,
+            &river_net,
+            &DdlsConfig {
+                truncate_at_turn: true,
+                truncate_at_river: false,
+            },
+            PLAYER_OOP as usize,
+        );
+        assert!(result.iter().all(|v| v.is_finite()));
+        assert!(turn_calls.load(Ordering::Relaxed) > 0);
+        assert_eq!(river_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(river_batches.load(Ordering::Relaxed), 0);
+
+        let turn_calls = Arc::new(AtomicUsize::new(0));
+        let river_calls = Arc::new(AtomicUsize::new(0));
+        let turn_net = CountingNet {
+            calls: turn_calls.clone(),
+            batch_calls: Arc::new(AtomicUsize::new(0)),
+        };
+        let river_net = CountingNet {
+            calls: river_calls.clone(),
+            batch_calls: Arc::new(AtomicUsize::new(0)),
+        };
+        let game = tb3_e3_flop_game();
+        let result = ddls_bootstrap_root_cfv_flop(
+            &game,
+            &turn_net,
+            &river_net,
+            &DdlsConfig {
+                truncate_at_turn: false,
+                truncate_at_river: true,
+            },
+            PLAYER_OOP as usize,
+        );
+        assert!(result.iter().all(|v| v.is_finite()));
+        assert_eq!(turn_calls.load(Ordering::Relaxed), 0);
+        assert!(river_calls.load(Ordering::Relaxed) > 0);
+    }
+
+    #[test]
+    fn tb3_boundary_output_contract_panics_on_short() {
+        let game = tiny_turn_game();
+        let node = river_root_node(
+            PLAYER_OOP,
+            Action::Chance(Card::new(Rank::Ace, Suit::Hearts)),
+            30,
+        );
+        let r_oop = game.initial_weights[PLAYER_OOP as usize].clone();
+        let r_ip = game.initial_weights[PLAYER_IP as usize].clone();
+        let d = game.eval_data();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let panic = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            ddls_river_root_splice(
+                &mut vec![0.0; game.private_cards[0].len()],
+                &game,
+                &node,
+                0,
+                &r_oop,
+                &r_ip,
+                &d,
+                &MalformedNet {
+                    nan: false,
+                    short: true,
+                    calls: calls.clone(),
+                },
+            )
+        }));
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        let msg = panic.unwrap_err();
+        assert!(msg
+            .downcast_ref::<String>()
+            .is_some_and(|s| s.contains("river boundary: cfv_oop length")));
+    }
+
+    #[test]
+    fn tb3_boundary_output_contract_panics_on_nan() {
+        let game = tiny_turn_game();
+        let node = river_root_node(
+            PLAYER_OOP,
+            Action::Chance(Card::new(Rank::Ace, Suit::Hearts)),
+            30,
+        );
+        let r_oop = game.initial_weights[PLAYER_OOP as usize].clone();
+        let r_ip = game.initial_weights[PLAYER_IP as usize].clone();
+        let d = game.eval_data();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let panic = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            ddls_river_root_splice(
+                &mut vec![0.0; game.private_cards[0].len()],
+                &game,
+                &node,
+                0,
+                &r_oop,
+                &r_ip,
+                &d,
+                &MalformedNet {
+                    nan: true,
+                    short: false,
+                    calls: calls.clone(),
+                },
+            )
+        }));
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        let msg = panic.unwrap_err();
+        assert!(msg
+            .downcast_ref::<String>()
+            .is_some_and(|s| s.contains("river boundary: cfv_oop contains NaN/Inf")));
+    }
+
+    #[test]
+    fn public_pbs_rejects_mismatched_canonical_reach() {
+        let game = tiny_turn_game();
+        let node = river_root_node(
+            PLAYER_OOP,
+            Action::Chance(Card::new(Rank::Ace, Suit::Hearts)),
+            0,
+        );
+        let bad = vec![1.0; NUM_COMBOS - 1];
+        let panic =
+            std::panic::catch_unwind(AssertUnwindSafe(|| river_root_pbs(&game, &node, &bad, &bad)));
+        let msg = panic.unwrap_err();
+        assert!(msg
+            .downcast_ref::<String>()
+            .is_some_and(|s| s.contains("river_root_pbs OOP reach length")));
+    }
+
+    #[test]
     fn cfvnet_river_boundary_applies_pot() {
         let game = tiny_turn_game(); // starting_pot=100
         let r = vec![0.25f32; NUM_COMBOS];
         // amount=30 → river-root pot = 100 + 2×30 = 160。ConstNet(0.01) pot-norm → ×160 = 1.6 chip-unit。
-        let node = river_root_node(PLAYER_OOP, Action::Chance(Card::new(Rank::Ace, Suit::Hearts)), 30);
+        let node = river_root_node(
+            PLAYER_OOP,
+            Action::Chance(Card::new(Rank::Ace, Suit::Hearts)),
+            30,
+        );
 
         let pbs = river_root_pbs(&game, &node, &r, &r);
-        assert_eq!(pbs.len(), PBS_INPUT_DIM, "river-root PBS 須 {PBS_INPUT_DIM} 維(5 牌 river)");
+        assert_eq!(
+            pbs.len(),
+            PBS_INPUT_DIM,
+            "river-root PBS 須 {PBS_INPUT_DIM} 維(5 牌 river)"
+        );
 
         let out = cfvnet_river_boundary(&game, &node, &r, &r, &ConstNet(0.01));
         assert!(out.is_well_formed());
         let expect = 0.01f32 * 160.0; // ×pot 還原
-        // 驗**全 1326 欄**皆 ×pot(ConstNet 均勻 → 每欄應 == expect;防未來只縮一段 index 的退化)。
+                                      // 驗**全 1326 欄**皆 ×pot(ConstNet 均勻 → 每欄應 == expect;防未來只縮一段 index 的退化)。
         assert!(
             out.cfv_oop.iter().all(|&v| (v - expect).abs() < 1e-4),
             "OOP 全欄應 ×pot={expect};首欄={}",
@@ -1386,10 +2670,16 @@ mod tests {
         let game = tiny_turn_game();
         let r = vec![0.25f32; NUM_COMBOS];
 
-        let on = DdlsConfig { truncate_at_turn: false, truncate_at_river: true };
+        let on = DdlsConfig {
+            truncate_at_turn: false,
+            truncate_at_river: true,
+        };
         let s = ddls_walk_eval(&game, &ZeroNet, &on, &r, &r);
         assert!(s.river_boundaries > 0, "turn 樹應 ≥1 river-root 截斷");
-        assert_eq!(s.river_subtree_entries, 0, "截斷不變量:river 下注子樹完全不進入");
+        assert_eq!(
+            s.river_subtree_entries, 0,
+            "截斷不變量:river 下注子樹完全不進入"
+        );
         assert!(s.chance_nodes > 0, "turn 樹含 ≥1 river chance 節點");
         assert!(s.decision_nodes > 0, "turn 街決策節點 > 0");
 
@@ -1419,18 +2709,35 @@ mod tests {
         g_oracle.run_iterations(n_iters);
         ddls_run_iterations(&mut g_ddls, &ZeroNet, &DdlsConfig::default(), n_iters);
 
-        assert_eq!(g_oracle.node_arena.len(), g_ddls.node_arena.len(), "節點數須相同");
+        assert_eq!(
+            g_oracle.node_arena.len(),
+            g_ddls.node_arena.len(),
+            "節點數須相同"
+        );
         let mut checked = 0usize;
-        for (i, (no, nd)) in g_oracle.node_arena.iter().zip(g_ddls.node_arena.iter()).enumerate() {
+        for (i, (no, nd)) in g_oracle
+            .node_arena
+            .iter()
+            .zip(g_ddls.node_arena.iter())
+            .enumerate()
+        {
             let (ro, rd) = (no.regrets(), nd.regrets());
             assert_eq!(ro.len(), rd.len(), "節點 {i} regrets 長度不符");
             for (h, (a, b)) in ro.iter().zip(rd.iter()).enumerate() {
-                assert_eq!(a.to_bits(), b.to_bits(), "節點 {i} regrets[{h}] 非逐位元相等:{a} vs {b}");
+                assert_eq!(
+                    a.to_bits(),
+                    b.to_bits(),
+                    "節點 {i} regrets[{h}] 非逐位元相等:{a} vs {b}"
+                );
             }
             let (so, sd) = (no.strategy(), nd.strategy());
             assert_eq!(so.len(), sd.len(), "節點 {i} strategy 長度不符");
             for (h, (a, b)) in so.iter().zip(sd.iter()).enumerate() {
-                assert_eq!(a.to_bits(), b.to_bits(), "節點 {i} strategy[{h}] 非逐位元相等:{a} vs {b}");
+                assert_eq!(
+                    a.to_bits(),
+                    b.to_bits(),
+                    "節點 {i} strategy[{h}] 非逐位元相等:{a} vs {b}"
+                );
             }
             checked += 1;
         }
@@ -1438,9 +2745,99 @@ mod tests {
     }
 
     /// turn 樹但 **OOP 與 IP range 手數不對稱**(AA=6 手 vs KK+,AQs+,KQs=多手)。
+    /// M-B2c TB-1-flop: DDLS with both truncations disabled must match the
+    /// existing e3 flop-initial shape element-for-element.
+    #[test]
+    fn tb1_flop_ddls_bit_identical_to_oracle_when_no_truncation() {
+        fn e3_flop_game() -> SlabGame {
+            let card_config = CardConfig {
+                range: [
+                    "QQ,99,AQs,KQs".parse::<Range>().unwrap(),
+                    "QQ,99,AQs,KQs".parse::<Range>().unwrap(),
+                ],
+                flop: [
+                    Card::new(Rank::Queen, Suit::Hearts),
+                    Card::new(Rank::Eight, Suit::Diamonds),
+                    Card::new(Rank::Three, Suit::Clubs),
+                ],
+                turn: None,
+                river: None,
+            };
+            let bet = BetSizeOptions::try_from(("75%", "")).unwrap();
+            let config = TreeConfig {
+                initial_state: BoardState::Flop,
+                starting_pot: 60,
+                effective_stack: 200,
+                rake_rate: 0.0,
+                rake_cap: 0.0,
+                flop_bet_sizes: [bet.clone(), bet.clone()],
+                turn_bet_sizes: [bet.clone(), bet.clone()],
+                river_bet_sizes: [bet.clone(), bet.clone()],
+                turn_donk_sizes: None,
+                river_donk_sizes: None,
+                add_allin_threshold: 0.0,
+                force_allin_threshold: 0.0,
+                merging_threshold: 0.1,
+            };
+            SlabGame::new(card_config, ActionTree::new(config).unwrap()).unwrap()
+        }
+
+        let n_iters = 16u32;
+        let mut g_oracle = e3_flop_game();
+        let mut g_ddls = e3_flop_game();
+        let mut g_flop_api = e3_flop_game();
+        let cfg = DdlsConfig {
+            truncate_at_turn: false,
+            truncate_at_river: false,
+        };
+
+        g_oracle.run_iterations(n_iters);
+        ddls_run_iterations(&mut g_ddls, &ZeroNet, &cfg, n_iters);
+        ddls_run_iterations_flop(&mut g_flop_api, &ZeroNet, &ZeroNet, &cfg, n_iters);
+
+        assert_eq!(g_oracle.node_arena.len(), g_ddls.node_arena.len());
+        for (i, (oracle, ddls)) in g_oracle
+            .node_arena
+            .iter()
+            .zip(&g_ddls.node_arena)
+            .enumerate()
+        {
+            assert_eq!(
+                oracle.regrets().len(),
+                ddls.regrets().len(),
+                "node {i} regrets shape"
+            );
+            assert_eq!(
+                oracle.strategy().len(),
+                ddls.strategy().len(),
+                "node {i} strategy shape"
+            );
+            for (j, (a, b)) in oracle.regrets().iter().zip(ddls.regrets()).enumerate() {
+                assert_eq!(a.to_bits(), b.to_bits(), "node {i} regrets[{j}]");
+            }
+            for (j, (a, b)) in oracle.strategy().iter().zip(ddls.strategy()).enumerate() {
+                assert_eq!(a.to_bits(), b.to_bits(), "node {i} strategy[{j}]");
+            }
+        }
+        assert_eq!(g_oracle.node_arena.len(), g_flop_api.node_arena.len());
+        for (oracle, dual) in g_oracle.node_arena.iter().zip(&g_flop_api.node_arena) {
+            assert_eq!(oracle.regrets().len(), dual.regrets().len());
+            assert_eq!(oracle.strategy().len(), dual.strategy().len());
+            for (a, b) in oracle.regrets().iter().zip(dual.regrets()) {
+                assert_eq!(a.to_bits(), b.to_bits());
+            }
+            for (a, b) in oracle.strategy().iter().zip(dual.strategy()) {
+                assert_eq!(a.to_bits(), b.to_bits());
+            }
+        }
+    }
+
     fn asym_turn_game() -> SlabGame {
         let card_config = CardConfig {
-            range: ["AA".parse::<Range>().unwrap(), "KK+,AQs+,KQs".parse::<Range>().unwrap()],
+            range: [
+                "AA".parse::<Range>().unwrap(),
+                "KK+,AQs+,KQs".parse::<Range>().unwrap(),
+            ],
             flop: [
                 Card::new(Rank::Ten, Suit::Diamonds),
                 Card::new(Rank::Nine, Suit::Diamonds),
@@ -1485,12 +2882,25 @@ mod tests {
         );
         g_oracle.run_iterations(n_iters);
         ddls_run_iterations(&mut g_ddls, &ZeroNet, &DdlsConfig::default(), n_iters);
-        for (i, (no, nd)) in g_oracle.node_arena.iter().zip(g_ddls.node_arena.iter()).enumerate() {
+        for (i, (no, nd)) in g_oracle
+            .node_arena
+            .iter()
+            .zip(g_ddls.node_arena.iter())
+            .enumerate()
+        {
             for (h, (a, b)) in no.regrets().iter().zip(nd.regrets().iter()).enumerate() {
-                assert_eq!(a.to_bits(), b.to_bits(), "節點 {i} regrets[{h}] 非逐位元相等");
+                assert_eq!(
+                    a.to_bits(),
+                    b.to_bits(),
+                    "節點 {i} regrets[{h}] 非逐位元相等"
+                );
             }
             for (h, (a, b)) in no.strategy().iter().zip(nd.strategy().iter()).enumerate() {
-                assert_eq!(a.to_bits(), b.to_bits(), "節點 {i} strategy[{h}] 非逐位元相等");
+                assert_eq!(
+                    a.to_bits(),
+                    b.to_bits(),
+                    "節點 {i} strategy[{h}] 非逐位元相等"
+                );
             }
         }
     }
@@ -1513,7 +2923,10 @@ mod tests {
                 assert_eq!(pbs.len(), PBS_INPUT_DIM, "PBS 維度");
                 let oop_sum: f32 = pbs[0..NUM_COMBOS].iter().sum();
                 self.oop_sums.lock().unwrap().push(oop_sum);
-                CfvOutput { cfv_oop: vec![0.0; NUM_COMBOS], cfv_ip: vec![0.0; NUM_COMBOS] }
+                CfvOutput {
+                    cfv_oop: vec![0.0; NUM_COMBOS],
+                    cfv_ip: vec![0.0; NUM_COMBOS],
+                }
             }
         }
 
@@ -1521,12 +2934,20 @@ mod tests {
         let range_sum: f32 = game.initial_weights[PLAYER_OOP as usize].iter().sum();
         assert!(range_sum > 0.0, "OOP range 非空");
 
-        let net = CaptureNet { oop_sums: Mutex::new(Vec::new()) };
-        let cfg = DdlsConfig { truncate_at_turn: false, truncate_at_river: true };
+        let net = CaptureNet {
+            oop_sums: Mutex::new(Vec::new()),
+        };
+        let cfg = DdlsConfig {
+            truncate_at_turn: false,
+            truncate_at_river: true,
+        };
         ddls_run_iterations(&mut game, &net, &cfg, 1);
 
         let sums = net.oop_sums.lock().unwrap().clone();
-        assert!(!sums.is_empty(), "truncate_at_river 的 turn 樹至少命中 1 個 river-root 邊界");
+        assert!(
+            !sums.is_empty(),
+            "truncate_at_river 的 turn 樹至少命中 1 個 river-root 邊界"
+        );
         let eps = 1e-3 * range_sum.max(1.0);
         // (a) ×σ 已乘入:至少一邊界嚴格 < range(②a 佔位會 == range → 失敗)。
         assert!(
@@ -1536,7 +2957,10 @@ mod tests {
         // (b) reach ∈ [0, range](σ≤1 + 阻擋單調縮小)。
         for (i, &s) in sums.iter().enumerate() {
             assert!(s >= 0.0, "邊界 {i} reach-sum 須非負:{s}");
-            assert!(s <= range_sum + eps, "邊界 {i} reach-sum {s} 不應超 range-sum {range_sum}");
+            assert!(
+                s <= range_sum + eps,
+                "邊界 {i} reach-sum {s} 不應超 range-sum {range_sum}"
+            );
         }
     }
 
@@ -1546,12 +2970,18 @@ mod tests {
     #[test]
     fn tb_b2_lock_turn_nodes_applies() {
         let mut g = tiny_turn_game();
-        let cfg = DdlsConfig { truncate_at_turn: false, truncate_at_river: true };
+        let cfg = DdlsConfig {
+            truncate_at_turn: false,
+            truncate_at_river: true,
+        };
         assert_eq!(g.locked_node_count(), 0, "解前無鎖");
         ddls_run_iterations(&mut g, &ZeroNet, &cfg, 16);
         lock_turn_decision_nodes(&mut g);
         let n_locked = g.locked_node_count();
-        assert!(n_locked > 0, "lock_turn_decision_nodes 須鎖 ≥1 turn 決策節點(否則 TB-2 退化成精確解)");
+        assert!(
+            n_locked > 0,
+            "lock_turn_decision_nodes 須鎖 ≥1 turn 決策節點(否則 TB-2 退化成精確解)"
+        );
         // 鎖到的全是 turn 決策節點;river-root 及更深不可鎖。
         for idx in 0..g.node_arena.len() {
             if g.locked_nodes.get(idx).copied().unwrap_or(false) {
@@ -1572,23 +3002,32 @@ mod tests {
     #[test]
     #[ignore = "需 NN checkpoint:設 SLAB_CFVNET_ONNX=<path/cfvnet_1m.onnx> 再 --ignored"]
     fn tb_b2_onnx_net_runs_through_ddls() {
-        let path = match std::env::var("SLAB_CFVNET_ONNX") {
-            Ok(p) => p,
-            Err(_) => {
+        let path = match onnx_path_from_env() {
+            Some(p) => p,
+            None => {
                 eprintln!("[TB-B2 smoke] 跳過:未設 SLAB_CFVNET_ONNX");
                 return;
             }
         };
         let net = slab_nn::OnnxCfvNet::from_file(&path).expect("載入 cfvnet onnx");
         let mut game = tiny_turn_game();
-        let cfg = DdlsConfig { truncate_at_turn: false, truncate_at_river: true };
+        let cfg = DdlsConfig {
+            truncate_at_turn: false,
+            truncate_at_river: true,
+        };
         ddls_run_iterations(&mut game, &net, &cfg, 64);
         game.finalize();
         let strat = game.root_average_strategy();
         assert!(!strat.is_empty(), "root 平均策略非空");
-        assert!(strat.iter().all(|x| x.is_finite()), "root 平均策略須全有限(真 net 無 NaN/inf)");
+        assert!(
+            strat.iter().all(|x| x.is_finite()),
+            "root 平均策略須全有限(真 net 無 NaN/inf)"
+        );
         let full_arena_expl = game.compute_exploitability();
-        assert!(full_arena_expl.is_finite(), "full-arena exploitability 須有限");
+        assert!(
+            full_arena_expl.is_finite(),
+            "full-arena exploitability 須有限"
+        );
         eprintln!(
             "[TB-B2 smoke] onnx={path} root_strat_len={} full-arena-expl(非 TB-2 指標)={full_arena_expl:.4}",
             strat.len()
@@ -1603,15 +3042,18 @@ mod tests {
     #[test]
     #[ignore = "需 NN checkpoint:設 SLAB_CFVNET_ONNX=<path/cfvnet_1m.onnx> 再 --ignored"]
     fn tb_b2_locked_resolve_exploitability() {
-        let path = match std::env::var("SLAB_CFVNET_ONNX") {
-            Ok(p) => p,
-            Err(_) => {
+        let path = match onnx_path_from_env() {
+            Some(p) => p,
+            None => {
                 eprintln!("[TB-2] 跳過:未設 SLAB_CFVNET_ONNX");
                 return;
             }
         };
         let net = slab_nn::OnnxCfvNet::from_file(&path).expect("載入 cfvnet onnx");
-        let cfg = DdlsConfig { truncate_at_turn: false, truncate_at_river: true };
+        let cfg = DdlsConfig {
+            truncate_at_turn: false,
+            truncate_at_river: true,
+        };
         let pot = 100.0f32; // tiny_turn_game starting_pot
 
         // 基準:全樹精確解的可剝削度(收斂地板;DDLS 應 ≥ 此)。
@@ -1627,9 +3069,16 @@ mod tests {
         // 防假 GO:鎖定須生效(否則退化成精確重解)+ 量 σ̄_ddls vs σ̄_exact 差異。
         // L1≈0 = 可疑(鎖失敗 / NN 完美再現精確解);L1>0 + expl 低 = 真結果(NN 導引 turn 仍近最優)。
         let locked = g.locked_node_count();
-        assert!(locked > 0, "TB-2 鎖定須生效(locked_node_count>0);否則退化成精確重解 = 假 GO");
+        assert!(
+            locked > 0,
+            "TB-2 鎖定須生效(locked_node_count>0);否則退化成精確重解 = 假 GO"
+        );
         let (s_ddls, s_exact) = (g.root_average_strategy(), exact.root_average_strategy());
-        let root_l1: f32 = s_ddls.iter().zip(&s_exact).map(|(a, b)| (a - b).abs()).sum::<f32>()
+        let root_l1: f32 = s_ddls
+            .iter()
+            .zip(&s_exact)
+            .map(|(a, b)| (a - b).abs())
+            .sum::<f32>()
             / s_ddls.len().max(1) as f32;
 
         let pct_ddls = 100.0 * expl_ddls / pot;
@@ -1645,9 +3094,16 @@ mod tests {
         );
         eprintln!(
             "[TB-2] go/no-go(≤2% pot):{}",
-            if pct_ddls <= 2.0 { "GO" } else { "NO-GO(NN 誤差過高 / range OOD / trunk 迭代不足)" }
+            if pct_ddls <= 2.0 {
+                "GO"
+            } else {
+                "NO-GO(NN 誤差過高 / range OOD / trunk 迭代不足)"
+            }
         );
-        assert!(expl_ddls.is_finite() && expl_ddls >= 0.0, "expl_ddls 須有限非負");
+        assert!(
+            expl_ddls.is_finite() && expl_ddls >= 0.0,
+            "expl_ddls 須有限非負"
+        );
     }
 
     /// **深 turn 樹建構器**(TB-3 de-risk 用):高 SPR + 多 bet size(turn `33%,75%,a` + `2.5x`)
@@ -1679,7 +3135,8 @@ mod tests {
         SlabGame::new(card_config, ActionTree::new(config).unwrap()).unwrap()
     }
 
-    /// 3 個風格不同的深 turn spot(濕連張 / 乾 A 高張 / 中張順面),掃 N=3 避免從單盤面妄下定論。
+    /// 4 個風格不同的深 turn spot(濕連張 / 乾 A 高張 / 中張順面 / 極化乾面),
+    /// 避免從單盤面或固定 range 形狀妄下定論。
     fn deep_turn_spots() -> Vec<(&'static str, SlabGame)> {
         use Rank::*;
         use Suit::*;
@@ -1715,6 +3172,16 @@ mod tests {
                     800,
                 ),
             ),
+            (
+                "D:Kd8c3h-7s(極化)",
+                deep_turn_game(
+                    "AA,KK,88,33,AKs,AKo,A5s-A4s,65s,54s",
+                    "QQ-JJ,KQs,QJs,JTs,T9s,A5s-A2s,76s,65s",
+                    [c(King, Diamonds), c(Eight, Clubs), c(Three, Hearts)],
+                    c(Seven, Spades),
+                    650,
+                ),
+            ),
         ]
     }
 
@@ -1728,15 +3195,18 @@ mod tests {
     #[test]
     #[ignore = "TB-3 de-risk:設 SLAB_CFVNET_ONNX=<path/cfvnet.onnx> 再 --ignored --nocapture"]
     fn tb3_deep_turn_desaturation_probe() {
-        let path = match std::env::var("SLAB_CFVNET_ONNX") {
-            Ok(p) => p,
-            Err(_) => {
+        let path = match onnx_path_from_env() {
+            Some(p) => p,
+            None => {
                 eprintln!("[TB-3] 跳過:未設 SLAB_CFVNET_ONNX");
                 return;
             }
         };
         let net = slab_nn::OnnxCfvNet::from_file(&path).expect("載入 cfvnet onnx");
-        let cfg = DdlsConfig { truncate_at_turn: false, truncate_at_river: true };
+        let cfg = DdlsConfig {
+            truncate_at_turn: false,
+            truncate_at_river: true,
+        };
         let pot = 100.0f32;
         eprintln!("[TB-3] net={path}");
         for (label, _) in deep_turn_spots() {
@@ -1748,13 +3218,21 @@ mod tests {
             exact.finalize();
             let expl_exact = exact.compute_exploitability();
 
-            let mut g = deep_turn_spots().into_iter().find(|(l, _)| *l == label).unwrap().1;
+            let mut g = deep_turn_spots()
+                .into_iter()
+                .find(|(l, _)| *l == label)
+                .unwrap()
+                .1;
             let expl_ddls = ddls_tb2_locked_resolve_exploitability(&mut g, &net, &cfg, 300, 1000);
 
             let locked = g.locked_node_count();
             assert!(locked > 0, "TB-3 鎖定須生效");
             let (s_ddls, s_exact) = (g.root_average_strategy(), exact.root_average_strategy());
-            let root_l1: f32 = s_ddls.iter().zip(&s_exact).map(|(a, b)| (a - b).abs()).sum::<f32>()
+            let root_l1: f32 = s_ddls
+                .iter()
+                .zip(&s_exact)
+                .map(|(a, b)| (a - b).abs())
+                .sum::<f32>()
                 / s_ddls.len().max(1) as f32;
 
             let pct_ddls = 100.0 * expl_ddls / pot;
@@ -1778,25 +3256,74 @@ mod tests {
         let n = truth.len().max(1) as f32;
         let mean = truth.iter().sum::<f32>() / n;
         let std = (truth.iter().map(|x| (x - mean) * (x - mean)).sum::<f32>() / n).sqrt();
-        let mse = pred.iter().zip(truth).map(|(p, t)| (p - t) * (p - t)).sum::<f32>() / n;
+        let mse = pred
+            .iter()
+            .zip(truth)
+            .map(|(p, t)| (p - t) * (p - t))
+            .sum::<f32>()
+            / n;
         mse.sqrt() / std.max(1e-12)
     }
 
-    /// **reach-weighted** 相對 RMSE:以 per-hand 權重 w(= forward reach / range)加權。零 reach / 範圍外
-    /// 手牌 w≈0 → 不污染(其 CFV 無意義、NN 未受約束會亂輸出)。這才是 CFV 誤差的正確比較基準。
+    /// S1 同權重診斷:拆出絕對誤差、S1 分母、純尺度校正後殘差與相關性。
     #[cfg(feature = "inference")]
-    fn rel_rmse_weighted(pred: &[f32], truth: &[f32], w: &[f32]) -> f32 {
-        let sw: f32 = w.iter().sum::<f32>().max(1e-12);
-        let wmean = truth.iter().zip(w).map(|(t, &wi)| wi * t).sum::<f32>() / sw;
-        let wvar = truth.iter().zip(w).map(|(t, &wi)| wi * (t - wmean) * (t - wmean)).sum::<f32>() / sw;
-        let wmse = pred
+    struct WeightedBoundaryDiag {
+        s1: f32,
+        rmse: f32,
+        truth_std: f32,
+        alpha: f32,
+        scaled_s1: f32,
+        corr: f32,
+        pred_rms: f32,
+        truth_rms: f32,
+    }
+
+    #[cfg(feature = "inference")]
+    fn weighted_boundary_diag(pred: &[f32], truth: &[f32], w: &[f32]) -> WeightedBoundaryDiag {
+        assert_eq!(pred.len(), truth.len(), "CFV 預測/真值長度須相同");
+        assert_eq!(pred.len(), w.len(), "CFV/權重長度須相同");
+        let sw = w.iter().sum::<f32>().max(1e-12);
+        let (mut mp, mut mt) = (0.0f32, 0.0f32);
+        for ((&p, &t), &wi) in pred.iter().zip(truth).zip(w) {
+            mp += wi * p;
+            mt += wi * t;
+        }
+        mp /= sw;
+        mt /= sw;
+
+        let (mut err_sq, mut truth_var, mut pred_var, mut cov, mut pred_sq, mut truth_sq, mut dot) =
+            (0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32);
+        for ((&p, &t), &wi) in pred.iter().zip(truth).zip(w) {
+            let (dp, dt) = (p - mp, t - mt);
+            err_sq += wi * (p - t) * (p - t);
+            truth_var += wi * dt * dt;
+            pred_var += wi * dp * dp;
+            cov += wi * dp * dt;
+            pred_sq += wi * p * p;
+            truth_sq += wi * t * t;
+            dot += wi * p * t;
+        }
+        let rmse = (err_sq / sw).sqrt();
+        let truth_std = (truth_var / sw).sqrt();
+        let alpha = dot / pred_sq.max(1e-12);
+        let scaled_rmse = (pred
             .iter()
             .zip(truth)
             .zip(w)
-            .map(|((p, t), &wi)| wi * (p - t) * (p - t))
+            .map(|((&p, &t), &wi)| wi * (alpha * p - t) * (alpha * p - t))
             .sum::<f32>()
-            / sw;
-        wmse.sqrt() / wvar.sqrt().max(1e-12)
+            / sw)
+            .sqrt();
+        WeightedBoundaryDiag {
+            s1: rmse / truth_std.max(1e-12),
+            rmse,
+            truth_std,
+            alpha,
+            scaled_s1: scaled_rmse / truth_std.max(1e-12),
+            corr: cov / (pred_var.sqrt() * truth_var.sqrt()).max(1e-12),
+            pred_rms: (pred_sq / sw).sqrt(),
+            truth_rms: (truth_sq / sw).sqrt(),
+        }
     }
 
     /// **E0 value-space de-risk 探針(M-B2 scoping spike §6 的修正版)**:設計書字面 E0(把 4 牌 turn-PBS
@@ -1810,15 +3337,18 @@ mod tests {
     #[test]
     #[ignore = "E0 value de-risk:設 SLAB_CFVNET_ONNX=<path/cfvnet.onnx> 再 --ignored --nocapture"]
     fn e0_turn_root_value_rmse_probe() {
-        let path = match std::env::var("SLAB_CFVNET_ONNX") {
-            Ok(p) => p,
-            Err(_) => {
+        let path = match onnx_path_from_env() {
+            Some(p) => p,
+            None => {
                 eprintln!("[E0] 跳過:未設 SLAB_CFVNET_ONNX");
                 return;
             }
         };
         let net = slab_nn::OnnxCfvNet::from_file(&path).expect("載入 cfvnet onnx");
-        let cfg = DdlsConfig { truncate_at_turn: false, truncate_at_river: true };
+        let cfg = DdlsConfig {
+            truncate_at_turn: false,
+            truncate_at_river: true,
+        };
         eprintln!("[E0] net={path}");
         eprintln!(
             "[E0] 量:DDLS(NN river 邊界)turn 解→鎖 turn+精確重解 river 的 root per-hand CFV \
@@ -1826,16 +3356,28 @@ mod tests {
         );
         for (label, _) in deep_turn_spots() {
             // exact 基線(全樹精確解)。
-            let mut exact = deep_turn_spots().into_iter().find(|(l, _)| *l == label).unwrap().1;
+            let mut exact = deep_turn_spots()
+                .into_iter()
+                .find(|(l, _)| *l == label)
+                .unwrap()
+                .1;
             exact.run_iterations(1500);
             exact.finalize();
-            let ev_exact: Vec<Vec<f32>> = (0..2).map(|p| exact.expected_value_per_hand(p)).collect();
+            let ev_exact: Vec<Vec<f32>> =
+                (0..2).map(|p| exact.expected_value_per_hand(p)).collect();
 
             // DDLS(NN 邊界)→ 鎖 turn → 精確重解 river → root CFV(完全解出 → expected_value_per_hand 有效)。
-            let mut g = deep_turn_spots().into_iter().find(|(l, _)| *l == label).unwrap().1;
+            let mut g = deep_turn_spots()
+                .into_iter()
+                .find(|(l, _)| *l == label)
+                .unwrap()
+                .1;
             ddls_run_iterations(&mut g, &net, &cfg, 300);
             lock_turn_decision_nodes(&mut g);
-            assert!(g.locked_node_count() > 0, "E0 鎖定須生效(否則退化成精確解 → 假地板)");
+            assert!(
+                g.locked_node_count() > 0,
+                "E0 鎖定須生效(否則退化成精確解 → 假地板)"
+            );
             g.reset_for_resolve().expect("reset_for_resolve(非壓縮)");
             g.run_iterations(1000);
             g.finalize();
@@ -1888,26 +3430,34 @@ mod tests {
     #[test]
     #[ignore = "E0b bootstrap de-risk:設 SLAB_CFVNET_ONNX=<path/cfvnet.onnx> 再 --ignored --nocapture"]
     fn e0b_bootstrap_river_net_boundary_error() {
-        let path = match std::env::var("SLAB_CFVNET_ONNX") {
-            Ok(p) => p,
-            Err(_) => {
+        let path = match onnx_path_from_env() {
+            Some(p) => p,
+            None => {
                 eprintln!("[E0b] 跳過:未設 SLAB_CFVNET_ONNX");
                 return;
             }
         };
         let net = slab_nn::OnnxCfvNet::from_file(&path).expect("載入 cfvnet onnx");
-        let cfg = DdlsConfig { truncate_at_turn: false, truncate_at_river: true };
+        let cfg = DdlsConfig {
+            truncate_at_turn: false,
+            truncate_at_river: true,
+        };
         eprintln!("[E0b] net={path}");
         eprintln!(
             "[E0b] 量 S1 = river-net 邊界誤差(同 σ̄_ddls turn 策略;NN river vs 精確重解 river 的 root CFV \
              rel-RMSE)→ 隔離 equilibrium 選擇,純測 river-net 當 turn-label 邊界夠不夠準(方案 B vs A 裁決數)"
         );
         for (label, _) in deep_turn_spots() {
-            let mut g = deep_turn_spots().into_iter().find(|(l, _)| *l == label).unwrap().1;
+            let mut g = deep_turn_spots()
+                .into_iter()
+                .find(|(l, _)| *l == label)
+                .unwrap()
+                .1;
             ddls_run_iterations(&mut g, &net, &cfg, 300);
             // bootstrap 標籤(NN river,平均策略)— 須在 lock/resolve 改動 game 之前讀。
-            let boot: Vec<Vec<f32>> =
-                (0..2).map(|p| ddls_bootstrap_root_cfv(&g, &net, &cfg, p)).collect();
+            let boot: Vec<Vec<f32>> = (0..2)
+                .map(|p| ddls_bootstrap_root_cfv(&g, &net, &cfg, p))
+                .collect();
             // semi-exact:鎖同一 σ̄_ddls turn → 精確重解 river → root CFV(完全解出 → expected_value 有效)。
             lock_turn_decision_nodes(&mut g);
             assert!(g.locked_node_count() > 0, "E0b 鎖定須生效");
@@ -1922,8 +3472,10 @@ mod tests {
             let w_ip = g.initial_weights[1].clone();
             let s_oop = rel_rmse_value(&boot[0], &semi[0]);
             let s_ip = rel_rmse_value(&boot[1], &semi[1]);
-            let ws_oop = rel_rmse_weighted(&boot[0], &semi[0], &w_oop);
-            let ws_ip = rel_rmse_weighted(&boot[1], &semi[1], &w_ip);
+            let d_oop = weighted_boundary_diag(&boot[0], &semi[0], &w_oop);
+            let d_ip = weighted_boundary_diag(&boot[1], &semi[1], &w_ip);
+            let ws_oop = d_oop.s1;
+            let ws_ip = d_ip.s1;
             eprintln!(
                 "[E0b] spot={label} unweighted-avg={:.4} | reach-weighted S1: OOP={ws_oop:.4} \
                  IP={ws_ip:.4} avg={:.4}",
@@ -1941,7 +3493,8 @@ mod tests {
             };
             let (a0, r0) = scale_resid(&boot[0], &semi[0]);
             let (a1, r1) = scale_resid(&boot[1], &semi[1]);
-            let mag = |v: &[f32]| (v.iter().map(|x| x * x).sum::<f32>() / v.len().max(1) as f32).sqrt();
+            let mag =
+                |v: &[f32]| (v.iter().map(|x| x * x).sum::<f32>() / v.len().max(1) as f32).sqrt();
             // Pearson 相關:高 corr + α≈1 ⇒ 追得上(誤差是雜訊);低/負 corr ⇒ 結構性追不上(bug)。
             let corr = |b: &[f32], s: &[f32]| -> f32 {
                 let n = b.len().max(1) as f32;
@@ -1991,10 +3544,14 @@ mod tests {
                 (self.next() >> 11) as f64 / (1u64 << 53) as f64
             }
         }
-        let n_games: usize =
-            std::env::var("SLAB_PHASE0_GAMES").ok().and_then(|s| s.parse().ok()).unwrap_or(150);
-        let iters: u32 =
-            std::env::var("SLAB_PHASE0_ITERS").ok().and_then(|s| s.parse().ok()).unwrap_or(500);
+        let n_games: usize = std::env::var("SLAB_PHASE0_GAMES")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(150);
+        let iters: u32 = std::env::var("SLAB_PHASE0_ITERS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(500);
         // 真實 range 池（風格近 deep_turn_spots；保 test 與訓練同分佈）
         let ranges: &[(&str, &str)] = &[
             ("QQ+,AKs,AQs,AJs,KQs", "KK+,AQs+,KQs,AKo,QQ"),
@@ -2051,7 +3608,9 @@ mod tests {
              \"num_samples\":{n},\"input_dim\":2920,\"output_dim\":1326,\"schema\":\"slab-nn-export/v1\"}}"
         );
         std::fs::write(format!("{out}.json"), manifest).expect("寫 .json");
-        eprintln!("[Phase0] {n} 個 on-dist river 樣本（{n_games} turn 賽局 × {iters} iters）→ {out}.bin");
+        eprintln!(
+            "[Phase0] {n} 個 on-dist river 樣本（{n_games} turn 賽局 × {iters} iters）→ {out}.bin"
+        );
     }
 
     /// 真 turn 樹掃 `is_river_root_boundary`:turn-root(prev=None)非邊界;每個邊界皆「決策 + prev=Chance +
@@ -2059,7 +3618,10 @@ mod tests {
     #[test]
     fn river_root_boundary_scan_on_real_turn_tree() {
         let game = tiny_turn_game();
-        let on = DdlsConfig { truncate_at_turn: false, truncate_at_river: true };
+        let on = DdlsConfig {
+            truncate_at_turn: false,
+            truncate_at_river: true,
+        };
 
         // turn-root(prev_action=None)永不為 river-root 邊界(防條件誤放寬到 Action::None)。
         assert!(
@@ -2071,9 +3633,18 @@ mod tests {
         for node in &game.node_arena {
             if is_river_root_boundary(node, &on) {
                 n += 1;
-                assert!(node.player & (PLAYER_CHANCE_FLAG | PLAYER_TERMINAL_FLAG) == 0, "邊界須決策節點");
-                assert!(matches!(node.prev_action, Action::Chance(_)), "邊界須街道根(prev=Chance)");
-                assert!(node.turn.is_some() && node.river.is_some(), "邊界須 5 牌 river-root");
+                assert!(
+                    node.player & (PLAYER_CHANCE_FLAG | PLAYER_TERMINAL_FLAG) == 0,
+                    "邊界須決策節點"
+                );
+                assert!(
+                    matches!(node.prev_action, Action::Chance(_)),
+                    "邊界須街道根(prev=Chance)"
+                );
+                assert!(
+                    node.turn.is_some() && node.river.is_some(),
+                    "邊界須 5 牌 river-root"
+                );
             }
         }
         assert!(n > 0, "turn 樹應有 ≥1 river-root 邊界");
@@ -2081,14 +3652,25 @@ mod tests {
         // 交叉核對:走樹訪每個 river-root 邊界恰一次(較深 river 節點 prev≠Chance、river 後無 chance → 無漏無重)。
         let r = vec![0.25f32; NUM_COMBOS];
         let s = ddls_walk_eval(&game, &ZeroNet, &on, &r, &r);
-        assert_eq!(s.river_boundaries, n, "走樹命中數({})應 == 掃描計數({n})", s.river_boundaries);
+        assert_eq!(
+            s.river_boundaries, n,
+            "走樹命中數({})應 == 掃描計數({n})",
+            s.river_boundaries
+        );
     }
 
     // ───────── ReBeL Phase 1a:river-only self-play 骨架 + throughput 基準 ─────────
 
     /// river-initial 子賽局(Phase 1 單街骨架用;對齊 exporter `river_tree_config`)。
     /// bet "50%, a" / 2.5x、無 donk、pot 100、stack=stack。
-    fn river_initial_game(oop: &str, ip: &str, flop: [Card; 3], turn: Card, river: Card, stack: i32) -> SlabGame {
+    fn river_initial_game(
+        oop: &str,
+        ip: &str,
+        flop: [Card; 3],
+        turn: Card,
+        river: Card,
+        stack: i32,
+    ) -> SlabGame {
         let card_config = CardConfig {
             range: [oop.parse::<Range>().unwrap(), ip.parse::<Range>().unwrap()],
             flop,
@@ -2138,12 +3720,18 @@ mod tests {
                 z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
                 z ^ (z >> 31)
             }
-            fn f(&mut self) -> f64 { (self.next() >> 11) as f64 / (1u64 << 53) as f64 }
+            fn f(&mut self) -> f64 {
+                (self.next() >> 11) as f64 / (1u64 << 53) as f64
+            }
         }
-        let n_games: usize =
-            std::env::var("SLAB_P1A_GAMES").ok().and_then(|s| s.parse().ok()).unwrap_or(100);
-        let iters: u32 =
-            std::env::var("SLAB_P1A_ITERS").ok().and_then(|s| s.parse().ok()).unwrap_or(500);
+        let n_games: usize = std::env::var("SLAB_P1A_GAMES")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(100);
+        let iters: u32 = std::env::var("SLAB_P1A_ITERS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(500);
         let ranges: &[(&str, &str)] = &[
             ("QQ+,AKs,AQs,AJs,KQs", "KK+,AQs+,KQs,AKo,QQ"),
             ("AA,KK,QQ,AKs,AKo,77", "QQ-99,AQs,AJs,KQs,JJ"),
@@ -2156,13 +3744,18 @@ mod tests {
         let total_cfvs: usize = (0..n_games)
             .into_par_iter()
             .map(|gi| {
-                let mut rng = Sm(0x5EED_u64.wrapping_add(gi as u64).wrapping_mul(0x2545_F491_4F6C_DD1D));
+                let mut rng = Sm(0x5EED_u64
+                    .wrapping_add(gi as u64)
+                    .wrapping_mul(0x2545_F491_4F6C_DD1D));
                 // 隨機 5 張相異 board
                 let mut b = [0u8; 5];
                 let mut k = 0;
                 while k < 5 {
                     let c = (rng.next() % 52) as u8;
-                    if !b[..k].contains(&c) { b[k] = c; k += 1; }
+                    if !b[..k].contains(&c) {
+                        b[k] = c;
+                        k += 1;
+                    }
                 }
                 let flop = [
                     Card::from_index(b[0]).unwrap(),
@@ -2194,6 +3787,204 @@ mod tests {
         assert!(total_cfvs > 0, "P1a 須跑 ≥1 子賽局");
     }
 
+    /// **Phase 1.5 根因探針**:spot B 專屬 harvest(只 spot B 的 range/board/stack)。
+    /// 目的:判斷 spot B 在 651k 退化的真因——樣本量不足 vs 更深問題。
+    /// - 訓 spot B 專屬網 → E0b spot B → S1 低 = 樣本量問題(加量解);高 = 更深問題。
+    /// 環境:`SLAB_P15_GAMES`(預設 300,spot B 專屬 → ~100k 樣本)。
+    #[ignore = "Phase 1.5:spot B 專屬 harvest(根因探針)"]
+    #[test]
+    fn p15_spot_b_dedicated_harvest() {
+        use rayon::prelude::*;
+        use std::io::Write;
+        use Rank::*;
+        use Suit::*;
+        let n_games: usize = std::env::var("SLAB_P15_GAMES")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(300);
+        let iters: u32 = std::env::var("SLAB_PHASE0_ITERS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(500);
+        struct Sm(u64);
+        impl Sm {
+            fn next(&mut self) -> u64 {
+                self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                let mut z = self.0;
+                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                z ^ (z >> 31)
+            }
+        }
+        // spot B 固定 board:flop As 7c 2d,turn 隨機化(多樣 river-root)
+        let flop = [
+            Card::new(Ace, Spades),
+            Card::new(Seven, Clubs),
+            Card::new(Two, Diamonds),
+        ];
+        let flop_idx: Vec<u8> = flop.iter().map(|c| c.index()).collect();
+        let all: Vec<(Vec<f32>, Vec<f32>, Vec<f32>)> = (0..n_games)
+            .into_par_iter()
+            .flat_map(|gi| {
+                let mut rng = Sm(0xBEEFu64
+                    .wrapping_add(gi as u64)
+                    .wrapping_mul(0x100000001B3));
+                let mut t = (rng.next() % 52) as u8;
+                while flop_idx.contains(&t) {
+                    t = (rng.next() % 52) as u8;
+                }
+                let turn = Card::from_index(t).unwrap();
+                let mut g =
+                    deep_turn_game("AA,KK,AKs,AKo,77", "QQ-99,AQs,AJs,KQs", flop, turn, 500);
+                g.run_iterations(iters);
+                g.finalize();
+                ddls_harvest_river_roots(&g)
+            })
+            .collect();
+        let n = all.len();
+        assert!(n > 0, "P1.5 spot B harvest 須產 ≥1 樣本");
+        let out_dir = "C:/pokersolver/pokersolver/solver-lab/data";
+        std::fs::create_dir_all(out_dir).expect("建 data 目錄");
+        let out = "C:/pokersolver/pokersolver/solver-lab/data/river_train_spotb";
+        let f = std::fs::File::create(format!("{out}.bin")).expect("建 .bin");
+        let mut w = std::io::BufWriter::new(f);
+        for (x, yo, yi) in &all {
+            for v in x.iter().chain(yo).chain(yi) {
+                w.write_all(&v.to_le_bytes()).expect("寫 .bin");
+            }
+        }
+        w.flush().expect("flush");
+        let manifest = format!(
+            "{{\"dtype\":\"f32\",\"byte_order\":\"little_endian\",\"record_floats\":5572,\
+             \"num_samples\":{n},\"input_dim\":2920,\"output_dim\":1326,\"schema\":\"slab-nn-export/v1\"}}"
+        );
+        std::fs::write(format!("{out}.json"), manifest).expect("寫 .json");
+        eprintln!(
+            "[P1.5] {n} 個 spot B 專屬 river 樣本({n_games} games × {iters} iters)→ {out}.bin"
+        );
+    }
+
+    /// **Phase 1.5 根因判讀**:只跑 spot B 的 S1(reach-weighted river-net 邊界誤差)。
+    /// spot B 專網若仍高 S1,根因就不是資料量/分佈,而是 PBS/模型/指標語意更深層問題。
+    #[cfg(feature = "inference")]
+    #[test]
+    #[ignore = "Phase 1.5:設 SLAB_CFVNET_ONNX=<data/cfvnet_spotb.onnx> 再 --ignored --nocapture"]
+    fn p15_spot_b_boundary_error_probe() {
+        let path = match onnx_path_from_env() {
+            Some(p) => p,
+            None => {
+                eprintln!("[P1.5] 跳過:未設 SLAB_CFVNET_ONNX");
+                return;
+            }
+        };
+        let net = slab_nn::OnnxCfvNet::from_file(&path).expect("載入 cfvnet onnx");
+        let cfg = DdlsConfig {
+            truncate_at_turn: false,
+            truncate_at_river: true,
+        };
+        let mut g = deep_turn_spots()
+            .into_iter()
+            .find(|(label, _)| label.starts_with("B:"))
+            .expect("spot B")
+            .1;
+        ddls_run_iterations(&mut g, &net, &cfg, 300);
+        let boot: Vec<Vec<f32>> = (0..2)
+            .map(|p| ddls_bootstrap_root_cfv(&g, &net, &cfg, p))
+            .collect();
+        lock_turn_decision_nodes(&mut g);
+        assert!(g.locked_node_count() > 0, "P1.5 鎖定須生效");
+        g.reset_for_resolve().expect("reset_for_resolve(非壓縮)");
+        g.run_iterations(1000);
+        g.finalize();
+        let semi: Vec<Vec<f32>> = (0..2).map(|p| g.expected_value_per_hand(p)).collect();
+        let d_oop = weighted_boundary_diag(&boot[0], &semi[0], &g.initial_weights[0]);
+        let d_ip = weighted_boundary_diag(&boot[1], &semi[1], &g.initial_weights[1]);
+        let ws_oop = d_oop.s1;
+        let ws_ip = d_ip.s1;
+        eprintln!(
+            "[P1.5] spot=B net={path} reach-weighted S1: OOP={ws_oop:.4} IP={ws_ip:.4} avg={:.4}",
+            0.5 * (ws_oop + ws_ip)
+        );
+        eprintln!(
+            "[P1.5] 加權診斷 OOP: abs-rmse={:.4} std={:.4} α={:.3} scaled-S1={:.4} corr={:.3} rms(boot={:.3} semi={:.3}) | IP: abs-rmse={:.4} std={:.4} α={:.3} scaled-S1={:.4} corr={:.3} rms(boot={:.3} semi={:.3})",
+            d_oop.rmse,
+            d_oop.truth_std,
+            d_oop.alpha,
+            d_oop.scaled_s1,
+            d_oop.corr,
+            d_oop.pred_rms,
+            d_oop.truth_rms,
+            d_ip.rmse,
+            d_ip.truth_std,
+            d_ip.alpha,
+            d_ip.scaled_s1,
+            d_ip.corr,
+            d_ip.pred_rms,
+            d_ip.truth_rms
+        );
+        assert!(ws_oop.is_finite() && ws_ip.is_finite(), "P1.5 S1 須有限");
+    }
+
+    /// **Phase 1.5b 公平模型比較**:固定同一個精確 turn 平均策略,只替換 river 邊界網路。
+    /// 既有 P1.5 讓每個網路先導出自己的 σ̄_turn,故 `semi` 的標準差可能不同,S1 不可跨網路直比。
+    #[cfg(feature = "inference")]
+    #[test]
+    #[ignore = "Phase 1.5b:設 SLAB_CFVNET_ONNX=<data/cfvnet.onnx> 再 --ignored --nocapture"]
+    fn p15_spot_b_fixed_policy_boundary_error_probe() {
+        let path = match onnx_path_from_env() {
+            Some(p) => p,
+            None => {
+                eprintln!("[P1.5b] 跳過:未設 SLAB_CFVNET_ONNX");
+                return;
+            }
+        };
+        let net = slab_nn::OnnxCfvNet::from_file(&path).expect("載入 cfvnet onnx");
+        let cfg = DdlsConfig {
+            truncate_at_turn: false,
+            truncate_at_river: true,
+        };
+        let mut g = deep_turn_spots()
+            .into_iter()
+            .find(|(label, _)| label.starts_with("B:"))
+            .expect("spot B")
+            .1;
+        g.run_iterations(1000);
+        g.finalize();
+        let semi: Vec<Vec<f32>> = (0..2).map(|p| g.expected_value_per_hand(p)).collect();
+        let boot: Vec<Vec<f32>> = (0..2)
+            .map(|p| ddls_bootstrap_root_cfv(&g, &net, &cfg, p))
+            .collect();
+        let d_oop = weighted_boundary_diag(&boot[0], &semi[0], &g.initial_weights[0]);
+        let d_ip = weighted_boundary_diag(&boot[1], &semi[1], &g.initial_weights[1]);
+        eprintln!(
+            "[P1.5b] fixed-exact-policy spot=B net={path} S1: OOP={:.4} IP={:.4} avg={:.4}",
+            d_oop.s1,
+            d_ip.s1,
+            0.5 * (d_oop.s1 + d_ip.s1)
+        );
+        eprintln!(
+            "[P1.5b] 加權診斷 OOP: abs-rmse={:.4} std={:.4} α={:.3} scaled-S1={:.4} corr={:.3} rms(boot={:.3} semi={:.3}) | IP: abs-rmse={:.4} std={:.4} α={:.3} scaled-S1={:.4} corr={:.3} rms(boot={:.3} semi={:.3})",
+            d_oop.rmse,
+            d_oop.truth_std,
+            d_oop.alpha,
+            d_oop.scaled_s1,
+            d_oop.corr,
+            d_oop.pred_rms,
+            d_oop.truth_rms,
+            d_ip.rmse,
+            d_ip.truth_std,
+            d_ip.alpha,
+            d_ip.scaled_s1,
+            d_ip.corr,
+            d_ip.pred_rms,
+            d_ip.truth_rms
+        );
+        assert!(
+            d_oop.s1.is_finite() && d_ip.s1.is_finite(),
+            "P1.5b S1 須有限"
+        );
+    }
+
     /// **Phase 1 v2 §6 go/no-go**:turn 樹節點數(self-play 是否有意義)。
     /// river 樹 = 21 節點(太小、退化成 harvest);若 turn 樹也 < 1000 → 跳 Phase 2 flop 樹。
     #[test]
@@ -2202,8 +3993,13 @@ mod tests {
             eprintln!("[P1a'] {name}: turn 樹節點數 = {}", g.node_arena.len());
         }
         // 所有 spot 都要 > 1000 才值得 self-play(否則退化)。
-        let all_big = deep_turn_spots().iter().all(|(_, g)| g.node_arena.len() > 1000);
-        assert!(all_big, "turn 樹節點數應 > 1000,否則 self-play 退化(跳 Phase 2)");
+        let all_big = deep_turn_spots()
+            .iter()
+            .all(|(_, g)| g.node_arena.len() > 1000);
+        assert!(
+            all_big,
+            "turn 樹節點數應 > 1000,否則 self-play 退化(跳 Phase 2)"
+        );
     }
 
     // ───────── Phase 1b':belief 更新 + 獨立 gate(對照精確展開)─────────
@@ -2261,7 +4057,10 @@ mod tests {
             }
             // opponent 不變
             for h in 0..nh_ip {
-                assert!((new_opp[h] - r_opp0[h]).abs() < 1e-6, "opponent range 應不變");
+                assert!(
+                    (new_opp[h] - r_opp0[h]).abs() < 1e-6,
+                    "opponent range 應不變"
+                );
             }
         }
     }
@@ -2278,7 +4077,7 @@ mod tests {
         let hands_ip = &d.private_cards[PLAYER_IP as usize];
 
         // 取 OOP 第一手含的一張牌,當「發出的牌」
-        let (ca, cb) = hands_oop[0];
+        let (ca, _cb) = hands_oop[0];
         let dealt = ca;
         let (new_oop, new_ip) = belief_update_chance(&r_oop, &r_ip, hands_oop, hands_ip, dealt);
 
@@ -2290,13 +4089,19 @@ mod tests {
         }
         // (2) 正規化 → 總和 = 1
         let sum_oop: f32 = new_oop.iter().sum();
-        assert!((sum_oop - 1.0).abs() < 1e-5, "chance 後 OOP range 總和應 = 1,實際 {sum_oop}");
+        assert!(
+            (sum_oop - 1.0).abs() < 1e-5,
+            "chance 後 OOP range 總和應 = 1,實際 {sum_oop}"
+        );
         let sum_ip: f32 = new_ip.iter().sum();
-        assert!((sum_ip - 1.0).abs() < 1e-5, "chance 後 IP range 總和應 = 1,實際 {sum_ip}");
+        assert!(
+            (sum_ip - 1.0).abs() < 1e-5,
+            "chance 後 IP range 總和應 = 1,實際 {sum_ip}"
+        );
     }
 
-    /// **Phase 1c' 前置驗證**:覆寫 `initial_weights`(變形 range)後 re-solve 是否正常。
-    /// 若 panic 或數值異常 → 1c' 的「同子賽局 + range 演化 re-solve」路徑走不通,需重建 game。
+    /// **Phase 1c' 前置驗證**:替換 reach(變形 range)後 re-solve 是否正常。
+    /// 若 panic 或數值異常 → 1c' 的「真子賽局 + range 演化」路徑走不通。
     #[test]
     fn p1c_resolve_with_overwritten_weights() {
         let mut g = deep_turn_spots().remove(0).1; // spot A
@@ -2314,9 +4119,9 @@ mod tests {
         avg_strategy_local_into(&mut strat, root, na);
         let (deformed_oop, deformed_ip) = belief_update_action(&r_oop0, &r_ip0, &strat, 0, nh_oop);
 
-        // 覆寫 initial_weights + reset_for_resolve + re-solve
-        g.initial_weights[PLAYER_OOP as usize] = deformed_oop.clone();
-        g.initial_weights[PLAYER_IP as usize] = deformed_ip.clone();
+        // 替換 reach(同步重算 num_combinations) + reset_for_resolve + re-solve
+        g.set_initial_weights([deformed_oop, deformed_ip])
+            .expect("set_initial_weights 應成功");
         g.locked_nodes.clear();
         g.locked_hand_masks.clear();
         g.reset_for_resolve().expect("reset_for_resolve 應成功");
@@ -2325,7 +4130,280 @@ mod tests {
 
         // 驗證:re-solve 後根策略存在、可剝削度有限(非 NaN/inf)
         let expl = g.compute_exploitability();
-        assert!(expl.is_finite() && expl >= 0.0, "re-solve 後可剝削度應有限 ≥0,實際 {expl}");
+        assert!(
+            expl.is_finite() && expl >= 0.0,
+            "re-solve 後可剝削度應有限 ≥0,實際 {expl}"
+        );
         eprintln!("[P1c'] 覆寫 range re-solve:可剝削度 = {expl:.4}(有限 → 路徑可行)");
+    }
+
+    #[test]
+    fn p1c_sample_action_by_reach_uses_marginal_policy() {
+        let reach = [3.0, 1.0];
+        let strategy = [1.0, 0.0, 0.0, 1.0];
+        assert_eq!(sample_action_by_reach(&reach, &strategy, 2, 0.74), 0);
+        assert_eq!(sample_action_by_reach(&reach, &strategy, 2, 0.76), 1);
+    }
+
+    fn p1c_sample_nonterminal_action(game: &SlabGame, strategy: &[f32], reach: &[f32]) -> usize {
+        let root = &game.node_arena[game.root_index];
+        let num_actions = root.num_actions;
+        let num_hands = reach.len();
+        let masses: Vec<f32> = (0..num_actions)
+            .map(|action| {
+                (0..num_hands)
+                    .map(|hand| reach[hand] * strategy[action * num_hands + hand])
+                    .sum()
+            })
+            .collect();
+        let total: f32 = masses.iter().sum();
+        let mut before = 0.0;
+        for (action, &mass) in masses.iter().enumerate() {
+            let child = &game.node_arena[root.children.start + action];
+            if mass > 0.0 && !child.is_terminal() && !child.is_chance() {
+                let sample = (before + 0.5 * mass) / total;
+                let picked = sample_action_by_reach(reach, strategy, num_actions, sample);
+                assert_eq!(picked, action, "取樣須落在選定的非終端動作區間");
+                return picked;
+            }
+            before += mass;
+        }
+        panic!("此 spot 未找到有正機率的非終端下一步");
+    }
+
+    /// **Phase 1c' 正式 gate**:兩步 self-play 以完整 history 重建真正下游子賽局。
+    ///
+    /// 每步都先解 turn 樹並 harvest，依平均策略抽一個仍可繼續的動作更新 belief，
+    /// 再用完整 `Action` history 重建。新根必與父樹該 child 的行動者/下注額相同，
+    /// 因而排除「只換 range、仍從原 root 重解」的假 self-play。
+    #[test]
+    fn p1c_true_history_self_play_rebuilds_subgames() {
+        let mut game = tiny_turn_game();
+        let card_config = game.card_config.clone();
+        let tree_config = game.tree_config.clone();
+        let mut ranges = game.initial_weights.clone();
+        let mut history = Vec::new();
+        let mut harvested_samples = 0usize;
+
+        for step in 0..2 {
+            game.run_iterations(24);
+            game.finalize();
+            let harvested = ddls_harvest_river_roots(&game);
+            assert!(
+                !harvested.is_empty(),
+                "step {step} 須 harvest 到 river-root PBS"
+            );
+            harvested_samples += harvested.len();
+
+            let root = &game.node_arena[game.root_index];
+            let acting = root.player();
+            let strategy = game.root_average_strategy();
+            let action_idx = p1c_sample_nonterminal_action(&game, &strategy, &ranges[acting]);
+            let child = &game.node_arena[root.children.start + action_idx];
+            let expected_player = child.player;
+            let expected_amount = child.amount;
+            let action = child.prev_action;
+
+            let (acting_next, opponent_next) = belief_update_action(
+                &ranges[acting],
+                &ranges[acting ^ 1],
+                &strategy,
+                action_idx,
+                ranges[acting].len(),
+            );
+            ranges = if acting == PLAYER_OOP as usize {
+                [acting_next, opponent_next]
+            } else {
+                [opponent_next, acting_next]
+            };
+            assert!(
+                (ranges[acting].iter().sum::<f32>() - 1.0).abs() < 1e-5,
+                "step {step} 行動方 belief 應正規化"
+            );
+
+            history.push(action);
+            let mut next = SlabGame::new_from_history(
+                card_config.clone(),
+                ActionTree::new(tree_config.clone()).unwrap(),
+                &history,
+            )
+            .expect("完整 history 應可建真子賽局");
+            next.set_initial_weights(ranges.clone())
+                .expect("belief range 應可設入新子賽局");
+            let next_root = &next.node_arena[next.root_index];
+            assert_eq!(next.action_root.history(), history.as_slice());
+            assert_eq!(
+                next_root.player, expected_player,
+                "step {step} 行動者須承接父樹"
+            );
+            assert_eq!(
+                next_root.amount, expected_amount,
+                "step {step} 底池下注額須承接父樹"
+            );
+            assert!(
+                !next_root.is_terminal() && !next_root.is_chance(),
+                "選定路徑須可繼續"
+            );
+            game = next;
+        }
+
+        assert_eq!(history.len(), 2, "須完成兩次真實動作推進");
+        assert!(harvested_samples > 0, "多步 self-play 須產出訓練樣本");
+        eprintln!(
+            "[P1c'] true-history self-play:steps={} harvested river PBS={harvested_samples}",
+            history.len()
+        );
+    }
+
+    /// **Phase 1c' 批量 harvest**:輪替既有的乾窄 spot B、深樹、連張與極化 range pool，
+    /// 每個 episode 都做「精確解 → harvest → 公開動作取樣 → belief → 真 history 子賽局重建」。
+    /// 終端、river chance 或 all-in 後沒有 river-root label 都代表此條 turn 軌跡結束；
+    /// 不跨街重建，river 仍只作 label 邊界。
+    ///
+    /// 環境變數：`SLAB_P1C_GAMES`(預設 12)、`SLAB_P1C_ITERS`(預設 300)、
+    /// `SLAB_P1C_STEPS`(預設 3)、`SLAB_P1C_OUT`(輸出基底，預設
+    /// `data/river_train_p1c_truehistory`)。
+    #[ignore = "Phase 1c':真 history self-play 批量 harvest"]
+    #[test]
+    fn p1c_true_history_harvest() {
+        use std::io::Write;
+
+        struct Sm(u64);
+        impl Sm {
+            fn next(&mut self) -> u64 {
+                self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                let mut z = self.0;
+                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                z ^ (z >> 31)
+            }
+
+            fn unit(&mut self) -> f32 {
+                (self.next() >> 40) as f32 / (1u32 << 24) as f32
+            }
+        }
+
+        let n_games: usize = std::env::var("SLAB_P1C_GAMES")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(12);
+        let iters: u32 = std::env::var("SLAB_P1C_ITERS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(300);
+        let max_steps: usize = std::env::var("SLAB_P1C_STEPS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(3);
+        assert!(n_games > 0, "P1c' 至少須跑一個 episode");
+        assert!(iters > 0, "P1c' 每個子賽局至少須跑一輪迭代");
+        assert!(max_steps > 0, "P1c' 每個 episode 至少須 harvest 一步");
+
+        let out = std::env::var("SLAB_P1C_OUT").unwrap_or_else(|_| {
+            "C:/pokersolver/pokersolver/solver-lab/data/river_train_p1c_truehistory".to_owned()
+        });
+        if let Some(parent) = std::path::Path::new(&out).parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).expect("建 P1c' 輸出目錄");
+            }
+        }
+
+        let mut all = Vec::new();
+        let mut harvested_steps = 0usize;
+        let mut rebuilt_subgames = 0usize;
+
+        for episode in 0..n_games {
+            let spots = deep_turn_spots();
+            let pool_len = spots.len();
+            let (label, mut game) = spots
+                .into_iter()
+                .nth(episode % pool_len)
+                .expect("deep_turn_spots 須含至少一個 range pool spot");
+            let card_config = game.card_config.clone();
+            let tree_config = game.tree_config.clone();
+            let mut ranges = game.initial_weights.clone();
+            let mut history = Vec::new();
+            let mut rng = Sm(0x1C5E_EDu64
+                .wrapping_add(episode as u64)
+                .wrapping_mul(0x2545_F491_4F6C_DD1D));
+            let mut episode_samples = 0usize;
+
+            for _ in 0..max_steps {
+                game.run_iterations(iters);
+                game.finalize();
+                let harvested = ddls_harvest_river_roots(&game);
+                if harvested.is_empty() {
+                    break;
+                }
+                harvested_steps += 1;
+                episode_samples += harvested.len();
+                all.extend(harvested);
+
+                let root = &game.node_arena[game.root_index];
+                let acting = root.player();
+                let strategy = game.root_average_strategy();
+                let action_idx = sample_action_by_reach(
+                    &ranges[acting],
+                    &strategy,
+                    root.num_actions,
+                    rng.unit(),
+                );
+                let child = &game.node_arena[root.children.start + action_idx];
+                if child.is_terminal() || child.is_chance() {
+                    break;
+                }
+
+                let action = child.prev_action;
+                let (acting_next, opponent_next) = belief_update_action(
+                    &ranges[acting],
+                    &ranges[acting ^ 1],
+                    &strategy,
+                    action_idx,
+                    ranges[acting].len(),
+                );
+                ranges = if acting == PLAYER_OOP as usize {
+                    [acting_next, opponent_next]
+                } else {
+                    [opponent_next, acting_next]
+                };
+                history.push(action);
+
+                let mut next = SlabGame::new_from_history(
+                    card_config.clone(),
+                    ActionTree::new(tree_config.clone()).unwrap(),
+                    &history,
+                )
+                .expect("P1c' 完整 history 應可重建子賽局");
+                next.set_initial_weights(ranges.clone())
+                    .expect("P1c' belief range 應可設入子賽局");
+                game = next;
+                rebuilt_subgames += 1;
+            }
+
+            eprintln!(
+                "[P1c'] episode={episode} spot={label} history_steps={} river PBS={episode_samples}",
+                history.len()
+            );
+        }
+
+        let n = all.len();
+        assert!(n > 0, "P1c' 批量 harvest 須產出至少一筆樣本");
+        let f = std::fs::File::create(format!("{out}.bin")).expect("建 P1c' .bin");
+        let mut w = std::io::BufWriter::new(f);
+        for (x, yo, yi) in &all {
+            for v in x.iter().chain(yo).chain(yi) {
+                w.write_all(&v.to_le_bytes()).expect("寫 P1c' .bin");
+            }
+        }
+        w.flush().expect("flush P1c' .bin");
+        let manifest = format!(
+            "{{\"dtype\":\"f32\",\"byte_order\":\"little_endian\",\"record_floats\":5572,\
+             \"num_samples\":{n},\"input_dim\":2920,\"output_dim\":1326,\"schema\":\"slab-nn-export/v1\"}}"
+        );
+        std::fs::write(format!("{out}.json"), manifest).expect("寫 P1c' .json");
+        eprintln!(
+            "[P1c'] {n} 個 true-history river 樣本（{n_games} episodes × {iters} iters，\
+             harvested={harvested_steps} rebuilt={rebuilt_subgames}）→ {out}.bin"
+        );
     }
 }

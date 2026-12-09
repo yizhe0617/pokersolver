@@ -17,6 +17,7 @@ members = [
     # Tier B 研究線(opt-in,不在 default-members → bare cargo build 不編):
     "crates/slab-nn", # CFVnet 推論介面 + PBS 特徵化(M-B1)
     "crates/slab-nn-export", # CFVnet 訓練資料產線:solved root → (X,Y) → .bin/.json(M-B1)
+    "crates/slab-gpu-v2",
 ]
 
 # 🔒 隔離:bare `cargo build` / `cargo test`(無 --workspace)只編下列既有 9 crate;
@@ -53,6 +54,7 @@ slab-equity = { path = "crates/slab-equity" }
 slab-equity-cuda = { path = "crates/slab-equity-cuda" }
 slab-cfr = { path = "crates/slab-cfr" }
 slab-nn = { path = "crates/slab-nn" }
+slab-gpu-v2 = { path = "crates/slab-gpu-v2" }
 
 # 發布前的最佳化(M3 GPU/效能用);M0 僅佔位。
 [profile.release]

@@ -1,63 +1,18 @@
 """
 capture/table_state.py
-活躍人數 + to_call 偵測 —— 供多人底池啟發式(solver/multiway_advisor)判斷與計算。
+to_call 偵測 —— 供多人底池啟發式(solver/multiway_advisor)判斷與計算。
 
-活躍人數:對手「還在牌局」=座位旁有紅色卡背(成對)。以顏色+形狀偵測卡背 blob,
-  依鄰近群聚成座位,座位數=對手數。**低信心**(國旗等紅色 UI 可能誤判)。
-  穩健版見檔尾 TODO:改用 YOLO 'back' 類別(卡背外觀一致、易學)。
 to_call:輪 hero 行動時的紅色「Call X」按鈕金額(OCR 底部動作條);可 check 時 0。
   非 hero 行動(無 call/check 按鈕)回 None。
+  (活躍對手人數已改用 vision.detect_yolo.CardYOLO.count_opponents() 偵測。)
 
-⚠ 兩者皆需實機微調(座位錨點/卡背色/按鈕 ROI 因視角而異)。多人建議本就標低信心。
+⚠ 需依實機按鈕 ROI 微調。多人建議本就標低信心。
 """
 import re
 from typing import Optional, Tuple
 
 import cv2
 import numpy as np
-
-
-# ── 活躍人數(卡背) ───────────────────────────────────────────
-def _card_back_mask(bgr: np.ndarray) -> np.ndarray:
-    """N8 對手卡背為栗紅;以紅色 HSV(避開高亮)抓 mask。"""
-    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
-    m1 = cv2.inRange(hsv, (0, 90, 50), (12, 255, 190))
-    m2 = cv2.inRange(hsv, (165, 90, 50), (180, 255, 190))
-    m = cv2.morphologyEx(m1 | m2, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
-    return cv2.morphologyEx(m, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
-
-
-def count_active_opponents(table_bgr: np.ndarray,
-                           hero_cx_frac: float = 0.5) -> Tuple[int, str]:
-    """數對手卡背座位 → 回 (對手數, confidence='low')。
-    hero_cx_frac:hero 在桌框內的相對 x(預設置中),用於排除 hero 自己。"""
-    H, W = table_bgr.shape[:2]
-    cnts, _ = cv2.findContours(_card_back_mask(table_bgr),
-                               cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    blobs = []
-    for c in cnts:
-        x, y, w, h = cv2.boundingRect(c)
-        area = w * h
-        if area < W * H * 0.0007 or area > W * H * 0.02:   # 卡背大小帶
-            continue
-        if y > H * 0.82:                                   # 排除底部動作條(按鈕紅)
-            continue
-        if not (0.3 <= w / float(h) <= 2.4):               # 卡形(單張/一對)
-            continue
-        cx, cy = x + w / 2.0, y + h / 2.0
-        if cy > H * 0.72 and abs(cx / W - hero_cx_frac) < 0.12:  # 排除 hero 自己(底中 face-up)
-            continue
-        blobs.append((cx, cy))
-    # 鄰近群聚:一人 2 張卡背相鄰 → 同座位
-    seats = []
-    for cx, cy in blobs:
-        for s in seats:
-            if abs(cx - s[0]) < W * 0.07 and abs(cy - s[1]) < H * 0.08:
-                s[0] = (s[0] + cx) / 2.0; s[1] = (s[1] + cy) / 2.0
-                break
-        else:
-            seats.append([cx, cy])
-    return len(seats), "low"
 
 
 # ── to_call(動作按鈕) ─────────────────────────────────────────
@@ -130,9 +85,3 @@ def read_to_call(frame: np.ndarray, table_box, ocr) -> Tuple[Optional[float], st
         if right:
             return right[0][0], "fold-right-guess"
     return None, "no-call"
-
-
-# TODO(穩健版): 把「卡背」加為 YOLO 第 52 類 'back'(外觀一致、易學、視角無關):
-#   1. 用 count_active_opponents 的色偵測在訓練圖自動提案卡背框 → 人工修掉國旗誤標。
-#   2. classes 末加 'back' → vision.train_yolo 重訓(disk+workers,~35 分)。
-#   3. detect_tables 回卡背框 → 群聚成座位數對手,取代本檔色偵測。

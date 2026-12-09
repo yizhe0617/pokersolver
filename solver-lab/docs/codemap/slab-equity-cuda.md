@@ -5,7 +5,881 @@
 
 ---
 
+## 2026-08-03 Stage10 terminal metadata K-tile retired (NO-GO)
+
+### 架構
+
+The temporary `SLAB_GPU_TERMINAL_META_KTILE` branch was removed after one fixed start208 B16/500 pair. X/Y/topology/resource checks passed, but candidate core was `22.1485315 s` versus baseline `21.9929344 s` (`-0.707486764%` improvement), failing the `>=0.5%` speed gate. No Stage10 CUDA selector remains.
+
+### 模塊
+
+- `build.rs` and `cuda/river_cfr.cu`: Stage10 additions removed; Stage1-9 kernel paths remain the production source.
+- Evidence: `../../data/stage10_terminal_meta_ktile_20260803/`; status is retired/no-go.
+
+## 2026-08-03 fractional reach gate fix resource accounting
+
+### Architecture
+
+The fractional eligibility correction is host-only in `slab-nn-export` and
+does not change CUDA kernels, solver state, FFI, ABI, buffers, or accepted
+indices. CUDA resource reporting remains split between runtime user bytes and
+the physical cubin reservation.
+
+### Modules
+
+- Runtime user accounting: `8752 static + 19320 dynamic = 28072 B`.
+- Cubin physical accounting: `9776 static + 19320 dynamic = 29096 B`;
+  the `1024 B` driver reserve is reported separately.
+- Formal raw/identity evidence: `../../data/stage9_fractional_reach_gate_fix_20260803/`.
+
+## 2026-08-03 Stage9 lb2_10k_v1 run2000_r3 completed, aggregate NO-GO
+
+### Architecture
+
+The locked Stage9 CUDA binary completed the raw 10,000-record workload without
+rebuild or selector change. Runtime shared accounting remains separate from
+physical cubin accounting; no CUDA or resource code changed.
+
+### Modules
+
+- `cuda/river_cfr.cu`: locked cubin SHA
+  `0241105A028A9405F88A3FDBA543F6B1B5B05CE769A5EFE0B1DEFC3A0F73FE5A`,
+  `126 regs/0 spill/912 stack/2 blocks-SM/grid140`.
+- Runtime shared `8752/19320/28072`; physical shared `9776/19320/29096`.
+- Raw correctness passed, but exporter aggregate status is **NO-GO** because
+  `batch_workloads=0`; this is not a CUDA correctness PASS.
+- Evidence: `../../data/stage9_lb2_10k_v1_20260803/run2000_r3/final-summary.json`.
+
+## 2026-08-03 Stage7 -> Stage9 formal256 zero-code lineage gate PASS
+
+### Architecture
+
+The isolated baseline reused the existing persistent CUDA batch path and
+formal256 contract. The sole selector difference was
+`SLAB_GPU_UP_NA3_FASTPATH=0` versus Stage9 `=1`; no CUDA source,
+ABI, buffer, or synchronization changed. Existing Stage9 raw output was
+reused offline.
+
+### Modules
+
+- `cuda/river_cfr.cu`: cubins are baseline
+  `94B64D3396640BF0FB2AF321FDD68EA60BB8740569158EFE8E1C7D01A282B7F3` and
+  Stage9 `0241105A028A9405F88A3FDBA543F6B1B5B05CE769A5EFE0B1DEFC3A0F73FE5A`.
+- Resource: `124 regs/0 spill/912 stack`, `2 blocks-SM/grid140`.
+- Structural, X/Y bit-exact, finite, unreachable-zero, and zero-sum gates
+  passed. CPU parity is diagnostic-only at `0.0020538307726383209`; optimizer
+  regression is **PASS**. No 10k run.
+- Evidence: `../../data/formal_stage7_stage9_lineage_gate_20260803/`.
+
+## 2026-08-03 Record192 per-iteration entry-path state-divergence diagnostic
+
+### Architecture
+
+The r6 diagnostic reused the existing CUDA upload, iteration, state-download,
+and scratch helpers through `GpuRiverSolver::run_iteration`. It did not enter
+the formal256 batch path `solve_gpu_weight_batch_blobs -> run_persistent_wave`.
+The locked cubin remained unchanged; the probe did not alter CUDA algorithm,
+ABI, buffers, synchronization, gates, or tolerances.
+
+### Modules
+
+- `cuda/river_cfr.cu`: no production source change. Identity was
+  `126 regs/912 stack/9776 shared`, with the locked occupancy evidence at
+  `2 blocks-SM/grid140`.
+- The first internal difference was a regret hash at checkpoint 1; the first
+  mapped strategy difference was checkpoint 2, flat index 1241. The captured
+  scratch hashes are diagnostic only because CPU has no matching scratch
+  download API.
+- Status: **PER_ITERATION_ENTRY_PATH_STATE_DIVERGENCE_DIAGNOSTIC**. Temporary
+  probe plumbing was removed after the run. The r6 checkpoint-8 full-vector
+  diagnostic `y_max_abs` was `0.00010634759382810444`; complete `root_y`
+  arrays were not retained, so its max index cannot be independently
+  recomputed. The canonical formal record192 gate remains **NO-GO** at
+  `0.0020538307726383209`, flat2178/IP canonical hand852. Evidence:
+  `../../data/formal_record192_state_probe_r6_20260803/aggregate-summary.md`.
+- Record192 dynamic shared is `19200 B = 24*800`; the old `19320 B` value is
+  superseded audit lineage, with correction at
+  `../../data/formal_record192_state_probe_r6_20260803/dynamic-shared-correction.json`.
+
+## 2026-08-03 Record192 state probe r6 identity ready
+
+### Architecture
+
+Fresh plain and temporary-test builds embed the locked Stage9 cubin under the
+locked selector environment. Resource identity is `126 regs/912 stack/9776
+shared`; no runtime test or CUDA kernel was launched.
+
+### Modules
+
+- `cuda/river_cfr.cu`: source SHA is recorded and unchanged by this identity
+  step; no kernel or resource behavior was altered.
+- Status: **RECORD192_STATE_PROBE_PRE_RUN_IDENTITY_READY**.
+- Evidence: `../../data/formal_record192_state_probe_r6_identity/identity-summary.md`.
+
+## 2026-08-03 Record192 internal-state probe NO-GO
+
+### Architecture
+
+The temporary state probe reused the existing CUDA upload, solver iteration,
+strategy/regret download, and scratch helpers. Resource preflight stopped it
+before solver construction: `140 regs/1 block-SM/grid70` was observed, while
+the probe required `<=128 regs/2 blocks-SM/grid140`.
+
+### Modules
+
+- `cuda/river_cfr.cu`: no source change and no kernel launch.
+- Temporary probe plumbing was removed; no FFI, ABI, buffer, algorithm, gate,
+  or tolerance change remains.
+- Status: **RECORD192_STATE_PROBE_NO_GO**. No first divergence exists.
+- Evidence: `../../data/formal_record192_state_divergence_probe_20260803/gate-summary.md`.
+
+## 2026-08-03 Stage9 formal parity root probe NO-GO
+
+### Architecture
+
+The existing CUDA formal probe ran once per locked A/B harness at start 96 and
+192. The static/prefix/hero/dynamic, LB2 and event-off contract was unchanged;
+no CUDA source or resource path changed.
+
+### Modules
+
+- `cuda/river_cfr.cu`: no source change. A/B X and Y stayed bit-exact at both
+  target records and the Y hashes matched pilot/old-r2 GPU lineage.
+- Structural/resource gates passed, but GPU-to-CPU Y exceeded the unchanged
+  `2e-4` gate at `0.00020676851272583008` and `0.0020538307726383209`.
+- Latest status: **PARITY_PROBE_NO_GO**. Evidence:
+  `../../data/formal_stage9_parity_root_probe_20260803/aggregate-summary.md`.
+
 ## 架構
+
+## 2026-08-03 Stage9 formal256 CLI pilot NO-GO
+
+### Architecture
+
+The real release CLI executed the full GPU batch path and checkpointed all 256
+records. The pilot stopped at the formal CPU-parity gate; no additional CUDA
+run or retry was allowed.
+
+### Modules
+
+- `cuda/river_cfr.cu`: no source change; resource identity remained locked.
+- Correctness failure was CPU parity Y `0.00020676851` at record 96 and
+  `0.0020538308` at record 192, above `2e-4`.
+- Latest batch status: **PILOT_NO_GO**. Evidence:
+  `../../data/stage9_batch_cli_ready_20260803/pilot/formal256_20260803_082333/summary.md`.
+
+## 2026-08-03 Stage9 batch CLI ready
+
+### Architecture
+
+Fresh release CLI build produced the Stage9 candidate cubin with the locked
+SASS/resource identity. A no-argument parser check reached CLI usage and did
+not launch CUDA; no pilot timing is claimed.
+
+### Modules
+
+- `cuda/river_cfr.cu`: cubin SHA
+  `0241105A028A9405F88A3FDBA543F6B1B5B05CE769A5EFE0B1DEFC3A0F73FE5A`.
+- Resource: `126 regs/0 spill/912 stack`, `2 blocks-SM/grid140`, user shared
+  `8752/19320/28072 B`, physical `29096 B`.
+- Latest batch status: **CLI_READY**; GPU solver remains unrun.
+- Evidence: `../../data/stage9_batch_cli_ready_20260803/summary.md`.
+
+## 2026-08-03 Stage9 batch pilot identity gate
+
+### Architecture
+
+Preflight validated the locked Stage9 resource/compile evidence and found no
+solver process. The supplied `release\deps` executable is a Rust test harness,
+not the exporter CLI; the pilot stopped before any CUDA solve and has no
+performance result.
+
+### Modules
+
+- `cuda/river_cfr.cu`: no source change or new kernel execution.
+- Existing Stage9 resource evidence remains locked at `126 regs`, `0 spill`,
+  `2 blocks-SM`, canonical shared `8752/19320/28072 B`, physical `29096 B`.
+- Evidence: `../../data/stage9_batch_pilot_20260803/pilot_20260803_080813/`.
+
+## 2026-08-03 Stage9 formal start208 adaptive result
+
+### Architecture
+
+The locked NA3=0/1 CUDA binaries completed the formal start208 fixed-topology
+path in three paired orders. The kernel/data layout and ABI were unchanged
+during execution. The formal result uses paired core timing; the embedded
+legacy formal-driver threshold is recorded separately.
+
+### Modules
+
+- `cuda/river_cfr.cu`: the existing wave path supplied NA3 correctness; no new
+  synchronization or buffer was introduced.
+- Resource gate: A/B `124/126 regs`, `0 spill/912 stack`, `2 blocks/SM`,
+  `grid140`, user shared `8752/19320/28072 B`, physical `29096 B`.
+- Paired core median improvement is `2.779701%`; adaptive Stage9 speed is
+  **GO**. B `126 regs` remains a P2 exception; legacy embedded formal-driver
+  speed is **NO_GO** only because of its separate `<=0.55 sec/record` threshold.
+- Evidence: `../../data/formal_start208_stage9_up_na3_fastpath_20260803/formal_r3_20260803_072716/aggregate-summary.md`.
+
+## 2026-08-03 Stage9 na=3 CPU preflight
+
+### Architecture
+
+Stage9 used the existing formal start208 tree/topology and the two
+`rcfr_up_node` pass-player semantics only to calculate a static work proxy.
+No CUDA kernel, selector, FFI, ABI, or shared-memory layout changed. The
+temporary histogram test was removed; `na=3` is `45.067497%` of decision
+nodes and the proxy is `51.018809%` of static action work. Both are
+unweighted/static estimates, not weighted visits.
+
+### Modules
+
+- `cuda/river_cfr.cu`: semantic reference only; no code change or CUDA build.
+- `src/river_cfr.rs`: no Stage9 production change; OOP/IP proxy work is
+  `8,380,768/8,380,768`, combined `16,761,536`.
+- Evidence: `../../data/formal_start208_stage9_na3_preflight_20260803/histogram.md`.
+
+## 2026-08-03 Stage9 r3 controlled GPU smoke
+
+### Architecture
+
+The existing CUDA wave path was exercised with the locked A/B binaries on the
+wide `M=1081` descriptor and the small/fallback fixture. No kernel or buffer
+layout change was made for this smoke.
+
+### Modules
+
+- `cuda/river_cfr.cu`: NA3=0/1 smoke kept identical wide exploitability
+  `0.0049773455`; small fallback passed on both sides.
+- Resource: A `124` and B `126` regs, both `0 spill/912 stack`, `2 blocks/SM`,
+  `grid140`, user shared `8752/19320/28072 B`, physical `29096 B`.
+- B `126 regs` remains a P2 exception; this is pre-formal smoke, not a speed
+  approval.
+- Evidence: `../../data/formal_start208_stage9_up_na3_fastpath_20260803/smoke_r3_20260803_071723/summary.md`.
+
+## 2026-08-03 Stage9 up-sweep na=3 fast path pre-smoke
+
+### Architecture
+
+The Stage9 candidate is a strict default-off compile selector layered beside
+Stage7 NA2. The CUDA change specializes only the existing `rcfr_up_node` na=3
+owner branch and keeps the generic path, ordered f32 accumulation, player
+mapping, barriers, and all existing buffers/ABI unchanged. Stage8 is not
+revived and cache remains disabled. The CUDA source independently defaults
+NA3 to 0, accepts only 0/1, and requires NA2=1 when enabled.
+
+### Modules
+
+- `build.rs` and `src/lib.rs`: mirrored NA3 flag validation and public compile
+  capability.
+- `cuda/river_cfr.cu`: explicit three-action same-order strategy/regret update;
+  direct-nvcc fail-close guard; no new synchronization or shared memory.
+- The linked preflight measured `na=3` at `45.067497%` of decision nodes and
+  `51.018809%` of the unweighted static proxy; superseded incidents remain
+  excluded from the pre-smoke result.
+- Evidence: `../../data/formal_start208_stage9_up_na3_fastpath_20260803/aggregate-summary.md`.
+
+## 2026-08-03 Stage7 fresh lock restored
+
+### Architecture
+
+Fresh native CUDA A/B relock smoke restored the Stage7 lock after Stage8 was
+retired. STATIC/PREFIX/HERO remain enabled, FUSED/DYNAMIC/CACHE are 0/1/0,
+and only `UP_NA2_FASTPATH` differs. Fresh executable SHA differences are
+metadata-only because extracted cubin/SASS match the historical artifacts.
+
+### Modules
+
+- `cuda/river_cfr.cu`: wave kernel identity remains 124 regs, 912 stack, and
+  8752/19320/28072 B user shared, 29096 B physical, 2 blocks/SM, grid 140.
+- `src/river_cfr.rs`: resource and launch contract remains the Stage7 path;
+  the retired Stage8 direct selector is absent.
+- Evidence: `../../data/formal_start208_stage8_retirement_20260803/stage7-relock_20260803/gate-summary.md`.
+
+## 2026-08-03 Stage8 retirement
+
+### 架構
+
+Stage8 direct bucket-hand 的 compile selector、CUDA table/state、FFI/upload、
+validator 與 M>256 card-prep branch 已精準移除。Stage7
+`UP_NA2_FASTPATH` 與 Stage1-7 既有路徑不變；Stage8 raw/data evidence 僅作
+退休 lineage 保留。速度狀態為 **NO-GO / neutral；retired**。
+
+### 模塊
+
+- `cuda/river_cfr.cu`：移除 Stage8 direct hand buffer、validator、upload/free
+  與 lookup branch，保留 bucket-rank/prefix/fallback。
+- `src/river_cfr.rs`、`src/gpu_types.rs`：移除 Stage8 host/FFI 欄位，恢復
+  Stage7 ABI layout。
+- Evidence: `../../data/formal_start208_stage8_retirement_20260803/` 與
+  `../../data/formal_start208_stage8_direct_bucket_hand_20260803_adaptive_20260803_052340/aggregate-summary.md`。
+
+## 2026-08-03 Stage8 direct bucket-hand isolated adaptive formal
+
+### Architecture
+
+The locked native CUDA DIRECT=0/1 binaries completed three sequential formal
+pairs with identical Stage5/Stage7 flags. The direct lookup and rank fallback
+passed all correctness/resource gates; pair-median core improvement was
+`0.751143%`, while the separate absolute-median-derived value was `0.866001%`.
+Speed status is NO-GO/neutral and no large batch was run.
+
+### Modules
+
+- `cuda/river_cfr.cu`: formal runtime exercise of direct lookup and fallback.
+- `src/river_cfr.rs`: unchanged upload/free contract and shared resource path.
+- Evidence: `../../data/formal_start208_stage8_direct_bucket_hand_20260803_adaptive_20260803_052340/aggregate-summary.md`.
+
+## 2026-08-03 Stage8 direct bucket-hand controlled GPU smoke
+
+### Architecture
+
+The locked r2-final native CUDA A/B binaries passed the controlled GPU smoke.
+DIRECT=0 and DIRECT=1 shared the Stage5/Stage7 resource and topology flags;
+the only selector difference was the direct hand companion layout. Wide
+M>256 wave and M<=256 fallback smoke both passed. This is a reviewer-ready
+smoke result, not a production solve or formal start208 run.
+
+### Modules
+
+- `cuda/river_cfr.cu`: exercised existing direct bucket-hand lookup,
+  validation, and rank fallback paths without changing synchronization.
+- `src/river_cfr.rs`: retained the existing FFI/upload/free contract.
+- Resource gate: user `8752/19320/28072 B`, physical `29096 B`, `126 regs`,
+  `0 spill`, `976 B` stack, `2 blocks/SM`, `grid=140` on both sides.
+- Evidence: `../../data/formal_start208_stage8_direct_bucket_hand_20260803_r2/smoke_20260803_051240/summary.md`.
+
+## 2026-08-03 Stage8 direct bucket-hand layout r2 P2 pre-smoke
+
+### 架構
+
+Stage8 r2 保留 direct-hand companion layout 與 producer equality，修正 CUDA
+validator 使用既有 `h_oop/h_ip` hand count 先做上界檢查，並只在 `M>256` 分支
+形成 direct pointer，消除 M=0 空 vector 的 null pointer arithmetic。兩側
+資源一致但為 126 registers，因此是 P2 exception/pre-smoke，不是 Stage7
+resource parity，也未宣稱 reviewer GO。
+
+### 模塊
+
+- `cuda/river_cfr.cu`：direct validator、M>256 pointer scope、既有 upload/free。
+- `src/river_cfr.rs`：只整理 Stage8 direct descriptor rustfmt hunk。
+- Evidence：[Stage8 r2 summary](../../data/formal_start208_stage8_direct_bucket_hand_20260803_r2/summary.md)。
+
+## 2026-08-03 Stage8 terminal direct bucket-hand layout (pre-review NO-GO)
+
+### 架構
+
+Stage8 的 `SLAB_GPU_DIRECT_BUCKET_HAND` 是 default-off strict selector，沿用
+static bucket rank 的 offset/length contract，僅在 M>256 的 static card-prep
+路徑使用 direct hand index；selector 0、small-M、hero/fallback 與既有同步
+保持不變。本輪只完成 build、CPU contract 與 occupancy query；persistent
+wave 為 126 registers，超過 reviewer `<=124` 門檻，因此不能宣稱 GO。
+
+### 模塊
+
+- `build.rs`、`cuda/river_cfr.cu`、`src/river_cfr.rs`：selector、CUDA
+  table/state upload/free、device validator 與 direct lookup。
+- `src/gpu_types.rs`：`showdown_bucket_hand` host descriptor；selector 0
+  保持空且不配置 device buffer。
+- Evidence：`data/formal_start208_stage8_direct_bucket_hand_20260803_prereview/`。
+
+## 2026-08-03 Stage7 up-sweep na==2 fast path
+
+### 架構
+
+The strict default-off `SLAB_GPU_UP_NA2_FASTPATH` selector specializes only
+the existing owner-node `rcfr_up_node` path when `na==2`. The expanded branch
+keeps the original child-CFV loads, regret clamp/denominator order, strategy
+and regret update order, and `grid.sync` caller structure. Selector 0,
+`na!=2`, chance, terminal, locked, and non-owner mapping remain on the prior
+path. No FFI, buffer, shared-memory, or layout change is involved.
+
+### 模塊
+
+- `build.rs`: strict 0/1 parsing, rerun metadata, cfg publication, and
+  opt-in CUDA fail-close behavior.
+- `cuda/river_cfr.cu`: two-action local expansion inside `rcfr_up_node`; no
+  new synchronization or caller.
+- `src/lib.rs`: public capability mirror and formal compile/runtime/source
+  metadata checks.
+- Existing formal topology evidence records nodes/action totals but not an
+  `na` histogram; the Stage7 preflight therefore records no direct ratio.
+- P1 correction: the two-action branch retains the original `ncfv=0.0f`,
+  `+= sig0*cv0`, then `+= sig1*cv1` order. Pre-P1 harnesses are superseded.
+- P1 r2 baseline/candidate smoke both passed native CUDA, resource, wide
+  `M=1081`, and fixed-topology X/Y gates; formal production was not run.
+  Evidence: `data/formal_start208_stage7_up_na2_fastpath_20260803/r2_p1/`.
+- P2 formatting cleanup was limited to the nn-export assertion; changed r3
+  binaries were rechecked with resource, wide, and X/Y smoke, all passing.
+- The isolated adaptive formal then completed three valid production pairs with
+  the same resource contract. Baseline SHA
+  `E7473DD2408A99B3216FC9A6785F28F0115ACC072E98D0244C8B6572FAF1CE93` and
+  candidate SHA
+  `4A7AAA091AD41F52AB32431EBF34BE5565075618B4E9D599864E4F83046BFADA` passed
+  all correctness/resource gates; median core improvement was `2.890330642%`
+  and adaptive speed is GO. Runtime evidence:
+  `data/formal_start208_stage7_up_na2_fastpath_20260803_adaptive_20260803/`.
+
+## 2026-08-03 Stage6 cache static bucket offsets formal adaptive result
+
+### Architecture
+
+The Stage6 cache selector has passed the formal isolated adaptive A/B run on
+the existing Stage5 dynamic-shared path. Baseline and candidate share
+`STATIC=1`, `PREFIX=1`, `HERO=1`, `FUSED=0`, `DYNAMIC=1`, and `LB2=2`; only
+`SLAB_GPU_CACHE_BUCKET_OFF` differs. CUDA resource allocation and launch
+contract are unchanged.
+
+### Modules
+
+- `river_cfr.cu`: retains the selector-gated shared `cardOff[53]` cache and
+  existing barriers/formulas.
+- `build.rs`: supplies the locked native CUDA selector metadata used by both
+  formal profiles.
+- Formal result: all three pairs passed SHA/resource/correctness gates;
+  user static/dynamic/total was `8752/19320/28072`, physical total `29096`.
+- Evidence:
+  `data/formal_start208_stage6_cache_bucket_off_20260803_adaptive_20260803/`.
+  Median core improvement was `0.251407%`; pair spread crossed zero.
+
+## 2026-08-03 Stage6 r3 fused-off contract correction
+
+### 架構
+
+The dynamic-shared Stage6 path remains the existing Stage5 layout. Cache
+selector 1 is valid only with fused card prefix 0, because the fused path does
+not populate `ShowdownSmem.cardOff[53]`.
+
+### 模塊
+
+- `build.rs`: rejects cache plus fused compile opt-in before CUDA compilation.
+- `river_cfr.cu`: remains unchanged; no algorithm, ABI, or shared layout change.
+- R3 dynamic resource/correctness evidence:
+  `data/formal_start208_stage6_cache_bucket_off_20260803_r3/`.
+
+## 2026-08-03 Stage6 cache static bucket offsets
+
+### 架構
+
+Stage6 adds a strict default-off compile capability. For static bucket,
+card-prefix, fused-off global calls with M>256, the first 53 threads cache
+the existing local bucket offsets into ShowdownSmem.cardOff[53]. The
+existing raw-fill barrier remains the publication point, and selector 0
+retains the Stage5 path.
+
+### 模塊
+
+- Build capability: SLAB_GPU_CACHE_BUCKET_OFF is parsed, cfg-defined, and
+  passed to CUDA with no-CUDA opt-in failure.
+- Kernel: card prefix and hero query read the existing shared offsets only
+  under selector 1; no FFI, device buffer, dynamic shared, or arithmetic
+  contract changes.
+- Range proof: the existing m <= u16::MAX contract bounds the copied
+  2*m span below i32::MAX.
+- Evidence: data/formal_start208_stage6_cache_bucket_off_20260803/.
+- R2 validation evidence is in
+  `data/formal_start208_stage6_cache_bucket_off_20260803_r2/`; selector0 and
+  selector1 passed the offset/descriptor and minimal GPU correctness/resource
+  smoke gates without changing static shared resource usage. Formal production
+  start208 was not run.
+
+## 2026-08-03 Stage5 dynamic shared showdown production isolated GO
+
+### 架構
+
+Stage5 production keeps the dynamic shared showdown layout strict opt-in.
+For global M>256, the helper reports user static/dynamic/total bytes and
+the physical total adds the 1024-byte driver reserve. Occupancy and launch
+use the same checked byte contract.
+
+### 模塊
+
+- CUDA kernel: dynamic pref and cardCfr layout with the existing barriers
+  and fused-off Stage4 path.
+- Resource helper: separates user bytes from physical driver-reserved bytes.
+- Evidence: data/formal_start208_stage5_dynamic_shared_20260803/.
+- Three valid pairs passed; median core improved 4.441197% and wall improved
+  3.953693%. Stage5 remains strict opt-in; formal speed threshold is separate.
+
+## 2026-08-02 Stage5 dynamic shared showdown (build/test only)
+
+### Architecture
+
+`SLAB_GPU_DYNAMIC_SHARED_SHOWDOWN=1` is a strict opt-in requiring static card
+buckets and card prefix. The candidate keeps Stage4 hero=1/fused=0. For the
+global `M>256` path, the persistent kernel declares 16-byte-aligned dynamic
+shared storage and maps it to `f64 pref[sd_cap]` followed by
+`f64 cardCfr[2*sd_cap]`; `str` and `cardStr` are null. The default path keeps
+the existing per-block global scratch allocation. A single checked
+`24*sd_cap` helper result is passed to occupancy and cooperative launch; an
+overflow or capacity violation fails closed.
+
+### Modules
+
+- `build.rs` and `src/lib.rs`: strict flag, no-CUDA fail-close, cfg, and
+  capability metadata.
+- `cuda/river_cfr.cu`: dynamic shared declaration, layout mapping, helper,
+  occupancy/launch wiring, and resource timing value.
+- Evidence target: `data/formal_start208_stage5_dynamic_shared_*_20260802/`.
+
+## 2026-08-02 Stage5 P1 dynamic shared preflight/resource correction (build/test only)
+
+### Architecture
+
+`slab_river_wave_occupancy` now receives the actual `sd_cap` and calls the
+same dynamic-byte and safe-total helpers used by the persistent-wave launch.
+Occupancy, grid, shared-block limit, and limiter mask therefore describe the
+same static-plus-dynamic allocation; block, SM, and overflow violations fail
+closed.
+
+### Modules
+
+- `cuda/river_cfr.cu`: shared-byte validation, occupancy outputs, and runtime
+  static/dynamic/total resource profile.
+- `src/river_cfr.rs`: synchronized FFI signature and typed occupancy result.
+- Evidence target: `data/formal_start208_stage5_dynamic_shared_*_r2/`.
+
+## 2026-08-03 Stage5 r2 A-B runtime gate stop
+
+### Architecture
+
+The single A baseline run reached the CUDA helper and reported actual
+static/dynamic/total shared bytes `8744/0/8744`. The locked A resource
+expectation was `9768/0/9768`, so the sequential runtime gate stopped before
+candidate B. No kernel or ABI change was made in this run.
+
+### Modules
+
+- `cuda/river_cfr.cu`: the existing helper supplied the actual preflight
+  resource values used for the gate.
+- Evidence: `data/formal_start208_stage5_dynamic_shared_20260802/ab_run1_*`.
+
+## 2026-08-02 Stage4 fused card prefix isolated A/B runtime
+
+### Architecture
+
+The matched native CUDA run used the same static card buckets, card prefix,
+hero bounds, topology, and `whole` component semantics for fused=0 and fused=1.
+The candidate preserved resource identity at 2 blocks/SM, 124 registers,
+8744 static shared bytes, and 0 dynamic shared bytes, but was slower in this
+single isolated spot.
+
+### Modules
+
+- `cuda/river_cfr.cu`: fused card prefix was exercised only in the candidate
+  binary; no ABI or scratch change was observed.
+- `src/lib.rs`: compile capability identity matched runtime `fused_card_prefix`.
+- Evidence: `data/formal_start208_stage4_fused_card_prefix_20260802/ab_run1_*`.
+
+## 2026-08-02 Stage4 fused card prefix (build/test only)
+
+### Architecture
+
+`SLAB_GPU_FUSED_CARD_PREFIX=1` is a strict opt-in requiring static card
+buckets and card-bucket prefix. In `rcfr_showdown_parallel`, only the
+static/prefix `M>256` path directly loads each existing bucket-rank CFR row,
+accumulates f64 inclusive prefix values in `g.cardCfr`, skips the redundant
+raw-fill/intermediate prefix barrier pair, and keeps the final unconditional
+barrier. The fused flag is compile-time guarded and does not alter FFI, ABI,
+buffers, scratch, or hero formulas.
+
+### Modules
+
+- `build.rs`: strict flag parsing, dependency gate, rerun metadata, and CUDA
+  numeric define.
+- `cuda/river_cfr.cu`: fused card prefix with the Stage3 path retained for
+  `M<=256` and fused-off builds.
+- `src/lib.rs`: public compile capability constant/function.
+- Evidence: `data/formal_start208_stage4_fused_card_prefix_20260802/`.
+
+## 2026-08-02 Stage3 runtime attribution phase/whole/hero (three-run GO)
+
+### Architecture
+
+Three native CUDA runs used the locked Stage3 harnesses and explicit LB2=2
+environment gate. The raw event profile remains diagnostic; no spans or local
+f values are added across selectors.
+
+### Modules
+
+- phase_r2 reports native phase event shares and four-wave block geometry.
+- whole and hero_query report selector-specific total cycles, calls, spans,
+  registers, shared memory, and topology.
+- Evidence: data/formal_start208_stage3_runtime_attribution_20260802/.
+
+## 2026-08-02 Stage3 profile attribution fresh build evidence (GPU not run)
+
+### Architecture
+
+The three Stage3 profile targets were freshly compiled through the CUDA build
+path with CUDA 13.1, native sm_120 ptxas output, and launch-bound minimum two
+blocks/SM. The phase/global selector settings are compile-time evidence; no
+device workload was launched.
+
+### Modules
+
+- CUDA build evidence records no_cuda=false, ptxas register maximum, zero
+  spills, and selector/profile flags for each target.
+- Evidence: the three data/formal_start208_stage3_*_20260802/ directories.
+
+## 2026-08-02 Stage3 r4 three-run aggregate
+
+### Architecture
+
+The CUDA runtime evidence repeats the same compiled A/B pair in reverse order
+without changing the harness or env. All six resource and correctness gates
+passed; the aggregate speed result is separate from the existing formal
+threshold.
+
+### Modules
+
+- `river_cfr.cu` remains unchanged by the runtime experiment. Every run kept
+  `124` registers, zero spills, two blocks/SM, grid `140`, and shared `8744`.
+- Evidence and per-run preflights are under
+  `data/formal_start208_stage3_hero_bounds_20260802_r4/`.
+
+## 2026-08-02 Stage3 r4 isolated A-B runtime
+
+### Architecture
+
+The matched CUDA runtime exercised the Stage2 static/prefix path and the
+corrected static/prefix/hero-bounds path once each. Both runs used the same
+whole selector, profiles off, LB2 `2`, and native resource gate. No CUDA code
+was changed by the experiment.
+
+### Modules
+
+- The heartbeat confirms A/B `124` registers, `0/0` spills, `2` blocks/SM,
+  grid `140`, shared `8744`, and hero bounds bytes `0/0` versus
+  `454344/454344` per player.
+- X/topology/hash and Y correctness are recorded in
+  `data/formal_start208_stage3_hero_bounds_20260802_r4/`; the formal speed
+  threshold is a separate `NO_GO` diagnostic.
+
+## 2026-08-02 Stage3 r3 rc995 root correction: empty pair segments
+
+### Architecture
+
+The shared CUDA init validator now follows the host `saturating_sub(2)` pair
+contract. Segment lengths `0` and `>=2` are valid; only `1` fails closed.
+The hero and opponent counts become zero for empty segments, and the related
+strength/sentinel/bounds loops are skipped for that side. Opponent bucket
+offsets and ranks still validate against the resulting count, including zero.
+
+### Modules
+
+- `cuda/river_cfr.cu`: minimal validator contract correction; no kernel
+  algorithm, flat layout, ABI, or synchronization change.
+- r2/r3 raw incident artifacts remain unchanged. Fresh r4 build/check lineage
+  is under `data/formal_start208_stage3_hero_bounds_candidate_20260802_r4/`.
+- r4 native CUDA fingerprint is
+  `56003CE2287318ECE1BFBB528A5405E4E381825B7DE25AAB2F7E721CC8AEA301` with
+  ptxas `124` registers and zero spill stores/loads; no `no_cuda` cfg was used.
+
+## 2026-08-02 Stage3 r3 isolated A-B runtime
+
+### Architecture
+
+The corrected hero-bounds build was run once after the static/prefix baseline.
+The baseline completed; the hero-bounds candidate stopped with CUDA `rc=995`
+before solve output. No algorithm or synchronization change was made during
+the runtime experiment.
+
+### Modules
+
+- The r3 candidate heartbeat proves compile/runtime `STATIC_HERO_BOUNDS=1`,
+  topology preflight, `124` registers, `0` spills, and LB2 `2` before the stop.
+- Evidence and the no-rerun decision are in
+  `data/formal_start208_stage3_hero_bounds_20260802_r3/`.
+
+## 2026-08-02 Stage3 incident correction: final bucket boundary
+
+### Architecture
+
+The CUDA init validator consumes the same per-pair static bucket layout as the
+host builder and kernel: 53 offsets, 52 card buckets. Its validation loop now
+stops at `card < 52`, so `off[card]` and `off[card+1]` are safe for the final
+pair. No FFI, ABI, buffer, synchronization, or kernel arithmetic changed.
+
+### Modules
+
+- `cuda/river_cfr.cu`: one validator-bound correction from 53 to 52.
+- Existing wide host/source checks provide the final `1326*53-1` boundary
+  proof; r2 failed artifacts remain untouched.
+- r3 build/check evidence: `data/formal_start208_stage3_hero_bounds_candidate_20260802_r3/`.
+
+## 2026-08-02 Stage3 static hero bounds (GPU not run)
+
+### Architecture
+
+`SLAB_GPU_STATIC_HERO_BOUNDS` is a strict default-off compile flag. `1` is
+accepted only with static card buckets and the in-place card prefix. The CUDA
+build emits the numeric define and fails closed for opt-in CUDA/toolkit errors;
+Rust and the formal driver retain the compiled capability and reject runtime
+mismatch. The host upload appends two per-player pointer/length pairs. In the
+existing `M>256` static+prefix global showdown path, each hero CSR item loads six
+`u16` bounds instead of six binary searches. Existing f64 operations, tie and
+two-card exclusion semantics, barriers, scratch, small-M, hero0, and default
+paths are unchanged.
+
+### Modules
+
+- `build.rs` and `src/lib.rs`: strict flag parsing, rerun-if-env, CUDA define,
+  public compile capability, and opt-in no-`no_cuda` behavior.
+- `src/gpu_types.rs` and `src/river_cfr.rs`: flat host vector plus append-only
+  FFI fields; hero0 null/0 and hero1 exact length checks; partial init cleanup
+  follows the existing free path.
+- `cuda/river_cfr.cu`: device allocation/free, opponent-relative CSR and bucket
+  rank validation, and compile-selected hero bounds load in the existing global kernel.
+- Evidence: `data/formal_start208_stage3_hero_bounds_20260802/` and r2
+  correction evidence in `data/formal_start208_stage3_hero_bounds_20260802_r2/`; candidate
+  ptxas persistent wave was `124 registers / 0 spill / LB2=2` with native CUDA
+  and no `no_cuda` cfg. No GPU runtime was executed.
+
+## 2026-08-02 Stage2 global component selector (GPU not run)
+
+### Architecture
+
+`SLAB_GPU_PROFILE_GLOBAL_COMPONENT` is a strict compile-time selector with
+numeric values `whole=0`, `overall_prefix=1`, `card_prep=2`, and `hero_query=3`.
+The default whole interval retains the existing function-entry/final-barrier
+counter update. Component intervals use the same
+`SlabGlobalShowdownBlockTiming` record and existing barrier boundaries; no new
+barrier, runtime branch, FFI/ABI field, buffer, or numeric operation is added.
+
+### Modules
+
+- `build.rs`: reruns on selector changes, validates the selector and global
+  dependency, and emits the numeric CUDA define. Opt-in CUDA compilation stays
+  fail-closed.
+- `cuda/river_cfr.cu`: records overall-prefix, card-prep, or hero-query timing
+  at the existing function/barrier boundaries; whole remains the default.
+- Resource evidence: all four fresh builds are native CUDA 13.1 with no
+  `no_cuda` cfg, ptxas max `122` registers, `0` spill stores/loads, and LB2
+  (`__launch_bounds__(256, 2)`). ptxas max shared memory was `424` bytes;
+  global showdown scratch allocation and its ABI remain unchanged.
+- Evidence: `data/formal_start208_stage2_global_component_*_20260802/`.
+
+### 2026-08-02 Stage2 global component selector runtime
+
+#### Architecture
+
+The four compiled selector variants were run sequentially once each. The
+existing global timing counter reported the selected interval only; no CUDA
+source, synchronization, ABI, buffer, or numeric path was changed during the
+runtime experiment. All variants retained `122 registers / 0 spill / 2
+blocks-SM`, static shared `8776`, and dynamic shared `0`.
+
+#### Modules
+
+- `cuda/river_cfr.cu`: selected whole, overall-prefix, card-prep, and
+  hero-query counter intervals at the already-defined boundaries.
+- Evidence: `data/formal_start208_stage2_global_component_20260802/{whole,overall_prefix,card_prep,hero_query}/`;
+  aggregate `aggregate-metrics.json` and `aggregate-summary.md`.
+
+### 2026-08-02 Stage2 sequential A/B rounds 2 and 3
+
+#### Architecture
+
+No CUDA source or compile configuration changed during the additional formal
+runs. The locked baseline remained `125 registers / 0 spill / 2 blocks-SM`;
+the locked static-plus-prefix candidate remained `124 / 0 / 2`, with grid
+`140` and `sd_cap=805`. All six reports retained the same board, chart, union,
+slot, and topology hashes.
+
+#### Modules
+
+- The existing `cuda/river_cfr.cu` prefix path was exercised through the
+  candidate harness only; no new kernel or ABI was introduced.
+- Evidence is under `data/formal_start208_stage2_prefix_20260802/`, including
+  the two round summaries, aggregate metrics, postflights, and artifact
+  manifest.
+
+### 2026-08-02 Stage2 static card-bucket inclusive prefix (GPU not run)
+
+#### Architecture
+
+`SLAB_GPU_CARD_BUCKET_PREFIX` is a strict `0|1` build flag with default `0`.
+Prefix `1` is rejected unless static card buckets are also enabled, and the
+Rust/CUDA opt-in path fails closed instead of using `no_cuda`. Only the
+existing `M>256` static-descriptor global showdown path changes: after the
+existing `cardCfr` fill barrier, 52 threads each walk one `[bucket_off[c],
+bucket_off[c+1])` segment and write an f64 inclusive prefix in place, then one
+new `__syncthreads()` releases the hero phase. Hero exclusion uses lower bound
+`first >= hero_strength` and upper bound `first > hero_strength` over
+`bucket_rank -> so[rank+1].strength`. Empty buckets return zero. No scratch,
+host metadata, ABI, driver, warp scan, hero bounds, small-`M`, or f64 formula
+change was introduced.
+
+#### Modules
+
+- `build.rs`: validates the new flag, emits `cfg(slab_gpu_card_bucket_prefix)`, reruns on the environment change, defines the CUDA macro, and makes prefix/static opt-ins fail closed on CUDA compilation failure.
+- `src/lib.rs`: exposes the compile-time prefix capability query without changing the FFI ABI.
+- `cuda/river_cfr.cu`: owns the guarded in-place prefix and binary-bound hero exclusion; the prefix-0 branch retains the Stage1 direct scan.
+- Evidence: `data/formal_start208_stage2_prefix_20260802/summary.md` and `fingerprint.md` record the build matrix, harness identities, native CUDA/no-`no_cuda`, ptxas `124/0/0` candidate resource gate, scratch `24`/`30` contract, and host-only tests.
+
+### 2026-08-02 Stage2 sequential A/B run1
+
+#### Architecture
+
+The approved static-off/static-plus-prefix binaries were exercised through the
+existing formal matched-probe harness exactly once each. Both used native
+CUDA 13.1, grid `140`, `sd_cap=805`, and LB2 `2`; candidate retained
+`124/0/0` ptxas resources and baseline retained `125/0/0`.
+
+#### Modules
+
+- `cuda/river_cfr.cu`: executed the existing static-off baseline and Stage2 prefix candidate paths; no source change occurred during the run.
+- Evidence: `data/formal_start208_stage2_prefix_20260802/ab_run1-summary.md`, `ab_run1_baseline/`, and `ab_run1_candidate/` contain command/env/log/exit/wall and raw probe artifacts.
+
+### 2026-08-02 Stage2 phase attribution runtime
+
+#### Architecture
+
+The wave phase profile was enabled with global showdown profiling disabled.
+Four event records covered waves `223..226`; every record retained 140 phase
+blocks and 140 buffer blocks. The existing static-prefix scratch contract and
+ABI were unchanged.
+
+#### Modules
+
+- `cuda/river_cfr.cu`: phase timing capture and per-block phase buffers.
+- `src/river_cfr.rs`: phase profile ABI and resource fields.
+- Evidence: `data/formal_start208_stage2_phase_attribution_20260802/` contains
+  the E3 identity, runtime preflight, raw probe artifacts, postflight, and
+  weighted attribution summary.
+
+### 2026-08-02 Stage2 gate correction (GPU not run)
+
+#### Architecture
+
+This correction changes no CUDA data flow or arithmetic. It formats only the
+static invalid-value build hunk, updates the compile-failure comment, and
+revalidates that default-off failures may use `no_cuda` while any
+profile/static/prefix opt-in failure is a hard build error.
+
+#### Modules
+
+- `build.rs`: independent invalid-static and fake-nvcc opt-in gates both exit `101`; fake-nvcc has no `no_cuda` cfg.
+- Evidence: `data/formal_start208_stage2_prefix_20260802/gate-correction/` contains raw rejection logs, exit files, rustfmt residuals, and SHA recheck.
+
+### 2026-07-30 Stage1 static card buckets (GPU not run)
+
+#### 架構
+
+`SLAB_GPU_STATIC_CARD_BUCKETS=1` is a strict compile-time opt-in. The Rust `SlabRiverInit` and CUDA `SlabRiverInit` append matching descriptor pointers and lengths after the existing fields; `GpuStrengthItem` size assertions guard the shared item ABI. `slab_river_init` uploads per-player `bucket_off` and `bucket_rank`, `make_term_tables` exposes them to the kernel, and `slab_river_free` releases the device allocations. With `0`, descriptors are empty and the legacy allocation/launch path remains active.
+
+#### 模塊
+
+- `build.rs`: validates `SLAB_GPU_STATIC_CARD_BUCKETS=0|1`, emits the candidate CUDA define, and rejects CUDA/nvcc/compile failures for any opt-in.
+- `src/gpu_types.rs`, `src/river_cfr.rs`, `src/lib.rs`: own host descriptor storage, append-only FFI wiring, and the compile-time capability query.
+- `cuda/river_cfr.cu`: for `M>256` candidate global showdown, reads CSR ranks through static buckets into `cardCfr`; it removes only the legacy card count/position atomics and static strength scatter. The prefix scan, hero lookup, barriers, small-`M` function, and numerical accumulation order are retained. Candidate workspace is `24*grid*sd_cap`; default is `30*grid*sd_cap`.
+- `slab_river_init`: in static mode, the fixed `1326*53` offset length remains required and the final offset must equal `bucket_rank_len`; mismatch returns `995` before upload.
+- Evidence: `data/formal_start208_static_buckets_20260730_r1/` contains fresh formal baseline/candidate harnesses, SHA-256, ptxas `125/0/0` and `124/0/0`, wide descriptor tests, mode/invalid tests, scoped check, and diff check. No GPU was run.
+
+### Opt-in nvcc FMAD diagnostic (2026-07-29)
+
+`build.rs` keeps the CUDA compilation path single-source and adds one validated opt-in environment switch: `SLAB_GPU_NVCC_FMAD=false` passes only `--fmad=false` to nvcc. The default/off path does not add the flag; Cargo reruns when the switch changes. The switch is intended for an independent target directory and does not alter kernel source, launch bounds, math, data layout, or production binaries.
 
 **職責**:GPU 後端。**Phase G** 證 toolchain(nvcc/FFI/cudart 全鏈);**Phase 1** 把 **river-only 完整 DCFR+ 迭代迴圈**搬上 GPU(狀態常駐、每迭代零 PCIe),對**鎖定的 CPU 引擎/oracle 容差驗證**(GPU float ≠ 逐位元,容差 1e-4)。
 
@@ -39,6 +913,8 @@
 ---
 
 ## 模塊
+
+- `build.rs`: validates `SLAB_GPU_NVCC_FMAD` and adds nvcc `--fmad=false` only for the isolated opt-in diagnostic; default/off compilation remains unchanged.
 
 ### Rust(`crates/slab-equity-cuda/src/`)
 
@@ -92,3 +968,205 @@
 - ✅ **解庫管線 P0**(架構 P0→P5 增量,設計 workflow `wf_c7e4b00b-c4b` 定案 = 同-topo co-residency 批次 + per-slot 表):**per-slot `initial_weights`**(B×H 串接、`slab_river_init` 配置、wave root-init 讀 `iw_opp[b*H+h]`)+ **`new_batched_spots(&[GpuUploadData])`**(slot 結構相等 assert + 權重串接)+ **per-slot 下載** `slab_river_download(...,slot)` / `download_strategy_regrets_slot`。gate `lib_p0_per_slot_weights_and_download`(兩 slot 同結構不同權重同 launch 各自收斂 Nash:expl0 0.0076/expl1 0.0095/cross 6.02)。B=1 位元同 + 4 heavy oracle 收斂 gate 全過(wave 路徑不變)。**關鍵**:slab 依範圍過濾手牌 → 不同範圍/board = 不同手集 → 多-board 批次須 per-slot 表(P3 紋理分桶)。非-wave 路徑(run_iteration/run_persistent)只解 slot 0(已記註)。
 - ⬜ **解庫 P1–P5(未來)**:P1 等距偏移→前綴和(位元同)、P2 int16 GPU→儲存匯出橋 + 落盤格式、**P3 紋理分桶同尺寸群批次(真正多-board 紅利,turn B128 4.23×/flop B64 ~1.69× 級)**、P4 全異質 co-residency 二分派工、P5 可選常駐佇列 + stream 重疊。顆粒度/spot-set 範圍待使用者拍板。
 - ⬜ **其他未來**:Linux/TCC(消 WDDM barrier 延遲,但 P4-B1 已證 barrier 非主因 → 效益有限);多 board 批次(吞吐已證對 compute-bound 無助益,僅省 launch)。
+## Solver-lifetime wave workspace reuse (2026-07-23)
+
+### Architecture
+
+`SlabRiverState` optionally owns wave temporaries for the lifetime of one solver handle. With `SLAB_GPU_REUSE_WAVE_WORKSPACE` enabled through the Rust wrapper, `d_disc` is sized for the largest wave seen and the four large-showdown buffers are sized for the largest occupancy grid when `sd_cap > 256`; each wave still copies its discount data and the kernels write fresh scratch contents. The default path keeps the original per-wave allocation/free behavior. No global or cross-solver storage is used, and `slab_river_free` releases both modes safely after partial initialization or CUDA errors.
+
+### Modules
+
+- `cuda/river_cfr.cu`: lazy allocation/grow-only helpers, solver-owned pointers, destructor cleanup, and `SlabRiverWorkspaceStats` counters for allocations, grows, reuses, peak bytes, waves, and conditional showdown scratch.
+- `src/river_cfr.rs`: minimum FFI setter/stats contract and `GpuRiverSolver::new_batched_spots_with_workspace_reuse`; normal constructors remain OFF.
+- `slab-cfr/src/gpu_export.rs`: validated environment parsing and profile-only stats collection; production timing remains uninstrumented when no profile result is supplied.
+
+The B16/sleep1ms ON candidate exercised both ordinary discount workspace reuse and the `sd_cap > 256` showdown scratch branch. Across three runs it recorded `62` allocations, `38` grows, `1231` reuses, `1281` waves, and a `548340`-byte peak. Correctness passed; performance remained `NO_GO`, so the switch stays OFF by default.
+## CUDA Events 四-wave profile fallback (2026-07-28)
+
+### 架構
+
+`GpuRiverSolver::run_persistent_wave_profiled` is an opt-in profile-only FFI path. With `SLAB_GPU_CUDA_EVENT_PROFILE_MODE=on`, it creates two CUDA events on the existing default stream for exactly four global waves selected by the Rust wave profiler; the default/off path does not create, record, synchronize, or destroy CUDA events. Event timing is supplementary and does not claim achieved occupancy or bandwidth.
+
+### 模塊
+
+- `cuda/river_cfr.cu`: records alloc/H2D host preparation, full cooperative-kernel event elapsed time, launch geometry, dynamic/static shared memory, registers, active blocks, theoretical occupancy, and resource-limit candidates. Event or CUDA attribute failure returns `PROFILE_ERROR=995` and cleans up events/temporary buffers.
+- `src/river_cfr.rs` and `slab-cfr/src/gpu_export.rs`: keep the C/Rust layout and select four global captures from the configured bounded skip (default `223`, with `skip=236` used by the validated rerun) without changing compute ordering.
+- `slab-nn-export/src/lib.rs`: writes profile-only JSON/log metadata and keeps OFF/ON output parity as a separate correctness gate.
+
+### Stage1 static card buckets A/B result (2026-08-02)
+
+The fresh start208 sequential A/B exercised the `M>256` global showdown path with static descriptors enabled only in the candidate. The candidate reduced persistent-wave registers from `125` to `124` with zero spills, but production core increased from `41.8504025 s` to `44.4368584 s` and harness wall increased from `48.5500906 s` to `50.550875 s`. Correctness and existing numeric tolerance passed; the opt-in is therefore `NO_GO` for speed and remains off by default. Evidence is in `data/stage1_static_card_buckets_20260730/ab_run1-summary.md`.
+
+The profiler parser now accepts any non-negative skip up to 1,000,000 when ON; 223 remains the default experiment value and count remains exactly 4. OFF returns before parsing the capture range and never creates events.
+
+## Global-showdown clock64 attribution wiring (2026-07-29)
+
+### Architecture
+
+`SLAB_GPU_PROFILE_GLOBAL_SHOWDOWN=1` is a strict opt-in compile/runtime gate. At the existing `rcfr_showdown_parallel_global` entry and exit, each block keeps a local interval and emits one bounded profile record; host code allocates, zeroes, copies, and exports the buffer only when the gate is enabled. Existing full-wave CUDA Events remain the total-device timing source. The default path has no profile allocation or output and keeps the existing ABI behavior. `clock64` intervals are valid within a block; cross-SM aggregate ratios are approximate and are not achieved occupancy or bandwidth measurements.
+
+### Modules
+
+- `cuda/river_cfr.cu`: clock64 entry/exit, per-block local accumulation, four-wave-capacity buffer bounds, opt-in lifecycle, and cleanup.
+- `src/river_cfr.rs`: `repr(C)` wave timing fields and layout assertion for the C ABI.
+- `slab-cfr/src/gpu_export.rs`: strict env parsing, bounded four-record collection, and default/zero initialization checks.
+- `slab-nn-export/src/lib.rs`: profile-only JSON fields for global cycles, total cycles, call count, ratio, and enable state.
+
+The isolated default/candidate build and ptxas transcripts are under `data/scratch_global_showdown_attribution_20260729/`. This closure performed no GPU execution.
+
+## 2026-07-30 r3 start208 phase canary
+
+### 架構
+
+The one-shot phase-only canary used the existing `rcfr_persistent_wave` clock64 boundaries with compile-time global `0`, wave phases `1`, and CUDA event mode `on`. It captured only the bounded four-wave range `223..226`; no numerical path, synchronization, or kernel ABI was changed by the run. The measured phase result is a block-time proxy, not a wall-time critical-path measurement.
+
+### 模塊
+
+- `cuda/river_cfr.cu`: phase timing source and null-safe normal-wave capture path; reviewed resource fingerprint remains `126 regs / 0 / 0`, final image `SHARED=9800`.
+- `src/river_cfr.rs`: unchanged FFI boundary used by the r3 candidate.
+- Evidence: `data/scratch_global_showdown_attribution_20260729/formal_start208_phase_attr_gpu_probe_20260730_r3/` contains preflight/postflight, raw probe, device-event overhead, validation, and hashes. Profile overhead was not independently measurable in the single profile-only run.
+
+## Wave-phase clock64 attribution (2026-07-30)
+
+### 架構
+
+`SLAB_GPU_PROFILE_WAVE_PHASES=1` is a strict compile-time opt-in mutually exclusive with global-showdown attribution. The existing `rcfr_persistent_wave` keeps its original `grid.sync` boundaries and numerical order, while thread 0 accumulates short-lived clock64 intervals for total, down, terminal, and up in shared memory. At wave completion, each launch block writes one zero-initialized 32-byte record. Host code derives `other` by subtraction in the same clock domain, validates finite shares, phase ordering, closure, and complete block coverage, then the existing CUDA event elapsed times weight the four captured waves. Default/off has no phase allocation, copies, or output.
+
+### 模塊
+
+- `build.rs`: strict `0|1` parsing, rerun dependency, and global/phase compile-time mutual exclusion.
+- `cuda/river_cfr.cu`: `SlabWavePhaseBlockTiming`, 32-byte static assertion, shared timing at existing boundaries, bounded/zeroed buffer, runtime event-on fail-close, and host share validation; errors return `995`.
+- `src/river_cfr.rs`: `repr(C)` phase fields and 176-byte `GpuWaveEventTiming` assertion.
+- `slab-cfr/src/gpu_export.rs`: runtime mode matrix, raw phase record checks, four-record cap, synthetic waves `223..226`, `140` block/buffer checks, closure, and event-weighted aggregate.
+- `slab-nn-export/src/lib.rs`: `Off/Global/Phase` formal gate and phase-only JSON export with `[down, terminal, up, other]` names.
+
+The earlier build evidence is `data/scratch_global_showdown_attribution_20260729/formal_start208_phase_attribution_build_20260730/`; its missing-`cl.exe` resource statement is historical. The reviewed r2 candidate was rebuilt through `vcvars64.bat` with actual CUDA objects and ptxas output; the corrected resource gate is recorded under `data/scratch_global_showdown_attribution_20260729/formal_start208_phase_attribution_candidate_20260730_r2/`. No GPU was run.
+
+### 2026-07-30 formal start208 wiring
+
+The formal driver now selects the existing event-aware Rust wrapper only when the package compile-time global profile is `1` and runtime mode is `on/1`; compile-time off/0 retains the event-off path. CUDA kernel and C ABI ownership remain unchanged, including four-wave bounds and zero initialization. The earlier no-`cl.exe` transcript is superseded for the r2 candidate by the `vcvars64.bat` build evidence.
+
+### 2026-07-30 single GPU attribution result (historical pre-correction)
+
+The reviewed profile=1/LB2=2 harness executed the start208 B16/500 probe once. CUDA event attribution captured four enabled waves `223..226`; each record reports finite nonzero global cycles, total cycles, calls, blocks, buffer blocks, and ratio. The historical pre-correction resource note said `125` registers/thread; the corrected r2 gate is `126` registers/thread, `0/0` spills, final `SHARED=9800`, and the same `32768` registers/block / `2 blocks/SM` occupancy gate. The earlier Amdahl interpretation of the weighted ratio is historical and withdrawn; no kernel or ABI source was changed by the run.
+
+### 2026-07-30 start208 attribution accounting correction
+
+`0.010801625` is inverse effective parallelism, not a wall-time fraction. The corrected block-time proxy is `0.661276173`, with per-wave values `66.731%/65.636%/66.378%/65.773%` and proxy elimination upper bound `2.9523x`. Since critical-path wall time was not measured, the current classification is `INCONCLUSIVE`. Lineage is in `start208_attr_block_time_correction.json` and `.md`; raw probe artifacts remain unchanged.
+The correction JSON SHA-256 is `48CD185CAB8D21B5C428026600CB5207A1FD95B4F359C35816DB98706916C120`, recorded in `start208_attr_block_time_correction.sha256.txt`.
+
+### 2026-07-30 build/test revalidation
+
+The existing default-off and opt-in candidate artifacts remain valid for the current dirty source. Fresh workspace release checking and the non-GPU targeted tests passed. The r2 candidate `rcfr_persistent_wave` resource gate is `126` registers/thread, `0/0` spills, final `SHARED=9800`, and equivalent to the prior `125`/`32768`-register-block, `2 blocks/SM` gate. No CUDA kernel was launched.
+
+## 2026-07-30 phase resource-gate correction
+
+### Architecture
+
+The preserved stop result remains immutable lineage only. The r2 gate compares register allocation by the actual `32768 regs/block` resource file: `126` and `125` registers/thread both satisfy the `<=128` threshold and retain `2 blocks/SM`; final image shared memory is `9800`, equal to r1, with zero spill stores and loads. This is a resource-evidence correction only; no kernel or numeric path changed.
+
+### Modules
+
+- `data/scratch_global_showdown_attribution_20260729/formal_start208_phase_attribution_candidate_20260730_r2/stop-result.txt`: preserved historical stop record; not overwritten.
+- `data/scratch_global_showdown_attribution_20260729/formal_start208_phase_attribution_candidate_20260730_r2/resource-gate-correction.json`: latest correction lineage and non-GPU gate summary.
+- Profile opt-in no-CUDA is fail-closed; `no_cuda` remains only the default-off fallback. Targeted mode/weighted/closure tests, invalid `101` cases, default-off check, and workspace release check are recorded beside the correction evidence.
+
+## 2026-07-30 r3 P0 capture-direction correction
+
+### Architecture
+
+The r2 resource result remains valid, but r2 source acceptance was `NO-GO` because `run_wave_impl` compared runtime profile flags with pointer presence. r3 changes the guard direction only: a null capture pointer is legal under compile-enabled global or phase builds and skips collection; a non-null pointer fails with `995` only when the corresponding runtime request is not compiled. The profiled C entrypoint still rejects its required null output. No ABI, kernel synchronization, null guard, or numerical work changed.
+
+### Modules
+
+- `cuda/river_cfr.cu`: minimal global/phase capture guards in `run_wave_impl`.
+- `data/scratch_global_showdown_attribution_20260729/formal_start208_phase_attribution_candidate_20260730_r3/`: exact old/new condition lineage and fresh non-GPU build/test evidence; harness SHA `91DE3AC0646AFED838D1F294C5ED913ADA1C243DA6B792B3D654C23AEDC7839A`, correction JSON SHA `02A01B97A70994BD9A0A4CCDE9D6521153F2CA838751FC0471AB2E7318434543`.
+
+## 2026-07-30 profile capture null-safety and opt-in build gate
+
+### Architecture
+
+Compile-time global/phase profile definitions remain available for the profiled ABI, but runtime capture is controlled independently by the output pointer. The normal unprofiled wave may pass `nullptr` even in an opt-in kernel build; the kernel then skips profile initialization, clock64 capture, and output writes without changing `grid.sync` or numerical work. The profiled C entrypoint still rejects a null output with `995`. When either attribution flag is compile-time enabled, missing CUDA toolkit, missing `nvcc`, and CUDA `try_compile` errors fail closed; default-off keeps the `no_cuda` fallback.
+
+### Modules
+
+- `build.rs`: validates toolkit/nvcc presence and makes opt-in CUDA compilation fail closed while preserving default fallback.
+- `cuda/river_cfr.cu`: passes a null-safe local attribution pointer and gates phase clock capture on the per-wave output pointer; no new synchronization or numerical branch is added.
+- `src/river_cfr.rs`: retains the existing C ABI and null-output `995` contract.
+
+The previous statement that the phase candidate used `no_cuda` fallback is withdrawn. The candidate's Cargo build-script output contains actual CUDA objects, MSVC selection, and ptxas resources; fresh verification is recorded under `data/scratch_global_showdown_attribution_20260729/formal_start208_phase_attribution_candidate_20260730_r2/`.
+
+## rcfr_persistent_wave launch-bounds A/B (2026-07-28)
+
+### Architecture
+
+`build.rs` is the single compile-time gate for `SLAB_GPU_LAUNCH_BOUNDS_MIN_BLOCKS`. The default value is `0` and emits the original `rcfr_persistent_wave` declaration. The isolated candidate value `2` applies `__launch_bounds__(256, 2)` directly to the existing kernel. Only the minimum-blocks annotation changes; block size, shared layout, kernel math, data layout, chunk, and divisor remain unchanged.
+
+### Modules
+
+- `build.rs`: fail-closed `0/2` validation, `rerun-if-env-changed`, candidate-only ptxas verbosity, and Cargo CUDA define propagation.
+- `cuda/river_cfr.cu`: one macro at the existing `rcfr_persistent_wave` declaration; no duplicated kernel implementation.
+- `data/scratch_gpu_launch_bounds_b16_20260728/`: isolated compile commands, objects, ptxas log, resource diagnostics, hashes, and result evidence.
+
+The candidate resource gate passed with `128` registers/thread, `2` active blocks/SM, theoretical occupancy `33.3333%`, and zero spill stores/loads. Three sequential B16/sleep1ms/workspace-OFF/event-OFF runs produced median wall `30.1664731s`, median CUDA wave-call `0.4615279796875s/record`, complete-bin SHA `63941036...`, and full correctness/parity/safety PASS. The result is `CANDIDATE_GO` only; default remains disabled and no formal artifact was generated.
+
+The production 256-record canary uses the same LB2 CUDA binary/resource fingerprint, with workspace reuse and CUDA event profile explicitly OFF. No CUDA kernel interface or runtime allocation path is changed by the canary-driver wiring.
+
+## Serial-showdown-only cursor96 diagnostic (2026-07-29)
+
+### Architecture
+
+`build.rs` validates the opt-in `SLAB_GPU_SHOWDOWN_SERIAL` value (`off`/`0` or `1`), tracks it with `rerun-if-env-changed`, and defines `SLAB_GPU_SHOWDOWN_SERIAL=1` only for an isolated candidate build. `rcfr_terminal_block` receives one branch selector: only the existing persistent-wave call can set it, causing showdown terminals to reuse `rcfr_showdown_seq`; per-launch, single-block persistent, legacy, and default-off wave calls pass `false`. No algorithm copy or runtime/default allocation path is added.
+
+### Modules
+
+- `build.rs`: strict compile-time env validation and CUDA define propagation; FMAD remains unset/default for this diagnostic.
+- `cuda/river_cfr.cu`: one selector on the shared terminal entry and one compile-time selector at the existing persistent-wave call; all wrappers continue through the shared `run_wave_impl` path.
+- `src/river_cfr.rs`: no ABI or runtime change; the diagnostic consumes the existing formal probe and resource/VRAM evidence.
+
+The serial candidate is cursor96/B16/500, workspace OFF, CUDA events OFF, and `PROBE_ONLY`; it is not a production candidate or a new formal data path.
+
+## LB2 10k candidate consumer contract (2026-07-29)
+
+### Architecture
+
+The CUDA layer is consumed by the isolated `slab-nn-export` candidate through the existing B16 batched solve path. The candidate selects compile-time LB2 (`SLAB_GPU_LAUNCH_BOUNDS_MIN_BLOCKS=2`) while keeping workspace reuse and CUDA event profiling OFF, so the CUDA kernel interface, math, block size, shared layout, data layout, chunk, and divisor are unchanged.
+
+### Modules
+
+- `cuda/river_cfr.cu`: existing `rcfr_persistent_wave` LB2 annotation is the only candidate code-generation difference; no candidate-specific kernel copy or runtime branch is added.
+- `src/river_cfr.rs` and `slab-cfr/src/gpu_export.rs`: existing batched solve/download and sleep validation provide the runtime contract; workspace/event instrumentation remains disabled.
+- `slab-nn-export/src/main.rs`: candidate-only orchestration records generation timing and correctness evidence around the shared CUDA path; it does not alter CUDA ownership or calculation order.
+
+The isolated candidate target is `target/launch_bounds_lb2_10k_20260729`; its output can become `VALID` only after the exporter gates pass. This section documents the consumer contract, not a production-default enablement.
+
+## Formal-driver matched 16-record probe (2026-07-29)
+
+### Architecture
+
+The isolated probe reuses the existing `rcfr_persistent_wave` LB2 binary and `GpuRiverSolver` wave/resource helpers. It queries occupancy/resource and VRAM state without CUDA event creation, while the actual solve keeps block size, shared layout, kernel math, data layout, chunk, sleep, and divisor unchanged.
+
+### Modules
+
+- `src/river_cfr.rs`: existing `wave_occupancy` and VRAM query helpers supply the resource fingerprint; the probe does not alter the CUDA ABI.
+- `slab-cfr/src/gpu_export.rs`: existing profiled batch wrapper supplies host/GPU/download/wave timing; OFF remains event-free and production-default.
+- `slab-nn-export/src/lib.rs`: profile-only consumer records formal workload metadata and writes `PROBE_ONLY`/`PROBE_GO`/`PROBE_NO_GO` artifacts, never a valid training dataset.
+
+The 4-record short probe used the existing LB2 binary/resource helper with no CUDA events. Preflight reported `2 blocks/SM`, `128 registers/thread`, static shared `8744`, grid `140`, and stable VRAM query; the run timed out after the B GPU solve stage at 60 seconds, with no CUDA/TDR error reported and no data prefix written.
+# 2026-08-03 Stage10 up NA4 fastpath retired (NO-GO)
+
+## Architecture
+
+The temporary SLAB_GPU_UP_NA4_FASTPATH macro, build plumbing, and rcfr_up_node
+na==4 branch were removed after a strict state gate found 3 differing raw
+strategy/regret streams and 55 bytes. No NA4 selector remains.
+The earlier one-pair speed screen measured preliminary core improvement
+`+0.65016224%`; strict state failure blocks GO and no three-pair run occurred.
+
+## Modules
+
+- cuda/river_cfr.cu: NA4 guard and specialized owner branch removed; NA2/NA3
+  and generic fallback remain.
+- Resource evidence: both persistent waves were 126 regs/912 stack/0 local/
+  9776 static shared, with 2 blocks-SM/grid140.
+- Evidence: ../../data/stage10_up_na4_fastpath_20260803/state_bitexact_probe/.

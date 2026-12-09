@@ -110,11 +110,25 @@ self-play 的 range vs 精確展開的 forward reach。一致 = belief 對。
 |---|---|---|---|
 | **1a'** | ~~river throughput~~ ✅ 已做(1368 PBS/s);改量 **turn 樹** throughput + 節點數 | turn 樹節點數 > 1000(值得 self-play) | 半天 |
 | **1b'** | belief 更新 + 獨立 gate(§4.3) | belief gate 通過 | 3-5 天 |
-| **1c'** | 多步 self-play 迴圈(harvest → belief → rebuild → harvest)+ range 池擴充 | 跑通、收到的 PBS 的 range 形狀多樣(含極化) | 3-5 天 |
-| **1d'** | 訓練 + E0b(含 spot B) | spot B 的 IP corr 轉正 / S1 < 0.3 | 2-3 天 |
+| **1c'** | ✅ 真 history 正式資料集與首輪訓練完成(A/B/C/D pool,152,400 筆 v1 dataset) | 兩步真實 subtree gate PASS(240 PBS);A/B/C/D smoke PASS(2,880 PBS);正式資料集 PASS(152,400 PBS);最佳 val relative RMSE=0.0397 | 3-5 天 |
+| **1.5** | spot B 專屬 harvest 根因探針(固定乾窄 range + spot B flop、隨機 turn) | 若 spot B 專屬資料訓練後仍退化 → 不是單純樣本量問題 | 半天 |
+| **1.5b** | 固定精確 turn 策略的跨網路 S1 比較 | 專網 S1 < 0.3 且低於舊網 → 資料覆蓋根因成立 | 半天 |
+| **1d'** | ✅ B 加權正式重訓 + 固定策略 S1 PASS | spot B 固定策略 S1=`0.0872` < `0.3` | 2-3 天 |
 | **(選)1e'** | random-leaf 無偏(理論嚴格) | 無偏 gate | 3-5 天 |
 
-**Phase 1 v2 出口 = spot B(乾窄 range)的 E0b S1 < 0.3** —— 這是 Phase 0 靜態 harvest 救不了的 case。
+**Phase 1 v2 出口 = 固定策略下 spot B(乾窄 range)的 S1 < 0.3** —— 這是 Phase 0 靜態 harvest 救不了的 case。
+
+> 2026-07-15 Phase 1.5b 裁決:原 P1.5 讓每個網路先導出自己的 turn 策略,`semi` 標準差不同,故 `spotb=1.5218` 與 `ondist=1.0692` 不可跨網路比較。改固定同一個精確 turn 平均策略後,spot B 專網 S1=`OOP 0.2524 / IP 0.0961 / avg 0.1742`,舊 ondist=`2.0183 / 0.6467 / 1.3325`;專網 `α=0.997/1.010`、corr=`0.971/0.998`。結論:spot B 的根因是訓練分佈覆蓋不足,Phase 1c' 應把乾窄/極化 range 納入正式 self-play range 池。
+>
+> 2026-07-15 Phase 1c' 第一個 gate PASS:`SlabGame::new_from_history` 以完整 `Action` history 重建下游 subtree，保留父樹的行動者和累積下注額；`root_prev_action` 亦讓子賽局繼續 raise 時與完整樹的下注帳一致；`set_initial_weights` 同步重算有效組合數。兩步 integration gate 完成「精確解→harvest→依 range 加權策略取樣→Bayes belief→真 history 重建」，收得 240 river PBS。下一步不是再驗語意，而是把乾窄/極化 range pool 接入批量資料 harvest。
+>
+> 2026-07-15 Phase 1c' 極化 pool smoke PASS:`deep_turn_spots` 新增 D=`Kd8c3h-7s`，以強 made hand 加低 suited bluff/draw 建立明確極化初始 reach；batch 輪替改為依 pool 長度，避免擴充後遺漏新 spot。A/B/C/D 各一條、24 iters、最多兩步，收得 2,880 river PBS、6 個有效 harvest 節點與 4 次真子賽局重建；D 的 turn 樹有 16,143 個節點。terminal、river chance，或 all-in 後沒有 river-root label 時正常結束該 episode。Phase 1c' 的程式與小樣本 gate 已齊，下一步是正式資料集、重訓與 1d' 評估。
+>
+> 2026-07-15 Phase 1c' 正式資料完成:A/B/C/D 各 50 條 episode、300 iters、最多三步，產出 `data/river_train_p1c_truehistory.{bin,json}` 共 152,400 個 `slab-nn-export/v1` 樣本（3.163 GiB）；347 個有效 harvest 節點、202 次真子賽局重建，耗時約 117 秒。manifest record 數與 binary 對齊，首尾完整 record 無 NaN/Infinity。下一步只剩重訓 river net 與 1d' spot B 評估。
+>
+> 2026-07-15 Phase 1d' 首輪正式結果:`cfvnet_p1c_truehistory` 以 200 epoch、GPU 常駐與 AMP 訓練，最佳 val relative RMSE=`0.0397`；ONNX 對回載最佳 PyTorch checkpoint 差=`7.17e-08`。固定精確 turn 策略下，spot B S1=`OOP 0.6544 / IP 0.0145 / avg 0.3345`，未過 Phase 1 出口 `<0.3`，且殘差集中在 OOP。相同 probe 的純 B 專網重現 avg=`0.1742`；正式資料 B board group 僅 `30,528/152,400`（20.03%），對比純 B 資料 `155,760` 筆。故維持模型、PBS、probe 與 epoch 設定，下一個受控實驗是加入加權 B 資料，而非重做語意或盲加 epoch。
+>
+> 2026-07-15 Phase 1d' B 加權 PASS:以完整 record 串流混合正式 A/B/C/D `152,400` 筆與純 B `155,760` 筆，得到 `river_train_p1c_bweighted` 的 `308,160` 筆；B 為 `186,288` 筆（60.45%），其他 A/C/D 樣本完整保留。保持模型、200 epoch、batch、GPU 常駐與 AMP 後，`cfvnet_p1c_bweighted` 最佳 val relative RMSE=`0.0316`，ONNX 對回載最佳 checkpoint 差=`6.52e-08`。同一固定策略 probe S1=`OOP 0.1620 / IP 0.0125 / avg 0.0872`（corr=`0.987/1.000`），通過 `<0.3`。**Phase 1 v2 出口達成，下一步為 Phase 2 多街（flop→turn→river）self-play。**
 
 ---
 
@@ -123,7 +137,7 @@ self-play 的 range vs 精確展開的 forward reach。一致 = belief 對。
 1. **turn 樹也可能不夠大**(若 turn 樹也 < 數千節點 → self-play 意義存疑 → 跳 Phase 2 flop 樹)。
    → 1a' 先量。**這是 v2 的第一個 go/no-go。**
 2. **belief 更新正確性**(§4.3 gate 必做)。
-3. **range 池多樣性**:仍可能不夠覆蓋 → 1c' 要擴充(含手動極化 range)。
+3. **range 池多樣性**:A/B/C/D 已涵蓋深樹、乾窄、連張與一個極化乾面，仍是小型手工 pool；若 1d' 不改善，再擴展更多 board/range 變體或評估 random-leaf。
 4. **rebuild game 成本**:每步重建 SlabGame(range 變了)→ 可能成為 throughput 瓶頸。
    → 1a' 量 turn 樹的 build+solve 時間。
 
@@ -133,7 +147,9 @@ self-play 的 range vs 精確展開的 forward reach。一致 = belief 對。
 
 - **1a' turn 樹節點數 < 1000** → self-play 意義存疑 → 跳 Phase 2(flop 樹)。
 - **1b' belief gate 過不了** → 暫停修 belief(正確性根基)。
-- **1d' spot B S1 不降** → range 池仍不夠多樣 / 需 random-leaf / 重評估。
+- **1c' 子賽局根未承接父樹 action / pot / 行動者** → 暫停資料 harvest；目前真 history gate 已 PASS。
+- **1.5b 固定策略下 spot B 專網仍不改善** → 暫停加量,改查 PBS 語意 / 模型 / 評估指標;目前已 PASS。
+- **1d' spot B S1 不降** → range 池仍不夠多樣 / 需 random-leaf / 重評估；首輪為 `0.3345`，B 加權受控重訓已降至 `0.0872`，本風險解除。
 - **Phase 1 v2 出口達成 → Phase 2 多街(flop→turn→river 全 self-play)**。
 
 ---

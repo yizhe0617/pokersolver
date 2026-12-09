@@ -11,9 +11,7 @@
 //   - 所有門檻語義(add_allin / force_allin / merging)逐段照搬源碼。
 
 use slab_core::{
-    Action,
-    PLAYER_OOP, PLAYER_CHANCE,
-    PLAYER_CHANCE_FLAG, PLAYER_TERMINAL_FLAG, PLAYER_FOLD_FLAG,
+    Action, PLAYER_CHANCE, PLAYER_CHANCE_FLAG, PLAYER_FOLD_FLAG, PLAYER_OOP, PLAYER_TERMINAL_FLAG,
 };
 
 use crate::bet_size::{BetSize, BetSizeOptions, DonkSizeOptions};
@@ -24,13 +22,10 @@ use crate::bet_size::{BetSize, BetSizeOptions, DonkSizeOptions};
 // ─────────────────────────────────────────────────────────────────────────────
 // 📌 來源 action_tree.rs:8-14
 pub use slab_core::{
-    PLAYER_OOP as TREE_PLAYER_OOP,
-    PLAYER_IP as TREE_PLAYER_IP,
-    PLAYER_CHANCE as TREE_PLAYER_CHANCE,
-    PLAYER_MASK as TREE_PLAYER_MASK,
-    PLAYER_CHANCE_FLAG as TREE_PLAYER_CHANCE_FLAG,
+    PLAYER_CHANCE as TREE_PLAYER_CHANCE, PLAYER_CHANCE_FLAG as TREE_PLAYER_CHANCE_FLAG,
+    PLAYER_FOLD_FLAG as TREE_PLAYER_FOLD_FLAG, PLAYER_IP as TREE_PLAYER_IP,
+    PLAYER_MASK as TREE_PLAYER_MASK, PLAYER_OOP as TREE_PLAYER_OOP,
     PLAYER_TERMINAL_FLAG as TREE_PLAYER_TERMINAL_FLAG,
-    PLAYER_FOLD_FLAG as TREE_PLAYER_FOLD_FLAG,
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -223,7 +218,9 @@ impl<'a> NodeView<'a> {
     /// 第 `i` 個子節點的視圖。
     #[inline]
     pub fn child(&self, i: usize) -> NodeView<'a> {
-        NodeView { node: &self.node.children[i] }
+        NodeView {
+            node: &self.node.children[i],
+        }
     }
 
     /// 走訪 `(動作, 子節點視圖)`(動作與子節點一一對應)。
@@ -241,6 +238,16 @@ impl ActionTree {
     #[inline]
     pub fn root_view(&self) -> NodeView<'_> {
         NodeView { node: &self.root }
+    }
+
+    /// 目前操作歷史所指節點的公開唯讀視圖。
+    ///
+    /// 保留 chance 節點本身，供下游以既有動作歷史建立真正的子賽局根。
+    #[inline]
+    pub fn current_view(&self) -> NodeView<'_> {
+        NodeView {
+            node: self.current_node(),
+        }
     }
 }
 
@@ -689,9 +696,8 @@ impl ActionTree {
                 (true, _) => PLAYER_TERMINAL_FLAG,
             };
 
-            node.actions.push(Action::Chance(
-                slab_core::Card::from_index(0).unwrap(),
-            ));
+            node.actions
+                .push(Action::Chance(slab_core::Card::from_index(0).unwrap()));
             node.children.push(ActionTreeNode {
                 player: next_player,
                 board_state: next_state,
@@ -740,8 +746,7 @@ impl ActionTree {
         // 計算幾何下注量
         // 📌 action_tree.rs:540-543
         let compute_geometric = |num_streets: i32, max_ratio: f64| -> i32 {
-            let ratio =
-                ((2.0 * spr_after_call + 1.0).powf(1.0 / num_streets as f64) - 1.0) / 2.0;
+            let ratio = ((2.0 * spr_after_call + 1.0).powf(1.0 / num_streets as f64) - 1.0) / 2.0;
             (pot as f64 * ratio.min(max_ratio)).round() as i32
         };
 
@@ -884,8 +889,7 @@ impl ActionTree {
         let is_above_threshold = |amount: i32| -> bool {
             let new_amount_diff = amount - prev_amount;
             let new_pot = pot + 2 * new_amount_diff;
-            let threshold =
-                (new_pot as f64 * self.config.force_allin_threshold).round() as i32;
+            let threshold = (new_pot as f64 * self.config.force_allin_threshold).round() as i32;
             max_amount <= amount + threshold
         };
 
@@ -1006,10 +1010,7 @@ impl ActionTree {
                 &mut node.children[0],
                 line,
                 was_removed,
-                info.create_next(
-                    0,
-                    Action::Chance(slab_core::Card::from_index(0).unwrap()),
-                ),
+                info.create_next(0, Action::Chance(slab_core::Card::from_index(0).unwrap())),
             );
         }
 
@@ -1129,10 +1130,7 @@ impl ActionTree {
         node.actions.shrink_to_fit();
         node.children.shrink_to_fit();
 
-        self.build_tree_recursive(
-            &mut node.children[index],
-            info.create_next(player, action),
-        );
+        self.build_tree_recursive(&mut node.children[index], info.create_next(player, action));
 
         Ok(is_replaced)
     }
@@ -1244,12 +1242,7 @@ fn count_num_action_nodes_recursive(node: &ActionTreeNode, street: usize, count:
 //   否則 → 丟棄(被合並進 X)
 // ─────────────────────────────────────────────────────────────────────────────
 
-fn merge_bet_actions(
-    actions: Vec<Action>,
-    pot: i32,
-    offset: i32,
-    param: f64,
-) -> Vec<Action> {
+fn merge_bet_actions(actions: Vec<Action>, pot: i32, offset: i32, param: f64) -> Vec<Action> {
     // 📌 action_tree.rs:1068
     const EPS: f64 = 1e-12;
 
@@ -1335,13 +1328,15 @@ mod tests {
             effective_stack: 500,
             ..Default::default()
         };
-        assert!(ActionTree::new(config).is_ok()
-            || ActionTree::new(TreeConfig {
-                starting_pot: 100,
-                effective_stack: 500,
-                ..Default::default()
-            })
-            .is_ok());
+        assert!(
+            ActionTree::new(config).is_ok()
+                || ActionTree::new(TreeConfig {
+                    starting_pot: 100,
+                    effective_stack: 500,
+                    ..Default::default()
+                })
+                .is_ok()
+        );
     }
 
     /// 驗收:check_config 對非法值回傳錯誤。
@@ -1409,10 +1404,7 @@ mod tests {
         let mut tree = ActionTree::new(config).unwrap();
         tree.play(Action::Bet(120)).unwrap();
         let actions = tree.available_actions();
-        assert_eq!(
-            format!("{:?}", actions),
-            "[Fold, Call, Raise(300)]"
-        );
+        assert_eq!(format!("{:?}", actions), "[Fold, Call, Raise(300)]");
     }
 
     /// 驗收:history / back_to_root 正常運作。
@@ -1431,7 +1423,8 @@ mod tests {
     fn apply_history_multi_step() {
         let config = make_basic_tree_config();
         let mut tree = ActionTree::new(config).unwrap();
-        tree.apply_history(&[Action::Bet(120), Action::Call]).unwrap();
+        tree.apply_history(&[Action::Bet(120), Action::Call])
+            .unwrap();
         // 跟注後應為機會節點(Turn → River 發牌)
         assert!(tree.is_chance_node());
     }
