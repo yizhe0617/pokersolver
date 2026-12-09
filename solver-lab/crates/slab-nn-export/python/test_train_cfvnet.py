@@ -368,5 +368,177 @@ class InitCheckpointTest(unittest.TestCase):
                 load_init_model(model, loaded)
 
 
+class RsumSprTargetModeTest(unittest.TestCase):
+    def _sample_inputs(self):
+        # in_dim=8 (h0[2] + h1[2] + board/meta[2] + spr + rake), out_dim=4 (output_dim=2)
+        return torch.tensor(
+            [
+                [0.2, 0.0, 4.0, 12.0, 1.0, 0.0, 2.5, 0.0],
+                [0.01, 0.02, 0.0, 0.05, 0.0, 1.0, 9.0, 0.0],
+                [50.0, 25.0, 0.5, 0.25, 0.3, 0.7, 0.2, 0.0],
+            ],
+            dtype=torch.float32,
+        )
+
+    def test_rsum_spr_scale_invariance_zero_sum_and_empty_input(self):
+        torch.manual_seed(42)
+        model = CfvNet(
+            8, 4, 16, 2,
+            torch.zeros(4, dtype=torch.float32),
+            torch.full((4,), 0.25, dtype=torch.float32),
+            target_mode="rsum_spr",
+            zero_sum_head=True,
+        )
+        model.eval()
+        x = self._sample_inputs()
+        with torch.no_grad():
+            y = model(x)
+            x_scaled = x.clone()
+            x_scaled[:, :2] *= 0.01
+            x_scaled[:, 2:4] *= 100.0
+            y_scaled = model(x_scaled)
+
+        # Scaling r0 -> c0*r0 and r1 -> c1*r1 must yield y0 / c0 and y1 / c1.
+        torch.testing.assert_close(y_scaled[:, :2], y[:, :2] * 100.0, rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(y_scaled[:, 2:4], y[:, 2:4] * 0.01, rtol=1e-5, atol=1e-5)
+
+        # Unreachable outputs (r == 0) must be exact 0.0.
+        self.assertEqual(float(y[0, 1]), 0.0)
+        self.assertEqual(float(y[1, 2]), 0.0)
+
+        # Exact zero-sum across weighted outputs: sum(r0*y0) + sum(r1*y1) == 0.
+        zs = ((x[:, :2] * y[:, :2]).sum(dim=-1) + (x[:, 2:4] * y[:, 2:4]).sum(dim=-1)).abs()
+        self.assertLess(float(zs.max()), 1e-5)
+
+        # All-zero input must produce exact finite 0.0.
+        with torch.no_grad():
+            y_zero = model(torch.zeros(2, 8, dtype=torch.float32))
+        self.assertTrue(torch.isfinite(y_zero).all())
+        torch.testing.assert_close(y_zero, torch.zeros_like(y_zero))
+
+    def test_rsum_spr_onnx_export_parity_and_scale_invariance(self):
+        import onnxruntime as ort_rt
+
+        torch.manual_seed(7)
+        model = CfvNet(
+            8, 4, 16, 2,
+            torch.zeros(4, dtype=torch.float32),
+            torch.full((4,), 0.3, dtype=torch.float32),
+            target_mode="rsum_spr",
+            zero_sum_head=True,
+        )
+        model.eval()
+        x = self._sample_inputs()
+        x_scaled = x.clone()
+        x_scaled[:, :2] *= 0.005
+        x_scaled[:, 2:4] *= 40.0
+        zeros = torch.zeros(1, 8, dtype=torch.float32)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            onnx_path = Path(tmp) / "rsum_spr.onnx"
+            torch.onnx.export(
+                model, zeros, str(onnx_path),
+                input_names=["pbs"], output_names=["cfv"],
+                dynamic_axes={"pbs": {0: "batch"}, "cfv": {0: "batch"}},
+                opset_version=17,
+            )
+            sess = ort_rt.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
+            in_name = sess.get_inputs()[0].name
+            onnx_zeros = sess.run(None, {in_name: zeros.numpy()})[0]
+            onnx_x = sess.run(None, {in_name: x.numpy()})[0]
+            onnx_scaled = sess.run(None, {in_name: x_scaled.numpy()})[0]
+
+        np.testing.assert_allclose(onnx_zeros, np.zeros((1, 4), dtype=np.float32), atol=1e-6)
+        with torch.no_grad():
+            torch_x = model(x).numpy()
+        np.testing.assert_allclose(onnx_x, torch_x, rtol=1e-4, atol=1e-4)
+
+        # v-space parity check
+        x_np = x.numpy()
+        spr = np.maximum(x_np[:, 6:7], 0.0)
+        s0 = x_np[:, :2].sum(axis=1, keepdims=True) / (1.0 + spr)
+        s1 = x_np[:, 2:4].sum(axis=1, keepdims=True) / (1.0 + spr)
+        v_onnx = np.concatenate((onnx_x[:, :2] * s0, onnx_x[:, 2:4] * s1), axis=1)
+        v_torch = np.concatenate((torch_x[:, :2] * s0, torch_x[:, 2:4] * s1), axis=1)
+        self.assertLess(float(np.abs(v_onnx - v_torch).max()), 1e-5)
+
+        # ONNX scale invariance & zero-sum
+        np.testing.assert_allclose(onnx_scaled[:, :2], onnx_x[:, :2] * 200.0, rtol=1e-4, atol=1e-4)
+        np.testing.assert_allclose(onnx_scaled[:, 2:4], onnx_x[:, 2:4] * 0.025, rtol=1e-4, atol=1e-4)
+        zs = np.abs((x_np[:, :2] * onnx_x[:, :2]).sum(axis=1) + (x_np[:, 2:4] * onnx_x[:, 2:4]).sum(axis=1))
+        self.assertLess(float(zs.max()), 1e-5)
+
+    def test_rsum_spr_cli_end_to_end_smoke(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            prefix = root / "rsum_smoke"
+            manifest = {
+                "schema": "slab-nn-export/v1", "input_dim": 8, "output_dim": 2,
+                "record_floats": 12, "num_samples": 4, "dtype": "f32",
+                "byte_order": "little_endian", "layout": ["x", "y_oop", "y_ip"],
+                "pot_normalized": True, "reach": "unnormalized_initial_weights",
+            }
+            # Rows constructed so sum(r0*y0) + sum(r1*y1) == 0.
+            rows = np.asarray([
+                [0.1, 0.2, 0.3, 0.4, 1.0, 0.0, 1.0, 0.0, 0.6, -0.3, 0.2, -0.15],
+                [2.0, 0.0, 0.5, 0.5, 0.0, 1.0, 3.0, 0.0, 0.1, 0.0, -0.2, -0.2],
+                [0.05, 0.1, 1.0, 2.0, 0.5, 0.5, 5.0, 0.0, -1.0, 0.5, 0.1, -0.05],
+                [1.0, 1.0, 0.2, 0.8, 0.2, 0.8, 0.5, 0.0, 0.2, -0.2, 0.5, -0.125],
+            ], dtype="<f4")
+            rows.tofile(str(prefix) + ".bin")
+            with open(str(prefix) + ".json", "w", encoding="utf-8") as f:
+                json.dump(manifest, f)
+
+            out = root / "out_rsum"
+            result = subprocess.run([
+                sys.executable, str(Path(__file__).with_name("train_cfvnet.py")),
+                "--data", str(prefix), "--out", str(out),
+                "--target-mode", "rsum_spr", "--zero-sum-head", "--loss-mode", "reachable",
+                "--weight-decay", "1e-4", "--cosine-lr", "--grad-clip", "1.0",
+                "--epochs", "2", "--batch", "2", "--lr", "1e-3",
+                "--width", "8", "--depth", "1", "--val-frac", "0.5", "--seed", "0", "--device", "cpu",
+            ], capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            meta = torch.load(str(out) + ".pt", map_location="cpu", weights_only=True)
+            self.assertEqual(meta["normalization"]["target_mode"], "rsum_spr")
+            self.assertTrue(meta["normalization"]["zero_sum_head"])
+            self.assertTrue((Path(str(out) + ".onnx")).exists())
+
+    def test_init_target_mode_mismatch_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            prefix = root / "tiny"
+            manifest = {
+                "schema": "slab-nn-export/v1", "input_dim": 8, "output_dim": 2,
+                "record_floats": 12, "num_samples": 4, "dtype": "f32",
+                "byte_order": "little_endian", "layout": ["x", "y_oop", "y_ip"],
+                "pot_normalized": True, "reach": "unnormalized_initial_weights",
+            }
+            rows = np.ones((4, 12), dtype="<f4")
+            rows.tofile(str(prefix) + ".bin")
+            with open(str(prefix) + ".json", "w", encoding="utf-8") as f:
+                json.dump(manifest, f)
+
+            init_model = CfvNet(8, 4, 8, 1, torch.zeros(4), torch.ones(4), target_mode="raw")
+            init_path = root / "init_raw.pt"
+            torch.save({
+                "model": init_model.state_dict(),
+                "args": {"width": 8, "depth": 1},
+                "effective_architecture": {"width": 8, "depth": 1},
+                "manifest": manifest,
+                "normalization": {"target_mode": "raw", "zero_sum_head": False},
+            }, init_path)
+
+            out = root / "bad_out"
+            result = subprocess.run([
+                sys.executable, str(Path(__file__).with_name("train_cfvnet.py")),
+                "--data", str(prefix), "--init", str(init_path), "--out", str(out),
+                "--target-mode", "rsum_spr", "--epochs", "1", "--batch", "2",
+                "--width", "8", "--depth", "1", "--val-frac", "0.5", "--device", "cpu",
+            ], capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("target_mode", result.stdout + result.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

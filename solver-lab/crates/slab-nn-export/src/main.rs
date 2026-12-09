@@ -2052,14 +2052,22 @@ fn main() -> ExitCode {
     }
     #[cfg(feature = "gpu-v2")]
     let mut gpu_v2_runtime: Option<(GpuV2Executor, GpuV2Config)> = if use_gpu_v2 {
-        let yield_ms: u64 = env::var("SLAB_GPU_V2_YIELD_MS")
+        let yield_override: Option<u64> = env::var("SLAB_GPU_V2_YIELD_MS")
             .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(16);
-        let target_chunk_ms: u32 = env::var("SLAB_GPU_V2_CHUNK_MS")
+            .and_then(|v| v.trim().parse().ok());
+        let chunk_override: Option<u32> = env::var("SLAB_GPU_V2_CHUNK_MS")
             .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(120);
+            .and_then(|v| v.trim().parse().ok());
+        let max_vram_mb_override: Option<usize> = match env::var("SLAB_GPU_V2_MAX_VRAM_MB") {
+            Ok(v) if !v.trim().is_empty() => match v.trim().parse::<usize>() {
+                Ok(mb) if mb >= 256 => Some(mb),
+                _ => {
+                    eprintln!("SLAB_GPU_V2_MAX_VRAM_MB 須為 >= 256 的整數，實得 {v:?}");
+                    return ExitCode::from(2);
+                }
+            },
+            _ => None,
+        };
         let use_bf16_cf = env::var("SLAB_GPU_V2_BF16")
             .map(|v| v != "0")
             .unwrap_or(false);
@@ -2097,26 +2105,86 @@ fn main() -> ExitCode {
             eprintln!("SLAB_GPU_V2_BF16=1 僅支援 SLAB_GPU_V2_ALGO=dcfr+");
             return ExitCode::from(2);
         }
-        let exec = match GpuV2Executor::new() {
+        let autotune_mode = env::var("SLAB_GPU_V2_AUTOTUNE")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        let (do_autotune, force_refresh) = match autotune_mode.as_str() {
+            "" | "0" | "off" | "false" => (false, false),
+            "1" | "true" | "auto" => (true, false),
+            "refresh" => (true, true),
+            other => {
+                eprintln!("SLAB_GPU_V2_AUTOTUNE 僅支援 0/1/auto/refresh，實得 {other:?}");
+                return ExitCode::from(2);
+            }
+        };
+
+        let mut exec = match GpuV2Executor::new() {
             Ok(e) => e,
             Err(e) => {
                 eprintln!("GPU v2 初始化失敗: {e}");
                 return ExitCode::FAILURE;
             }
         };
-        let cfg = GpuV2Config {
-            algo,
-            n_iters: iters,
-            pdcfr_alpha,
-            pdcfr_gamma,
-            use_bf16_cf,
-            target_chunk_ms,
-            yield_ms,
-            ..Default::default()
-        };
+        println!("GPU_V2_DEVICE {}", exec.device_info().summary_line());
+
+        let mut cfg = GpuV2Config::auto_for_device(exec.device_info());
+        cfg.algo = algo;
+        cfg.n_iters = iters;
+        cfg.pdcfr_alpha = pdcfr_alpha;
+        cfg.pdcfr_gamma = pdcfr_gamma;
+        cfg.use_bf16_cf = use_bf16_cf;
+        if let Some(c) = chunk_override {
+            cfg.target_chunk_ms = c;
+        }
+        if let Some(y) = yield_override {
+            cfg.yield_ms = y;
+        }
+        if let Some(mb) = max_vram_mb_override {
+            cfg.max_batch_vram_bytes = mb.saturating_mul(1024 * 1024);
+        }
+        if cfg.use_bf16_cf && exec.device_info().cc_major > 0 && exec.device_info().cc_major < 8 {
+            eprintln!(
+                "SLAB_GPU_V2_BF16=1 需 Ampere (sm_80+)，目前為 {}.{}",
+                exec.device_info().cc_major,
+                exec.device_info().cc_minor
+            );
+            return ExitCode::from(2);
+        }
+        if do_autotune {
+            match exec.autotune_or_load(&mut cfg, None, force_refresh) {
+                Ok(rep) => {
+                    println!(
+                        "GPU_V2_AUTOTUNE from_cache={} elapsed={:.0}ms path={} buckets=[({}T/{}),({}T/{}),({}T/{})]",
+                        rep.from_cache,
+                        rep.elapsed_ms,
+                        rep.cache_path.display(),
+                        cfg.buckets[0].block_threads,
+                        cfg.buckets[0].max_spots_per_launch,
+                        cfg.buckets[1].block_threads,
+                        cfg.buckets[1].max_spots_per_launch,
+                        cfg.buckets[2].block_threads,
+                        cfg.buckets[2].max_spots_per_launch,
+                    );
+                }
+                Err(e) => {
+                    eprintln!("GPU v2 autotune 失敗: {e}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
         println!(
-            "BACKEND gpu-v2 (algo={}, iters={iters}, alpha={pdcfr_alpha}, gamma={pdcfr_gamma}, bf16={use_bf16_cf}, chunk_ms={target_chunk_ms}, yield_ms={yield_ms})",
-            algo.as_str()
+            "BACKEND gpu-v2 (algo={}, iters={iters}, alpha={pdcfr_alpha}, gamma={pdcfr_gamma}, bf16={use_bf16_cf}, chunk_ms={}, yield_ms={}, vram_mb={}, buckets=[({}T/{}),({}T/{}),({}T/{})])",
+            algo.as_str(),
+            cfg.target_chunk_ms,
+            cfg.yield_ms,
+            cfg.max_batch_vram_bytes / (1024 * 1024),
+            cfg.buckets[0].block_threads,
+            cfg.buckets[0].max_spots_per_launch,
+            cfg.buckets[1].block_threads,
+            cfg.buckets[1].max_spots_per_launch,
+            cfg.buckets[2].block_threads,
+            cfg.buckets[2].max_spots_per_launch,
         );
         Some((exec, cfg))
     } else {

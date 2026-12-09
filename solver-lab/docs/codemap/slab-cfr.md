@@ -6,6 +6,27 @@
 
 ---
 
+## 2026-12-09 DDLS 邊界 `Z_sub / Z_root` 歸一化修補與 Flop `TB-2` 評測框架
+
+### 架構
+
+修正 [ddls.rs](../../crates/slab-cfr/src/ddls.rs) 中 DDLS 邊界拼接的尺度一致性問題，並建立 Turn-Net 截斷的 Flop `TB-2` 兩段式驗證流（鎖定的 `solver.rs` 與 `slab-equity-cuda` 均未改動）：
+- **邊界歸一化資料流**：子局 CFVnet 輸出係依子局有效組合數 `Z_sub = num_combinations(r_oop, r_ip, boundary_board)` 歸一化，而主樹 `slab-cfr` 終端與非邊界子樹則依根局 `Z_root = game.num_combinations`（及 chance 除數 `cf`）歸一化。於全部 4 處邊界回填點套用 `boundary_z_scale = Z_sub / Z_root` 並除以 `cf`，消除低 reach 分支相對 Fold 節點的倍率失真，使 `rsum_spr` 與既有 CFVnet 皆與父樹維持代數等價。
+- **Flop `TB-2` 兩段式驗證流**：以 Turn-Net DDLS 求解完整 Flop 博弈樹 → 透過 `lock_flop_decision_nodes` 鎖定所有 Flop 決策節點策略 → 以完整 CPU DCFR+ 重解 Turn/River 子樹並計算整體 exploitability（對照未鎖定精確解下界與 root 策略 L1）。
+
+### 模塊
+
+- `crates/slab-cfr/src/ddls.rs`：
+  - 新增 `O(H0 + H1)` 排容組合數計算 `boundary_num_combinations` 與縮放係數 `boundary_z_scale`，套用於 `ddls_river_root_splice`、`ddls_turn_root_splice`、`ddls_recursive`（chance 批次）與 `ddls_avg_cfv_recursive`（chance 批次）；`gather_boundary_cfv_into` / `gather_turn_boundary_cfv_into` 維持不變。
+  - 新增 `lock_flop_decision_nodes` 與 `pub fn ddls_tb2_flop_locked_resolve_exploitability`。
+  - 新增單元測試 `boundary_num_combinations_matches_bruteforce_disjoint_sum`、`tb2_flop_exact_turn_oracle_matches_full_flop_exploitability`（以即時 Turn Oracle `ExactTurnOracleNet` 驗證 Flop `TB-2` 達 `0.097% pot`），及 `--features inference` 的 `#[ignore] tb2_flop_onnx_locked_resolve_exploitability`；補齊 `#[cfg(feature = "inference")] mod tests` 缺少的 `AtomicBool`、`Mutex` 匯入。
+- `crates/slab-cfr/src/solver.rs`：未改動（維持鎖定 CPU oracle）。
+- **實測結果**：
+  - 單元測試：`cargo test --release -p slab-cfr --features tier-b --lib` **74 passed, 0 failed, 24 ignored**；`cargo test -p slab-cfr --lib` **46 passed, 0 failed, 20 ignored**。
+  - Flop `TB-2`（`cfvnet_turn_gpu_v2_100k.onnx` 100k vs `cfvnet_turn.onnx` 1M，Go/No-Go `<= 2.0% pot`）：`e3_flop_75` `0.003%` vs `0.008%`、`flop_matched_spr3` `0.001%` (`root_l1=0.00595`) vs `0.003%` (`root_l1=0.66667`)、`flop_matched_spr9` **`0.310%`** (`NN-gap=0.245%`, `root_l1=0.15660`) vs `0.781%` (`NN-gap=0.717%`, `root_l1=0.37952`)，皆 **GO**。
+  - Flop `TB-5`（`e3_flop, iters=1, turn_batch_samples=588`）：新版 `zero_sum_gap_per_pot = -0.000000` vs 舊版 `-0.016513`。
+  - River-Net `TB-2` 回歸（`cfvnet_p1c_bweighted.onnx`, `tiny_turn_game`）：`expl_ddls = 0.0004 (0.000% pot), GO`。
+
 ## 2026-11-23 solve_iteration_root_cfv
 
 ### 架構

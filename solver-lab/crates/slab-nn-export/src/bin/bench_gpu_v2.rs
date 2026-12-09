@@ -409,13 +409,15 @@ fn main() {
     let mut algo = AlgoV2::DcfrPlus;
     let mut alpha = 2.3f64;
     let mut gamma = 5.0f64;
-    let mut chunk_ms = 120u32;
-    let mut yield_ms = 16u64;
+    let mut chunk_ms_override: Option<u32> = None;
+    let mut yield_ms_override: Option<u64> = None;
     let mut seed = 20261209u64;
     let mut skip_accuracy = false;
     let mut varspr_only = false;
     let mut sweep_pdcfr = false;
     let mut oracle_varspr = false;
+    let mut autotune = false;
+    let mut autotune_refresh = false;
 
     let mut i = 1usize;
     while i < args.len() {
@@ -458,11 +460,11 @@ fn main() {
             }
             "--chunk-ms" => {
                 i += 1;
-                chunk_ms = args[i].parse().unwrap();
+                chunk_ms_override = Some(args[i].parse().unwrap());
             }
             "--yield-ms" => {
                 i += 1;
-                yield_ms = args[i].parse().unwrap();
+                yield_ms_override = Some(args[i].parse().unwrap());
             }
             "--seed" => {
                 i += 1;
@@ -472,6 +474,11 @@ fn main() {
             "--varspr-only" => varspr_only = true,
             "--sweep-pdcfr" => sweep_pdcfr = true,
             "--oracle-varspr" => oracle_varspr = true,
+            "--autotune" => autotune = true,
+            "--autotune-refresh" => {
+                autotune = true;
+                autotune_refresh = true;
+            }
             other => panic!("unknown arg: {other}"),
         }
         i += 1;
@@ -479,16 +486,52 @@ fn main() {
 
     let ranges = load_chart_ranges(&charts_path).expect("load charts.json");
     let mut exec = GpuV2Executor::new().expect("CUDA init");
-    let gpu_cfg = GpuV2Config {
-        algo,
-        n_iters: iters,
-        pdcfr_alpha: alpha,
-        pdcfr_gamma: gamma,
-        use_bf16_cf: false,
-        target_chunk_ms: chunk_ms,
-        yield_ms,
-        ..Default::default()
-    };
+    println!("GPU_V2_DEVICE {}", exec.device_info().summary_line());
+
+    let mut gpu_cfg = GpuV2Config::auto_for_device(exec.device_info());
+    gpu_cfg.algo = algo;
+    gpu_cfg.n_iters = iters;
+    gpu_cfg.pdcfr_alpha = alpha;
+    gpu_cfg.pdcfr_gamma = gamma;
+    gpu_cfg.use_bf16_cf = false;
+    if let Some(c) = chunk_ms_override {
+        gpu_cfg.target_chunk_ms = c;
+    }
+    if let Some(y) = yield_ms_override {
+        gpu_cfg.yield_ms = y;
+    }
+    if autotune {
+        let rep = exec
+            .autotune_or_load(&mut gpu_cfg, None, autotune_refresh)
+            .expect("autotune");
+        println!(
+            "GPU_V2_AUTOTUNE from_cache={} elapsed={:.0}ms path={} buckets=[({}T/{}),({}T/{}),({}T/{})] rps=[{:.1},{:.1},{:.1}]",
+            rep.from_cache,
+            rep.elapsed_ms,
+            rep.cache_path.display(),
+            gpu_cfg.buckets[0].block_threads,
+            gpu_cfg.buckets[0].max_spots_per_launch,
+            gpu_cfg.buckets[1].block_threads,
+            gpu_cfg.buckets[1].max_spots_per_launch,
+            gpu_cfg.buckets[2].block_threads,
+            gpu_cfg.buckets[2].max_spots_per_launch,
+            rep.profile.bucket_rec_per_sec[0],
+            rep.profile.bucket_rec_per_sec[1],
+            rep.profile.bucket_rec_per_sec[2],
+        );
+    }
+    println!(
+        "GPU_V2_CONFIG vram_mb={} chunk_ms={} yield_ms={} buckets=[({}T/{}),({}T/{}),({}T/{})]",
+        gpu_cfg.max_batch_vram_bytes / (1024 * 1024),
+        gpu_cfg.target_chunk_ms,
+        gpu_cfg.yield_ms,
+        gpu_cfg.buckets[0].block_threads,
+        gpu_cfg.buckets[0].max_spots_per_launch,
+        gpu_cfg.buckets[1].block_threads,
+        gpu_cfg.buckets[1].max_spots_per_launch,
+        gpu_cfg.buckets[2].block_threads,
+        gpu_cfg.buckets[2].max_spots_per_launch,
+    );
 
     if sweep_pdcfr {
         let n_o = oracle_spots.max(1);
@@ -528,13 +571,10 @@ fn main() {
         print_row("CPU DCFR+ 255", &cpu_s);
 
         for cand_iters in [127u32, 191u32, 255u32] {
-            let pairs = solve_gpu_pairs(&mut exec, &ora_samples, &packed_ora, &GpuV2Config {
-                algo: AlgoV2::DcfrPlus,
-                n_iters: cand_iters,
-                target_chunk_ms: chunk_ms,
-                yield_ms,
-                ..Default::default()
-            });
+            let mut ccfg = gpu_cfg.clone();
+            ccfg.algo = AlgoV2::DcfrPlus;
+            ccfg.n_iters = cand_iters;
+            let pairs = solve_gpu_pairs(&mut exec, &ora_samples, &packed_ora, &ccfg);
             let s = evaluate_accuracy(&pairs, &ora_pairs);
             let label = format!("GPU DCFR+ {cand_iters}");
             print_row(&label, &s);
@@ -547,15 +587,12 @@ fn main() {
         ];
         for &(cand_algo, ca, cg, iter_list) in sweep_configs {
             for &cand_iters in iter_list {
-                let pairs = solve_gpu_pairs(&mut exec, &ora_samples, &packed_ora, &GpuV2Config {
-                    algo: cand_algo,
-                    n_iters: cand_iters,
-                    pdcfr_alpha: ca,
-                    pdcfr_gamma: cg,
-                    target_chunk_ms: chunk_ms,
-                    yield_ms,
-                    ..Default::default()
-                });
+                let mut ccfg = gpu_cfg.clone();
+                ccfg.algo = cand_algo;
+                ccfg.n_iters = cand_iters;
+                ccfg.pdcfr_alpha = ca;
+                ccfg.pdcfr_gamma = cg;
+                let pairs = solve_gpu_pairs(&mut exec, &ora_samples, &packed_ora, &ccfg);
                 let s = evaluate_accuracy(&pairs, &ora_pairs);
                 let label = format!("GPU {}({ca:.1},{cg:.1}) {cand_iters}", cand_algo.as_str());
                 print_row(&label, &s);
@@ -563,7 +600,7 @@ fn main() {
         }
 
         if bench_spots > 0 {
-            println!("=== Step 2 Throughput & Zero-Sum Gate (bench_spots={bench_spots}, chunk_ms={chunk_ms}, yield_ms={yield_ms}) ===");
+            println!("=== Step 2 Throughput & Zero-Sum Gate (bench_spots={bench_spots}, chunk_ms={}, yield_ms={}) ===", gpu_cfg.target_chunk_ms, gpu_cfg.yield_ms);
             let modes: &[bool] = if varspr_only { &[true] } else { &[false, true] };
             for &vspr in modes {
                 let t_sample = Instant::now();
@@ -577,15 +614,10 @@ fn main() {
                     (AlgoV2::DcfrPlus, 127u32),
                     (AlgoV2::PdcfrPlus, 127u32),
                 ] {
-                    run_throughput_bench(&mut exec, &samples, &packed, &GpuV2Config {
-                        algo: cand_algo,
-                        n_iters: cand_iters,
-                        pdcfr_alpha: alpha,
-                        pdcfr_gamma: gamma,
-                        target_chunk_ms: chunk_ms,
-                        yield_ms,
-                        ..Default::default()
-                    }, vspr);
+                    let mut ccfg = gpu_cfg.clone();
+                    ccfg.algo = cand_algo;
+                    ccfg.n_iters = cand_iters;
+                    run_throughput_bench(&mut exec, &samples, &packed, &ccfg, vspr);
                 }
             }
         }
@@ -650,14 +682,16 @@ fn main() {
         }
     }
 
-    println!("=== Throughput Gate (algo={}, bench_spots={bench_spots}, iters={iters}, chunk_ms={chunk_ms}, yield_ms={yield_ms}) ===", algo.as_str());
-    let modes: &[bool] = if varspr_only { &[true] } else { &[false, true] };
-    for &vspr in modes {
-        let t_sample = Instant::now();
-        let samples = sample_formal_spots(bench_spots, seed + 100_000, vspr, &ranges);
-        let sample_pack_ms = t_sample.elapsed().as_secs_f64() * 1000.0;
-        let packed: Vec<PackedSpot> = samples.iter().map(|s| s.packed.clone()).collect();
-        println!("-- varspr={vspr} sample+pack={sample_pack_ms:.0}ms --");
-        run_throughput_bench(&mut exec, &samples, &packed, &gpu_cfg, vspr);
+    if bench_spots > 0 {
+        println!("=== Throughput Gate (algo={}, bench_spots={bench_spots}, iters={iters}, chunk_ms={}, yield_ms={}) ===", algo.as_str(), gpu_cfg.target_chunk_ms, gpu_cfg.yield_ms);
+        let modes: &[bool] = if varspr_only { &[true] } else { &[false, true] };
+        for &vspr in modes {
+            let t_sample = Instant::now();
+            let samples = sample_formal_spots(bench_spots, seed + 100_000, vspr, &ranges);
+            let sample_pack_ms = t_sample.elapsed().as_secs_f64() * 1000.0;
+            let packed: Vec<PackedSpot> = samples.iter().map(|s| s.packed.clone()).collect();
+            println!("-- varspr={vspr} sample+pack={sample_pack_ms:.0}ms --");
+            run_throughput_bench(&mut exec, &samples, &packed, &gpu_cfg, vspr);
+        }
     }
 }

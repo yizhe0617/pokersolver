@@ -176,6 +176,28 @@ struct BatchTimingV2 {
     float d2h_ms;
 };
 
+struct GpuV2DeviceInfo {
+    char     name[128];
+    int32_t  device_id;
+    int32_t  cc_major;
+    int32_t  cc_minor;
+    int32_t  sm_count;
+    int32_t  max_threads_per_sm;
+    int32_t  regs_per_sm;
+    int32_t  max_smem_per_block;
+    int32_t  max_smem_per_block_optin;
+    int32_t  l2_cache_bytes;
+    int32_t  kernel_exec_timeout_enabled;
+    int32_t  tcc_driver;
+    int32_t  driver_version;
+    int32_t  runtime_version;
+    int32_t  _pad0;
+    uint64_t total_vram_bytes;
+    uint64_t free_vram_bytes;
+};
+
+static_assert(sizeof(GpuV2DeviceInfo) == 200, "GpuV2DeviceInfo ABI size mismatch");
+
 template <typename CF>
 __device__ __forceinline__ float cf_load(const CF* ptr, size_t idx);
 
@@ -186,7 +208,11 @@ __device__ __forceinline__ float cf_load<float>(const float* ptr, size_t idx) {
 
 template <>
 __device__ __forceinline__ float cf_load<__nv_bfloat16>(const __nv_bfloat16* ptr, size_t idx) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
     return __bfloat162float(ptr[idx]);
+#else
+    return 0.0f;
+#endif
 }
 
 template <typename CF>
@@ -199,5 +225,11 @@ __device__ __forceinline__ void cf_store<float>(float* ptr, size_t idx, float va
 
 template <>
 __device__ __forceinline__ void cf_store<__nv_bfloat16>(__nv_bfloat16* ptr, size_t idx, float val) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
     ptr[idx] = __float2bfloat16(val);
+#else
+    (void)ptr;
+    (void)idx;
+    (void)val;
+#endif
 }

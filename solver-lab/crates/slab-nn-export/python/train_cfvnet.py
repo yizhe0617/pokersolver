@@ -389,6 +389,97 @@ def streaming_reachable_label_stats(dataset, idx, in_dim, output_dim, chunk,
     return (*result, meta) if return_meta else result
 
 
+def raw_to_v_np(x: np.ndarray, y: np.ndarray, output_dim: int, spr_index: int):
+    """Transform pot-normalized CFV y into scale-invariant v = y * rsum / (1 + spr)."""
+    r0 = np.asarray(x[:, :output_dim], dtype=np.float64)
+    r1 = np.asarray(x[:, output_dim:2 * output_dim], dtype=np.float64)
+    y64 = np.asarray(y, dtype=np.float64)
+    spr = np.maximum(np.asarray(x[:, spr_index:spr_index + 1], dtype=np.float64), 0.0)
+    rsum0 = r0.sum(axis=1, keepdims=True)
+    rsum1 = r1.sum(axis=1, keepdims=True)
+    scale = 1.0 + spr
+    v0 = y64[:, :output_dim] * (rsum0 / scale)
+    v1 = y64[:, output_dim:] * (rsum1 / scale)
+    return np.concatenate((v0, v1), axis=1), rsum0, rsum1, spr
+
+
+def raw_to_v_torch(x: torch.Tensor, y: torch.Tensor, output_dim: int, spr_index: int):
+    """Torch counterpart of raw_to_v_np for GPU/CPU batch targets."""
+    r0 = x[:, :output_dim]
+    r1 = x[:, output_dim:2 * output_dim]
+    spr = x[:, spr_index:spr_index + 1].clamp_min(0.0)
+    one_plus_spr = 1.0 + spr
+    inv_s0 = r0.sum(dim=-1, keepdim=True) / one_plus_spr
+    inv_s1 = r1.sum(dim=-1, keepdim=True) / one_plus_spr
+    return torch.cat((y[:, :output_dim] * inv_s0, y[:, output_dim:] * inv_s1), dim=-1)
+
+
+def streaming_rsum_spr_stats(dataset, idx, in_dim: int, output_dim: int, chunk: int):
+    """Compute scalar v-space and EV-space stats for --target-mode rsum_spr."""
+    if in_dim < 2 * output_dim + 2:
+        raise ValueError(
+            f"rsum_spr stats require in_dim >= 2*output_dim+2 ({2 * output_dim + 2}), got {in_dim}"
+        )
+    out2 = 2 * output_dim
+    spr_index = in_dim - 2
+    dense_n = 0
+    active_n = 0
+    v_dense_s1 = 0.0
+    v_dense_s2 = 0.0
+    v_reach_s1 = 0.0
+    v_reach_s2 = 0.0
+    ev_reach_s1 = 0.0
+    ev_reach_s2 = 0.0
+    ch_count = np.zeros(out2, dtype=np.int64)
+
+    for st in range(0, len(idx), chunk):
+        rows = np.asarray(dataset.read_rows(idx[st : st + chunk]))
+        x = rows[:, :in_dim]
+        y = rows[:, in_dim:]
+        v, _, _, spr = raw_to_v_np(x, y, output_dim, spr_index)
+        active = np.concatenate(
+            (x[:, :output_dim] > 0.0, x[:, output_dim:2 * output_dim] > 0.0), axis=1
+        )
+        dense_n += v.size
+        v_dense_s1 += float(v.sum())
+        v_dense_s2 += float((v * v).sum())
+
+        ch_count += active.sum(axis=0, dtype=np.int64)
+        active_blk = int(active.sum())
+        if active_blk > 0:
+            active_n += active_blk
+            v_act = v[active]
+            v_reach_s1 += float(v_act.sum())
+            v_reach_s2 += float((v_act * v_act).sum())
+            ev_act = (v * (1.0 + spr))[active]
+            ev_reach_s1 += float(ev_act.sum())
+            ev_reach_s2 += float((ev_act * ev_act).sum())
+
+    if active_n == 0:
+        raise ValueError("rsum_spr reachable label population has zero active labels")
+    v_dense_mean = v_dense_s1 / dense_n
+    v_dense_std = math.sqrt(max(v_dense_s2 / dense_n - v_dense_mean * v_dense_mean, 0.0))
+    v_reach_mean = v_reach_s1 / active_n
+    v_reach_std = math.sqrt(max(v_reach_s2 / active_n - v_reach_mean * v_reach_mean, 0.0))
+    ev_reach_mean = ev_reach_s1 / active_n
+    ev_reach_std = math.sqrt(max(ev_reach_s2 / active_n - ev_reach_mean * ev_reach_mean, 0.0))
+    if not (math.isfinite(v_reach_std) and v_reach_std > 0.0 and math.isfinite(v_dense_std)):
+        raise ValueError(f"rsum_spr label std invalid: dense={v_dense_std}, reach={v_reach_std}")
+
+    active_cols = ch_count > 0
+    mean_np = np.zeros(out2, dtype=np.float32)
+    std_np = np.full(out2, max(v_reach_std, 1e-8), dtype=np.float32)
+    stats = {
+        "v_dense_std": v_dense_std,
+        "v_reach_std": v_reach_std,
+        "ev_reach_std": ev_reach_std,
+        "active_label_count": active_n,
+        "active_channel_count": int(active_cols.sum()),
+        "inactive_channel_count": int((~active_cols).sum()),
+    }
+    return mean_np, std_np, stats
+
+
 # ── 模型 ────────────────────────────────────────────────────────────────────
 class CfvNet(nn.Module):
     """MLP(LayerNorm + GELU)。輸出層 bake de-standardization → 直接吐 CFV 尺度。
@@ -398,8 +489,25 @@ class CfvNet(nn.Module):
     """
 
     def __init__(self, in_dim: int, out_dim: int, width: int, depth: int,
-                 y_mean: torch.Tensor, y_std: torch.Tensor):
+                 y_mean: torch.Tensor, y_std: torch.Tensor,
+                 target_mode: str = "raw", zero_sum_head: bool = False):
         super().__init__()
+        if target_mode not in ("raw", "rsum_spr"):
+            raise ValueError(f"unknown target_mode: {target_mode!r}")
+        if zero_sum_head and target_mode != "rsum_spr":
+            raise ValueError("--zero-sum-head requires --target-mode rsum_spr")
+        if target_mode == "rsum_spr":
+            if out_dim % 2 != 0:
+                raise ValueError(f"rsum_spr requires even out_dim, got {out_dim}")
+            if in_dim < out_dim + 2:
+                raise ValueError(f"rsum_spr requires in_dim >= out_dim + 2, got {in_dim}")
+        self.in_dim = in_dim
+        self.out_dim = out_dim
+        self.output_dim = out_dim // 2
+        self.spr_index = in_dim - 2
+        self.target_mode = target_mode
+        self.zero_sum_head = bool(zero_sum_head)
+
         layers = []
         d = in_dim
         for _ in range(depth):
@@ -411,11 +519,56 @@ class CfvNet(nn.Module):
         self.register_buffer("y_mean", y_mean)
         self.register_buffer("y_std", y_std)
 
+    def _forward_rsum_spr_v(self, x: torch.Tensor):
+        h = self.output_dim
+        r0 = x[:, :h]
+        r1 = x[:, h : 2 * h]
+        rest = x[:, 2 * h :]
+        rsum0_raw = r0.sum(dim=-1, keepdim=True)
+        rsum1_raw = r1.sum(dim=-1, keepdim=True)
+        rsum0 = rsum0_raw.clamp_min(1e-8)
+        rsum1 = rsum1_raw.clamp_min(1e-8)
+        rhat0 = r0 / rsum0
+        rhat1 = r1 / rsum1
+        x_norm = torch.cat((rhat0, rhat1, rest), dim=-1)
+        z = self.head(self.backbone(x_norm))
+        if z.dtype != self.y_std.dtype:
+            z = z.to(self.y_std.dtype)
+        v = z * self.y_std + self.y_mean
+        if self.zero_sum_head:
+            v0 = v[:, :h]
+            v1 = v[:, h:]
+            err = 0.5 * (
+                (rhat0 * v0).sum(dim=-1, keepdim=True)
+                + (rhat1 * v1).sum(dim=-1, keepdim=True)
+            )
+            both_pos = ((rsum0_raw > 0.0) & (rsum1_raw > 0.0)).to(v.dtype)
+            err = err * both_pos
+            v = torch.cat((v0 - err, v1 - err), dim=-1)
+        return v, z, r0, r1, rsum0_raw, rsum1_raw, rsum0, rsum1, rhat0, rhat1
+
     def forward(self, x, raw: bool = False):
-        z = self.head(self.backbone(x))  # 標準化空間
+        if self.target_mode == "raw":
+            z = self.head(self.backbone(x))  # 標準化空間
+            if raw:
+                return z
+            return z * self.y_std + self.y_mean  # CFV 尺度
+
+        v, z, r0, r1, rsum0_raw, rsum1_raw, rsum0, rsum1, _, _ = self._forward_rsum_spr_v(x)
         if raw:
-            return z
-        return z * self.y_std + self.y_mean  # CFV 尺度
+            return (v - self.y_mean) / self.y_std if self.zero_sum_head else z
+
+        h = self.output_dim
+        spr = x[:, self.spr_index : self.spr_index + 1].clamp_min(0.0)
+        one_plus_spr = 1.0 + spr
+        zero_s = torch.zeros_like(rsum0_raw)
+        scale0 = torch.where(rsum0_raw > 0.0, one_plus_spr / rsum0, zero_s)
+        scale1 = torch.where(rsum1_raw > 0.0, one_plus_spr / rsum1, zero_s)
+        mask0 = (r0 > 0.0).to(v.dtype)
+        mask1 = (r1 > 0.0).to(v.dtype)
+        y0 = v[:, :h] * scale0 * mask0
+        y1 = v[:, h:] * scale1 * mask1
+        return torch.cat((y0, y1), dim=-1)
 
 
 # ── 零和投影(可選;DeepStack §3.1.4 均勻純量版,預設不啟用)──────────────────
@@ -545,10 +698,12 @@ def build_checkpoint_metadata(model, args, width, depth, manifest, dataset_meta,
                 "normalization": {
                     "source": normalization_meta["source"],
                     "checkpoint": os.path.abspath(init_path) if init_path else None,
-                "stats": "model.y_mean/model.y_std",
-                "renormalized": normalization_meta["renormalized"],
-                "reachable_stats": normalization_meta.get("reachable_stats"),
-            },
+                    "stats": "model.y_mean/model.y_std",
+                    "target_mode": normalization_meta.get("target_mode", "raw"),
+                    "zero_sum_head": bool(normalization_meta.get("zero_sum_head", False)),
+                    "renormalized": normalization_meta["renormalized"],
+                    "reachable_stats": normalization_meta.get("reachable_stats"),
+                },
                 "data_stats": dataset_meta["current_data_stats"],
                 "metrics": {"best_val_rel_rmse": best_rel,
                             "best_metric": best_metrics["best_metric"],
@@ -588,11 +743,20 @@ def main():
                     help="load model weights and normalization stats; reset optimizer/epoch")
     ap.add_argument("--loss-mode", choices=("dense", "reachable"), default="dense",
                     help="dense MSE (default) or MSE over positive OOP/IP reach outputs")
+    ap.add_argument("--target-mode", choices=("raw", "rsum_spr"), default="raw",
+                    help="raw CFV/pot target (default) or scale-invariant rsum/(1+spr) target")
+    ap.add_argument("--zero-sum-head", action="store_true",
+                    help="apply exact normalized-reach zero-sum projection in v-space (requires rsum_spr)")
     ap.add_argument("--renorm-init-current", action="store_true",
                     help="with --init, recompute output normalization from current training labels")
     ap.add_argument("--epochs", type=int, default=100)
     ap.add_argument("--batch", type=int, default=256)
     ap.add_argument("--lr", type=float, default=1e-3)
+    ap.add_argument("--weight-decay", type=float, default=0.0)
+    ap.add_argument("--cosine-lr", action="store_true",
+                    help="use CosineAnnealingLR down to 1%% of initial lr")
+    ap.add_argument("--grad-clip", type=float, default=0.0,
+                    help=">0 applies clip_grad_norm_ before optimizer step")
     ap.add_argument("--width", type=int, default=2048)
     ap.add_argument("--depth", type=int, default=5)
     ap.add_argument("--val-frac", type=float, default=0.1)
@@ -609,6 +773,12 @@ def main():
 
     if args.renorm_init_current and not args.init:
         ap.error("--renorm-init-current requires --init")
+    if args.zero_sum_head and args.target_mode != "rsum_spr":
+        ap.error("--zero-sum-head requires --target-mode rsum_spr")
+    if args.weight_decay < 0.0:
+        ap.error("--weight-decay must be >= 0")
+    if args.grad_clip < 0.0:
+        ap.error("--grad-clip must be >= 0")
 
     if len(args.data) > 1 and not args.val_data:
         ap.error("多 shard --data 必須指定 --val-data")
@@ -622,6 +792,18 @@ def main():
         init_checkpoint = load_init_checkpoint(args.init) if args.init else None
     except ValueError as e:
         ap.error(str(e))
+    if init_checkpoint:
+        init_norm = init_checkpoint.get("normalization") or {}
+        init_target_mode = init_norm.get("target_mode", "raw")
+        init_zs_head = bool(init_norm.get("zero_sum_head", False))
+        if init_target_mode != args.target_mode:
+            ap.error(
+                f"init checkpoint target_mode={init_target_mode!r} != --target-mode={args.target_mode!r}"
+            )
+        if init_zs_head != bool(args.zero_sum_head):
+            ap.error(
+                f"init checkpoint zero_sum_head={init_zs_head!r} != --zero-sum-head={bool(args.zero_sum_head)!r}"
+            )
 
     try:
         dataset = ShardedMemmap(args.data)
@@ -669,6 +851,7 @@ def main():
         print(f"資料常駐 GPU:{gb:.1f} GB(X+Y);per-batch 零磁碟 I/O")
 
     mode_reachable = args.loss_mode == "reachable"
+    mode_rsum_spr = args.target_mode == "rsum_spr"
     if init_checkpoint:
         state = init_checkpoint["model"]
         init_mean = state["y_mean"].detach().float().clone()
@@ -676,68 +859,117 @@ def main():
         print(f"INIT {args.init} (model weights + normalization; optimizer/epoch reset)")
     else:
         init_mean = init_std = None
-    dense_mean_np, dense_std_np, dense_train_std = streaming_label_stats(
-        dataset, tr_idx, in_dim, out2, args.stat_chunk
-    )
-    dense_std_np = np.maximum(dense_std_np, 1e-8)
-    _, _, dense_val_std = streaming_label_stats(
-        dataset, val_idx, in_dim, out2, args.stat_chunk
-    )
-    reach_fallback_mean = (
-        init_mean.numpy() if mode_reachable and args.renorm_init_current
-        else dense_mean_np
-    )
-    reach_fallback_std = (
-        init_std.numpy() if mode_reachable and args.renorm_init_current
-        else dense_std_np
-    )
-    reach_mean_np, reach_std_np, reach_train_std, reach_train_meta = streaming_reachable_label_stats(
-        dataset, tr_idx, in_dim, manifest["output_dim"], args.stat_chunk,
-        fallback_mean=reach_fallback_mean, fallback_std=reach_fallback_std,
-        return_meta=True
-    )
-    _, _, reach_val_std = streaming_reachable_label_stats(
-        dataset, val_idx, in_dim, manifest["output_dim"], args.stat_chunk,
-        fallback_mean=dense_mean_np, fallback_std=dense_std_np
-    )
 
-    if init_checkpoint:
-        y_mean = init_mean.clone()
-        y_std = init_std.clone()
+    if mode_rsum_spr:
+        rsum_tr_mean_np, rsum_tr_std_np, v_tr_stats = streaming_rsum_spr_stats(
+            dataset, tr_idx, in_dim, manifest["output_dim"], args.stat_chunk
+        )
+        _, _, v_val_stats = streaming_rsum_spr_stats(
+            dataset, val_idx, in_dim, manifest["output_dim"], args.stat_chunk
+        )
+        current_mean_np = rsum_tr_mean_np
+        current_std_np = rsum_tr_std_np
+        if init_checkpoint:
+            y_mean = init_mean.clone()
+            y_std = init_std.clone()
+        else:
+            y_mean = torch.from_numpy(rsum_tr_mean_np)
+            y_std = torch.from_numpy(rsum_tr_std_np)
+        renorm_requested = bool(init_checkpoint and args.renorm_init_current)
+        dense_train_std = v_tr_stats["v_dense_std"]
+        dense_val_std = v_val_stats["v_dense_std"]
+        reach_train_std = v_tr_stats["v_reach_std"]
+        reach_val_std = v_val_stats["v_reach_std"]
+        train_label_std = reach_train_std if mode_reachable else dense_train_std
+        val_label_std = reach_val_std if mode_reachable else dense_val_std
+        reach_train_meta = {
+            "active_label_count": v_tr_stats["active_label_count"],
+            "active_channel_count": v_tr_stats["active_channel_count"],
+            "inactive_channel_count": v_tr_stats["inactive_channel_count"],
+            "inactive_channel_fallback": "uniform_v_reach_std",
+            "active_std_epsilon_floor": 1e-8,
+            "v_reach_std": reach_train_std,
+            "ev_reach_std": v_tr_stats["ev_reach_std"],
+        }
+        print(
+            f"TARGET_MODE rsum_spr (zero_sum_head={args.zero_sum_head}) "
+            f"v_reach_std train={reach_train_std:.8g} val={reach_val_std:.8g} "
+            f"ev_reach_std val={v_val_stats['ev_reach_std']:.8g}"
+        )
     else:
-        y_mean = torch.from_numpy(reach_mean_np if mode_reachable else dense_mean_np)
-        y_std = torch.from_numpy(reach_std_np if mode_reachable else dense_std_np)
+        dense_mean_np, dense_std_np, dense_train_std = streaming_label_stats(
+            dataset, tr_idx, in_dim, out2, args.stat_chunk
+        )
+        dense_std_np = np.maximum(dense_std_np, 1e-8)
+        _, _, dense_val_std = streaming_label_stats(
+            dataset, val_idx, in_dim, out2, args.stat_chunk
+        )
+        reach_fallback_mean = (
+            init_mean.numpy() if mode_reachable and args.renorm_init_current
+            else dense_mean_np
+        )
+        reach_fallback_std = (
+            init_std.numpy() if mode_reachable and args.renorm_init_current
+            else dense_std_np
+        )
+        reach_mean_np, reach_std_np, reach_train_std, reach_train_meta = streaming_reachable_label_stats(
+            dataset, tr_idx, in_dim, manifest["output_dim"], args.stat_chunk,
+            fallback_mean=reach_fallback_mean, fallback_std=reach_fallback_std,
+            return_meta=True
+        )
+        _, _, reach_val_std = streaming_reachable_label_stats(
+            dataset, val_idx, in_dim, manifest["output_dim"], args.stat_chunk,
+            fallback_mean=dense_mean_np, fallback_std=dense_std_np
+        )
+        if init_checkpoint:
+            y_mean = init_mean.clone()
+            y_std = init_std.clone()
+        else:
+            y_mean = torch.from_numpy(reach_mean_np if mode_reachable else dense_mean_np)
+            y_std = torch.from_numpy(reach_std_np if mode_reachable else dense_std_np)
+        current_mean_np = reach_mean_np if mode_reachable else dense_mean_np
+        current_std_np = reach_std_np if mode_reachable else dense_std_np
+        renorm_requested = bool(init_checkpoint and args.renorm_init_current)
+        train_label_std = reach_train_std if mode_reachable else dense_train_std
+        val_label_std = reach_val_std if mode_reachable else dense_val_std
+        v_tr_stats = v_val_stats = None
+        if not math.isfinite(val_label_std) or val_label_std <= 0.0:
+            raise RuntimeError(f"validation label std invalid: {val_label_std}")
+        print(f"LABEL_STD train={train_label_std:.8g} val_metric={val_label_std:.8g} "
+              f"dense_val={dense_val_std:.8g} reachable_val={reach_val_std:.8g}")
 
-    current_mean_np = reach_mean_np if mode_reachable else dense_mean_np
-    current_std_np = reach_std_np if mode_reachable else dense_std_np
-    renorm_requested = bool(init_checkpoint and args.renorm_init_current)
-    train_label_std = reach_train_std if mode_reachable else dense_train_std
-    val_label_std = reach_val_std if mode_reachable else dense_val_std
-    if not math.isfinite(val_label_std) or val_label_std <= 0.0:
-        raise RuntimeError(f"validation label std invalid: {val_label_std}")
-    print(f"LABEL_STD train={train_label_std:.8g} val_metric={val_label_std:.8g} "
-          f"dense_val={dense_val_std:.8g} reachable_val={reach_val_std:.8g}")
+    current_data_stats = {
+        "train_label_std": train_label_std,
+        "validation_label_std": val_label_std,
+        "dense_train_label_std": dense_train_std,
+        "dense_validation_label_std": dense_val_std,
+        "reachable_train_label_std": reach_train_std,
+        "reachable_validation_label_std": reach_val_std,
+        "reachable_active_label_count": reach_train_meta["active_label_count"],
+        "reachable_active_channel_count": reach_train_meta["active_channel_count"],
+        "reachable_inactive_channel_count": reach_train_meta["inactive_channel_count"],
+        "reachable_inactive_channel_fallback": reach_train_meta["inactive_channel_fallback"],
+        "reachable_active_std_epsilon_floor": reach_train_meta["active_std_epsilon_floor"],
+    }
+    if mode_rsum_spr:
+        current_data_stats.update({
+            "v_train_std": v_tr_stats["v_reach_std"],
+            "v_val_std": v_val_stats["v_reach_std"],
+            "ev_train_std": v_tr_stats["ev_reach_std"],
+            "ev_val_std": v_val_stats["ev_reach_std"],
+        })
     dataset_meta.update({"train_label_std": train_label_std,
                          "validation_label_std": val_label_std,
-                         "current_data_stats": {
-                             "train_label_std": train_label_std,
-                             "validation_label_std": val_label_std,
-                             "dense_train_label_std": dense_train_std,
-                             "dense_validation_label_std": dense_val_std,
-                             "reachable_train_label_std": reach_train_std,
-                             "reachable_validation_label_std": reach_val_std,
-                             "reachable_active_label_count": reach_train_meta["active_label_count"],
-                             "reachable_active_channel_count": reach_train_meta["active_channel_count"],
-                             "reachable_inactive_channel_count": reach_train_meta["inactive_channel_count"],
-                             "reachable_inactive_channel_fallback": reach_train_meta["inactive_channel_fallback"],
-                             "reachable_active_std_epsilon_floor": reach_train_meta["active_std_epsilon_floor"],
-                         },
+                         "current_data_stats": current_data_stats,
                          "reach_semantics": schema_meta})
 
     width, depth = init_architecture(args, init_checkpoint) if init_checkpoint else (args.width, args.depth)
     if init_checkpoint and (width != args.width or depth != args.depth):
         print(f"INIT architecture wins: width={width} depth={depth} (CLI ignored)")
-    model = CfvNet(in_dim, out2, width, depth, y_mean, y_std).to(dev)
+    model = CfvNet(
+        in_dim, out2, width, depth, y_mean, y_std,
+        target_mode=args.target_mode, zero_sum_head=args.zero_sum_head,
+    ).to(dev)
     if init_checkpoint:
         load_init_model(model, init_checkpoint)
     renormalized = renorm_requested
@@ -750,9 +982,21 @@ def main():
         "source": "current_data_renormalized" if renormalized
         else ("init_checkpoint" if init_checkpoint else "current_data"),
         "renormalized": renormalized,
+        "target_mode": args.target_mode,
+        "zero_sum_head": bool(args.zero_sum_head),
         "reachable_stats": reach_train_meta,
     }
-    opt = torch.optim.Adam(model.parameters(), lr=args.lr)
+    if args.weight_decay > 0.0:
+        opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
+    else:
+        opt = torch.optim.Adam(model.parameters(), lr=args.lr)
+    scheduler = (
+        torch.optim.lr_scheduler.CosineAnnealingLR(
+            opt, T_max=max(1, args.epochs), eta_min=args.lr * 0.01
+        )
+        if args.cosine_lr
+        else None
+    )
     ymd, ysd = model.y_mean, model.y_std
 
     def read_batch(idx_arr):
@@ -766,6 +1010,7 @@ def main():
         return xb, yb
 
     use_amp = args.amp and dev.type == "cuda"
+    output_dim = manifest["output_dim"]
     best_rel = math.inf
     best_metrics = None
     optimizer_steps = 0
@@ -776,40 +1021,67 @@ def main():
         train_se, train_cnt = 0.0, 0
         for st in range(0, len(tr_idx), args.batch):
             xb, yb = read_batch(tr_idx[st : st + args.batch])
-            yb_std = (yb - ymd) / ysd
+            tb = raw_to_v_torch(xb, yb, output_dim, model.spr_index) if mode_rsum_spr else yb
+            tb_std = (tb - ymd) / ysd
             opt.zero_grad()
             with torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=use_amp):
                 pred_std = model(xb, raw=True)
-                if mode_reachable:
-                    mask = reachable_output_mask(xb, manifest["output_dim"])
-                    loss_sum, active = masked_mse_sum_count(pred_std, yb_std, mask)
-                    loss = loss_sum / active
-                else:
-                    loss = (pred_std - yb_std).square().mean()
+            pred_std_f = pred_std.float()
+            tb_std_f = tb_std.float()
+            if mode_reachable:
+                mask = reachable_output_mask(xb, output_dim)
+                loss_sum, active = masked_mse_sum_count(pred_std_f, tb_std_f, mask)
+                loss = loss_sum / active
+            else:
+                loss = (pred_std_f - tb_std_f).square().mean()
             if not bool(torch.isfinite(loss)):
                 raise RuntimeError(f"nonfinite training loss at epoch={ep}, step={optimizer_steps + 1}")
             loss.backward()
+            if args.grad_clip > 0.0:
+                torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
             opt.step()
             train_se += float(loss.detach()) * (active if mode_reachable else yb.numel())
             train_cnt += active if mode_reachable else yb.numel()
             optimizer_steps += 1
         train_mse = train_se / train_cnt
 
-        # val(串流;單次前傳取 CFV 尺度,標準化空間誤差由反正規化導出)
+        # val(串流;單次前傳)
         model.eval()
         dense_se, reachable_se, se_std = 0.0, 0.0, 0.0
+        ev_reachable_se, zs_v_max = 0.0, 0.0
         dense_cnt, reachable_cnt = 0, 0
         with torch.no_grad():
             for st in range(0, len(val_idx), args.batch):
                 xb, yb = read_batch(val_idx[st : st + args.batch])
-                pred = model(xb)  # CFV 尺度
-                diff = pred - yb
-                dense_se += float(diff.square().sum())
-                dense_cnt += yb.numel()
-                mask = reachable_output_mask(xb, manifest["output_dim"])
-                reachable_se += float(diff.masked_select(mask).square().sum())
-                reachable_cnt += int(mask.sum().item())
-                se_std += float((((pred - yb) / ysd) ** 2).sum())  # = 標準化空間平方誤差
+                mask = reachable_output_mask(xb, output_dim)
+                if mode_rsum_spr:
+                    pred_v, _, _, _, rsum0_raw, rsum1_raw, _, _, rhat0, rhat1 = model._forward_rsum_spr_v(xb)
+                    true_v = raw_to_v_torch(xb, yb, output_dim, model.spr_index)
+                    pred_v_masked = pred_v * mask.to(pred_v.dtype)
+                    diff = pred_v_masked - true_v
+                    dense_se += float(diff.square().sum())
+                    dense_cnt += true_v.numel()
+                    reachable_se += float(diff.masked_select(mask).square().sum())
+                    reachable_cnt += int(mask.sum().item())
+                    se_std += float(((diff / ysd) ** 2).sum())
+                    spr = xb[:, model.spr_index : model.spr_index + 1].clamp_min(0.0)
+                    ev_diff = diff * (1.0 + spr)
+                    ev_reachable_se += float(ev_diff.masked_select(mask).square().sum())
+                    both_pos = (rsum0_raw.squeeze(-1) > 0.0) & (rsum1_raw.squeeze(-1) > 0.0)
+                    if bool(both_pos.any()):
+                        zs_vec = (
+                            (rhat0 * pred_v[:, :output_dim]).sum(dim=-1)
+                            + (rhat1 * pred_v[:, output_dim:]).sum(dim=-1)
+                        ).abs()[both_pos]
+                        zs_v_max = max(zs_v_max, float(zs_vec.max()))
+                else:
+                    pred = model(xb)  # CFV 尺度
+                    diff = pred - yb
+                    dense_se += float(diff.square().sum())
+                    dense_cnt += yb.numel()
+                    reachable_se += float(diff.masked_select(mask).square().sum())
+                    reachable_cnt += int(mask.sum().item())
+                    se_std += float((((pred - yb) / ysd) ** 2).sum())  # = 標準化空間平方誤差
         metrics = summarize_validation_metrics(
             dense_se, dense_cnt, reachable_se, reachable_cnt, dense_val_std, reach_val_std
         )
@@ -823,6 +1095,12 @@ def main():
                 train_mse, dense_rmse, dense_rel_rmse, reachable_rmse,
                 reachable_rel_rmse, std_rmse)):
             raise RuntimeError(f"nonfinite metric at epoch={ep}")
+        if mode_rsum_spr:
+            ev_reachable_rmse = math.sqrt(ev_reachable_se / reachable_cnt)
+            ev_reachable_rel_rmse = ev_reachable_rmse / v_val_stats["ev_reach_std"]
+            metrics["ev_reachable_rmse"] = ev_reachable_rmse
+            metrics["ev_reachable_rel_rmse"] = ev_reachable_rel_rmse
+            metrics["zs_v_max"] = zs_v_max
         if rel_rmse < best_rel:
             best_rel = rel_rmse
             best_metrics = {
@@ -835,12 +1113,22 @@ def main():
                 normalization_meta
             )
             torch.save(metadata, args.out + ".pt")
+        if scheduler is not None:
+            scheduler.step()
         if ep % 5 == 0 or ep == 1 or ep == args.epochs:
-            print(f"ep {ep:3d} train MSE={train_mse:.6f} {val_name} "
-                  f"dense RMSE={dense_rmse:.5f} rel={dense_rel_rmse:.4f} "
-                  f"reachable RMSE={reachable_rmse:.5f} rel={reachable_rel_rmse:.4f} "
-                  f"best={best_rel:.4f} ({'reachable' if mode_reachable else 'dense'}) "
-                  f"steps={optimizer_steps}")
+            if mode_rsum_spr:
+                print(
+                    f"ep {ep:3d} train MSE={train_mse:.6f} {val_name} "
+                    f"v_reach RMSE={reachable_rmse:.5f} rel={reachable_rel_rmse:.4f} "
+                    f"ev_rel={ev_reachable_rel_rmse:.4f} zs_v_max={zs_v_max:.2e} "
+                    f"best={best_rel:.4f} steps={optimizer_steps}"
+                )
+            else:
+                print(f"ep {ep:3d} train MSE={train_mse:.6f} {val_name} "
+                      f"dense RMSE={dense_rmse:.5f} rel={dense_rel_rmse:.4f} "
+                      f"reachable RMSE={reachable_rmse:.5f} rel={reachable_rel_rmse:.4f} "
+                      f"best={best_rel:.4f} ({'reachable' if mode_reachable else 'dense'}) "
+                      f"steps={optimizer_steps}")
 
     if args.val_data:
         print(f"\n最佳 exact val 相對 RMSE = {best_rel:.4f}"
@@ -862,18 +1150,39 @@ def main():
         dynamic_axes={"pbs": {0: "batch"}, "cfv": {0: "batch"}},
         opset_version=17,
     )
-    # 匯出後數值 sanity check:確認 .onnx 與 PyTorch 輸出一致 → de-standardization 確實 bake、
+    # 匯出後數值 sanity check:確認 .onnx 與 PyTorch 輸出一致 → de-standardization 正確 bake、
     # 且 torch.onnx.export 追蹤的是 forward(raw=False) 路徑(避免 signature 歧義靜默匯出標準化空間模型)。
     try:
         import onnxruntime as ort_rt
 
         sess = ort_rt.InferenceSession(args.out + ".onnx", providers=["CPUExecutionProvider"])
-        onnx_out = sess.run(None, {sess.get_inputs()[0].name: dummy.detach().cpu().numpy()})[0]
+        in_name = sess.get_inputs()[0].name
+        onnx_out = sess.run(None, {in_name: dummy.detach().cpu().numpy()})[0]
         with torch.no_grad():
             torch_out = model(dummy).cpu().numpy()
         max_diff = float(np.abs(onnx_out - torch_out).max())
-        print(f"ONNX vs PyTorch max abs diff = {max_diff:.2e}(應 « 1e-3 → de-standardization 正確 bake)")
+        print(f"ONNX vs PyTorch (zeros) max abs diff = {max_diff:.2e}(應 « 1e-3 → de-standardization 正確 bake)")
         assert max_diff < 1e-3, f"ONNX/PyTorch 輸出不符(max diff {max_diff:.2e})→ 匯出 bake 失效?"
+        if mode_rsum_spr and len(val_idx) > 0:
+            sample_n = min(8, len(val_idx))
+            sample_x_np = np.ascontiguousarray(dataset.read_rows(val_idx[:sample_n])[:, :in_dim])
+            sample_x_t = torch.from_numpy(sample_x_np).cpu()
+            model_cpu = model.cpu()
+            with torch.no_grad():
+                torch_real = model_cpu(sample_x_t).numpy()
+            onnx_real = sess.run(None, {in_name: sample_x_np})[0]
+            r0_s = sample_x_np[:, :output_dim]
+            r1_s = sample_x_np[:, output_dim:2 * output_dim]
+            spr_s = np.maximum(sample_x_np[:, model.spr_index:model.spr_index + 1], 0.0)
+            rs0_s = r0_s.sum(axis=1, keepdims=True) / (1.0 + spr_s)
+            rs1_s = r1_s.sum(axis=1, keepdims=True) / (1.0 + spr_s)
+            v_onnx = np.concatenate((onnx_real[:, :output_dim] * rs0_s, onnx_real[:, output_dim:] * rs1_s), axis=1)
+            v_torch = np.concatenate((torch_real[:, :output_dim] * rs0_s, torch_real[:, output_dim:] * rs1_s), axis=1)
+            v_diff = float(np.abs(v_onnx - v_torch).max())
+            y_diff = float(np.abs(onnx_real - torch_real).max())
+            print(f"ONNX vs PyTorch (real {sample_n} val rows) v_max_diff={v_diff:.2e} y_max_diff={y_diff:.2e}")
+            assert v_diff < 1e-3, f"ONNX/PyTorch real v_max_diff={v_diff:.2e} >= 1e-3"
+            np.testing.assert_allclose(onnx_real, torch_real, rtol=1e-3, atol=1e-3)
     except ImportError:
         print("(未裝 onnxruntime → 跳過 ONNX/PyTorch 數值對比;建議 pip install onnxruntime 以驗 bake)")
     print(f"已寫 {args.out}.pt 與 {args.out}.onnx(輸出 [batch, {out2}] = cfv_oop|cfv_ip)")

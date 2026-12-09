@@ -1,13 +1,16 @@
+pub mod autotune;
 pub mod ffi;
 pub mod pack;
 
+use std::ffi::CStr;
 use std::time::Instant;
 
 use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
 use slab_cfr::SlabGame;
 
 use crate::ffi::{
-    RawGpuV2Context, ALGO_DCFR_PLUS, ALGO_PDCFR_PLUS, ALGO_PDCFR_PLUS_REACH,
+    GpuV2DeviceInfoRaw, RawGpuV2Context, ALGO_DCFR_PLUS, ALGO_PDCFR_PLUS, ALGO_PDCFR_PLUS_REACH,
 };
 use crate::pack::{
     discount_table_dcfr, discount_table_pdcfr_plus, pack_spot, PackedBatch, PackedSpot,
@@ -53,6 +56,136 @@ impl std::str::FromStr for AlgoV2 {
     }
 }
 
+const MIB: usize = 1024 * 1024;
+const GIB: usize = 1024 * MIB;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GpuV2DeviceInfo {
+    pub name: String,
+    pub device_id: i32,
+    pub cc_major: i32,
+    pub cc_minor: i32,
+    pub sm_count: i32,
+    pub max_threads_per_sm: i32,
+    pub regs_per_sm: i32,
+    pub max_smem_per_block: i32,
+    pub max_smem_per_block_optin: i32,
+    pub l2_cache_bytes: i32,
+    pub kernel_exec_timeout_enabled: bool,
+    pub tcc_driver: bool,
+    pub driver_version: i32,
+    pub runtime_version: i32,
+    pub total_vram_bytes: u64,
+    pub free_vram_bytes: u64,
+    pub compiled_archs: String,
+}
+
+impl GpuV2DeviceInfo {
+    fn from_raw(raw: &GpuV2DeviceInfoRaw) -> Self {
+        let bytes: Vec<u8> = raw
+            .name
+            .iter()
+            .take_while(|&&b| b != 0)
+            .map(|&b| b as u8)
+            .collect();
+        let name = CStr::from_bytes_with_nul(&[bytes.as_slice(), &[0]].concat())
+            .ok()
+            .and_then(|s| s.to_str().ok())
+            .map(str::trim)
+            .unwrap_or("Unknown NVIDIA GPU")
+            .to_string();
+        Self {
+            name,
+            device_id: raw.device_id,
+            cc_major: raw.cc_major,
+            cc_minor: raw.cc_minor,
+            sm_count: raw.sm_count,
+            max_threads_per_sm: raw.max_threads_per_sm,
+            regs_per_sm: raw.regs_per_sm,
+            max_smem_per_block: raw.max_smem_per_block,
+            max_smem_per_block_optin: raw.max_smem_per_block_optin,
+            l2_cache_bytes: raw.l2_cache_bytes,
+            kernel_exec_timeout_enabled: raw.kernel_exec_timeout_enabled != 0,
+            tcc_driver: raw.tcc_driver != 0,
+            driver_version: raw.driver_version,
+            runtime_version: raw.runtime_version,
+            total_vram_bytes: raw.total_vram_bytes,
+            free_vram_bytes: raw.free_vram_bytes,
+            compiled_archs: option_env!("SLAB_GPU_V2_COMPILED_ARCHS")
+                .unwrap_or("unknown")
+                .to_string(),
+        }
+    }
+
+    pub fn is_wddm_display(&self) -> bool {
+        self.kernel_exec_timeout_enabled && !self.tcc_driver
+    }
+
+    pub fn cache_key(&self, algo: AlgoV2) -> String {
+        format!(
+            "{}|cc{}.{}|sm{}|drv{}|arch={}|algo={}",
+            self.name,
+            self.cc_major,
+            self.cc_minor,
+            self.sm_count,
+            self.driver_version,
+            self.compiled_archs,
+            algo.as_str()
+        )
+    }
+
+    pub fn summary_line(&self) -> String {
+        let total_gb = self.total_vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+        let free_gb = self.free_vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+        let smem_kib = self.max_smem_per_block_optin / 1024;
+        format!(
+            "{} (dev={}, cc={}.{}, sm={}, vram={:.2}/{:.2} GiB, smem_optin={} KiB, wddm={}, tcc={}, drv={}, ptx=[{}])",
+            self.name,
+            self.device_id,
+            self.cc_major,
+            self.cc_minor,
+            self.sm_count,
+            free_gb,
+            total_gb,
+            smem_kib,
+            self.is_wddm_display(),
+            self.tcc_driver,
+            self.driver_version,
+            self.compiled_archs
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GpuV2BucketSpec {
+    pub block_threads: u32,
+    pub max_spots_per_launch: usize,
+}
+
+impl Default for GpuV2BucketSpec {
+    fn default() -> Self {
+        Self {
+            block_threads: 256,
+            max_spots_per_launch: 256,
+        }
+    }
+}
+
+pub const DEFAULT_BUCKET_SPECS: [GpuV2BucketSpec; 3] = [
+    GpuV2BucketSpec {
+        block_threads: 256,
+        max_spots_per_launch: 1024,
+    },
+    GpuV2BucketSpec {
+        block_threads: 128,
+        max_spots_per_launch: 512,
+    },
+    GpuV2BucketSpec {
+        block_threads: 256,
+        max_spots_per_launch: 128,
+    },
+];
+
 #[derive(Clone, Debug)]
 pub struct GpuV2Config {
     pub algo: AlgoV2,
@@ -63,6 +196,7 @@ pub struct GpuV2Config {
     pub max_batch_vram_bytes: usize,
     pub target_chunk_ms: u32,
     pub yield_ms: u64,
+    pub buckets: [GpuV2BucketSpec; 3],
 }
 
 impl Default for GpuV2Config {
@@ -73,9 +207,62 @@ impl Default for GpuV2Config {
             pdcfr_alpha: 2.3,
             pdcfr_gamma: 5.0,
             use_bf16_cf: false,
-            max_batch_vram_bytes: 4 * 1024 * 1024 * 1024,
+            max_batch_vram_bytes: 4 * GIB,
             target_chunk_ms: 120,
             yield_ms: 16,
+            buckets: DEFAULT_BUCKET_SPECS,
+        }
+    }
+}
+
+impl GpuV2Config {
+    /// Derive VRAM, WDDM chunking, and SM-scaled bucket limits from runtime GPU properties.
+    pub fn auto_for_device(info: &GpuV2DeviceInfo) -> Self {
+        let is_wddm = info.is_wddm_display();
+        let reserve: u64 = if is_wddm {
+            (1536 * MIB) as u64
+        } else {
+            GIB as u64
+        };
+        let avail_free = info.free_vram_bytes.saturating_sub(reserve);
+        let total_cap = (info.total_vram_bytes as f64 * 0.60) as usize;
+        let free_cap = (avail_free as f64 * 0.70) as usize;
+        let max_batch_vram_bytes = total_cap.min(free_cap).clamp(256 * MIB, 16 * GIB);
+
+        let (target_chunk_ms, yield_ms) = if is_wddm {
+            let chunk = if info.sm_count <= 32 { 80 } else { 120 };
+            (chunk, 16u64)
+        } else {
+            (0u32, 0u64)
+        };
+
+        let sm = info.sm_count.max(1) as usize;
+        let regs_per_sm = info.regs_per_sm.max(65536) as usize;
+        let max_t_sm = info.max_threads_per_sm.max(256) as usize;
+        let res128 = (regs_per_sm / (128 * 96)).clamp(1, (max_t_sm / 128).max(1));
+        let res256 = (regs_per_sm / (256 * 96)).clamp(1, (max_t_sm / 256).max(1));
+
+        let buckets = [
+            GpuV2BucketSpec {
+                block_threads: 256,
+                max_spots_per_launch: (sm * res256 * 8).clamp(128, 2048),
+            },
+            GpuV2BucketSpec {
+                block_threads: 128,
+                max_spots_per_launch: (sm * res128 * 2).clamp(64, 1024),
+            },
+            GpuV2BucketSpec {
+                block_threads: 256,
+                max_spots_per_launch: (sm * res256).clamp(32, 256),
+            },
+        ];
+
+        Self {
+            max_batch_vram_bytes,
+            target_chunk_ms,
+            yield_ms,
+            buckets,
+            ..Self::default()
         }
     }
 }
@@ -93,13 +280,30 @@ pub struct GpuV2BatchStats {
 
 pub struct GpuV2Executor {
     ctx: RawGpuV2Context,
+    device_info: GpuV2DeviceInfo,
 }
 
 impl GpuV2Executor {
     pub fn new() -> Result<Self, String> {
-        Ok(Self {
-            ctx: RawGpuV2Context::new()?,
-        })
+        let ctx = RawGpuV2Context::new()?;
+        let raw = ctx
+            .query_device()
+            .map_err(|code| format!("slab_gpu_v2_query_device failed with CUDA error {code}"))?;
+        let device_info = GpuV2DeviceInfo::from_raw(&raw);
+        Ok(Self { ctx, device_info })
+    }
+
+    pub fn device_info(&self) -> &GpuV2DeviceInfo {
+        &self.device_info
+    }
+
+    pub fn refresh_device_info(&mut self) -> Result<&GpuV2DeviceInfo, String> {
+        let raw = self
+            .ctx
+            .query_device()
+            .map_err(|code| format!("slab_gpu_v2_query_device failed with CUDA error {code}"))?;
+        self.device_info = GpuV2DeviceInfo::from_raw(&raw);
+        Ok(&self.device_info)
     }
 
     pub fn solve_games_root_cfv(
@@ -138,6 +342,23 @@ impl GpuV2Executor {
         if cfg.algo != AlgoV2::DcfrPlus && cfg.use_bf16_cf {
             return Err("BF16 CF buffers are only supported with AlgoV2::DcfrPlus".to_string());
         }
+        if cfg.use_bf16_cf && self.device_info.cc_major > 0 && self.device_info.cc_major < 8 {
+            return Err(format!(
+                "BF16 CF buffers require Ampere (sm_80+), got cc={}.{} ({})",
+                self.device_info.cc_major, self.device_info.cc_minor, self.device_info.name
+            ));
+        }
+        for (bi, spec) in cfg.buckets.iter().enumerate() {
+            if !matches!(spec.block_threads, 64 | 128 | 256) {
+                return Err(format!(
+                    "bucket {bi} block_threads={} invalid (expected 64, 128, or 256)",
+                    spec.block_threads
+                ));
+            }
+            if spec.max_spots_per_launch == 0 {
+                return Err(format!("bucket {bi} max_spots_per_launch must be >= 1"));
+            }
+        }
 
         // Partition into 3 block-size buckets based on stride = max(h0, h1)
         let mut buckets: [Vec<usize>; 3] = [Vec::new(), Vec::new(), Vec::new()];
@@ -152,7 +373,6 @@ impl GpuV2Executor {
             buckets[bi].push(i);
         }
 
-        let bucket_specs: [(u32, usize); 3] = [(256, 1024), (128, 512), (256, 128)];
         let discount = match cfg.algo {
             AlgoV2::DcfrPlus => discount_table_dcfr(cfg.n_iters),
             AlgoV2::PdcfrPlus | AlgoV2::PdcfrPlusReach => {
@@ -167,7 +387,9 @@ impl GpuV2Executor {
             ..Default::default()
         };
 
-        for (bi, &(block_threads, max_spots_per_launch)) in bucket_specs.iter().enumerate() {
+        for (bi, spec) in cfg.buckets.iter().enumerate() {
+            let block_threads = spec.block_threads;
+            let max_spots_per_launch = spec.max_spots_per_launch;
             let indices = &mut buckets[bi];
             if indices.is_empty() {
                 continue;
@@ -818,5 +1040,109 @@ mod tests {
             println!("turn_iso_spr9 dcfr+ iters={n_iters}: zero_sum_pot={zs:.2e}");
             assert!(zs <= 1e-6, "turn_iso_spr9 iters={n_iters} zero_sum_pot={zs}");
         }
+    }
+
+    #[test]
+    fn gpu_v2_device_query_and_auto_config_sanity() {
+        let exec = GpuV2Executor::new().expect("CUDA init");
+        let info = exec.device_info();
+        println!("detected GPU: {}", info.summary_line());
+        assert!(!info.name.is_empty());
+        assert!(info.cc_major >= 7, "expected Volta/Turing+, got cc={}.{}", info.cc_major, info.cc_minor);
+        assert!(info.sm_count >= 1);
+        assert!(info.max_smem_per_block_optin >= 48 * 1024);
+        assert!(info.total_vram_bytes > 0 && info.free_vram_bytes > 0);
+        assert_ne!(info.compiled_archs, "unknown");
+
+        let cfg = GpuV2Config::auto_for_device(info);
+        assert!(cfg.max_batch_vram_bytes >= 256 * MIB && cfg.max_batch_vram_bytes <= 16 * GIB);
+        for spec in cfg.buckets {
+            assert!(matches!(spec.block_threads, 64 | 128 | 256));
+            assert!(spec.max_spots_per_launch >= 32);
+        }
+    }
+
+    #[test]
+    fn gpu_v2_auto_config_profiles_across_synthetic_gpus() {
+        let base = |name: &str, cc: (i32, i32), sm: i32, total_gib: u64, free_gib: u64, wddm: bool| {
+            GpuV2DeviceInfo {
+                name: name.to_string(),
+                device_id: 0,
+                cc_major: cc.0,
+                cc_minor: cc.1,
+                sm_count: sm,
+                max_threads_per_sm: 1536,
+                regs_per_sm: 65536,
+                max_smem_per_block: 49152,
+                max_smem_per_block_optin: 101376,
+                l2_cache_bytes: 32 * 1024 * 1024,
+                kernel_exec_timeout_enabled: wddm,
+                tcc_driver: false,
+                driver_version: 13010,
+                runtime_version: 13010,
+                total_vram_bytes: total_gib * (GIB as u64),
+                free_vram_bytes: free_gib * (GIB as u64),
+                compiled_archs: "sm_75,sm_86,sm_89,sm_120,compute_120".to_string(),
+            }
+        };
+
+        let g_6gb = base("RTX 2060", (7, 5), 30, 6, 5, true);
+        let c_6gb = GpuV2Config::auto_for_device(&g_6gb);
+        assert_eq!(c_6gb.target_chunk_ms, 80);
+        assert_eq!(c_6gb.yield_ms, 16);
+        assert!(c_6gb.max_batch_vram_bytes <= 3 * GIB);
+
+        let g_8gb = base("RTX 4060", (8, 9), 24, 8, 7, true);
+        let c_8gb = GpuV2Config::auto_for_device(&g_8gb);
+        assert_eq!(c_8gb.target_chunk_ms, 80);
+        assert!(c_8gb.buckets[0].max_spots_per_launch < 1024);
+
+        let g_16gb = base("RTX 5070 Ti", (12, 0), 70, 16, 15, true);
+        let c_16gb = GpuV2Config::auto_for_device(&g_16gb);
+        assert_eq!(c_16gb.target_chunk_ms, 120);
+        assert_eq!(c_16gb.yield_ms, 16);
+        assert!(c_16gb.max_batch_vram_bytes >= 8 * GIB && c_16gb.max_batch_vram_bytes <= 10 * GIB);
+
+        let g_24gb = base("RTX 4090", (8, 9), 128, 24, 22, true);
+        let c_24gb = GpuV2Config::auto_for_device(&g_24gb);
+        assert_eq!(c_24gb.buckets[0].max_spots_per_launch, 2048);
+        assert!(c_24gb.max_batch_vram_bytes >= 14 * GIB);
+
+        let g_80gb = base("A100 80GB PCIe", (8, 0), 108, 80, 79, false);
+        let c_80gb = GpuV2Config::auto_for_device(&g_80gb);
+        assert_eq!(c_80gb.target_chunk_ms, 0);
+        assert_eq!(c_80gb.yield_ms, 0);
+        assert_eq!(c_80gb.max_batch_vram_bytes, 16 * GIB);
+    }
+
+    #[test]
+    fn gpu_v2_autotune_roundtrip_and_cache_hit() {
+        let mut exec = GpuV2Executor::new().expect("CUDA init");
+        let mut cfg = GpuV2Config::auto_for_device(exec.device_info());
+        let cache_file = std::env::temp_dir().join(format!(
+            "slab_gpu_v2_autotune_test_{}.json",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&cache_file);
+
+        let rep1 = exec
+            .autotune_or_load(&mut cfg, Some(&cache_file), false)
+            .expect("initial autotune");
+        assert!(!rep1.from_cache);
+        assert!(cache_file.exists());
+        println!(
+            "autotune cold run {:.1}ms -> buckets={:?}, rps={:?}",
+            rep1.elapsed_ms, rep1.profile.buckets, rep1.profile.bucket_rec_per_sec
+        );
+
+        let mut cfg2 = GpuV2Config::auto_for_device(exec.device_info());
+        let rep2 = exec
+            .autotune_or_load(&mut cfg2, Some(&cache_file), false)
+            .expect("cached autotune load");
+        assert!(rep2.from_cache);
+        assert_eq!(rep2.profile.buckets, rep1.profile.buckets);
+        assert_eq!(cfg2.buckets, cfg.buckets);
+
+        let _ = std::fs::remove_file(&cache_file);
     }
 }

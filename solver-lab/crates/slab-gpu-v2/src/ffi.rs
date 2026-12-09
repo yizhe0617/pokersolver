@@ -181,9 +181,56 @@ pub struct BatchTimingV2 {
     pub d2h_ms: f32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct GpuV2DeviceInfoRaw {
+    pub name: [i8; 128],
+    pub device_id: i32,
+    pub cc_major: i32,
+    pub cc_minor: i32,
+    pub sm_count: i32,
+    pub max_threads_per_sm: i32,
+    pub regs_per_sm: i32,
+    pub max_smem_per_block: i32,
+    pub max_smem_per_block_optin: i32,
+    pub l2_cache_bytes: i32,
+    pub kernel_exec_timeout_enabled: i32,
+    pub tcc_driver: i32,
+    pub driver_version: i32,
+    pub runtime_version: i32,
+    pub _pad0: i32,
+    pub total_vram_bytes: u64,
+    pub free_vram_bytes: u64,
+}
+
+impl Default for GpuV2DeviceInfoRaw {
+    fn default() -> Self {
+        Self {
+            name: [0; 128],
+            device_id: 0,
+            cc_major: 0,
+            cc_minor: 0,
+            sm_count: 0,
+            max_threads_per_sm: 0,
+            regs_per_sm: 0,
+            max_smem_per_block: 0,
+            max_smem_per_block_optin: 0,
+            l2_cache_bytes: 0,
+            kernel_exec_timeout_enabled: 0,
+            tcc_driver: 0,
+            driver_version: 0,
+            runtime_version: 0,
+            _pad0: 0,
+            total_vram_bytes: 0,
+            free_vram_bytes: 0,
+        }
+    }
+}
+
 extern "C" {
     pub fn slab_gpu_v2_create() -> *mut c_void;
     pub fn slab_gpu_v2_destroy(ctx: *mut c_void);
+    pub fn slab_gpu_v2_query_device(ctx: *mut c_void, out: *mut GpuV2DeviceInfoRaw) -> i32;
     pub fn slab_gpu_v2_solve_batch(
         ctx: *mut c_void,
         b: *const BatchBuffersV2,
@@ -209,6 +256,16 @@ impl RawGpuV2Context {
             Err("slab_gpu_v2_create returned null".to_string())
         } else {
             Ok(Self { ptr })
+        }
+    }
+
+    pub fn query_device(&self) -> Result<GpuV2DeviceInfoRaw, i32> {
+        let mut raw = GpuV2DeviceInfoRaw::default();
+        let rc = unsafe { slab_gpu_v2_query_device(self.ptr, &mut raw as *mut GpuV2DeviceInfoRaw) };
+        if rc == 0 {
+            Ok(raw)
+        } else {
+            Err(rc)
         }
     }
 

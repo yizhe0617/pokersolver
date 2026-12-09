@@ -1,5 +1,38 @@
 # codemap — solver-lab(自足導覽)
 
+## 2026-12-09 DDLS boundary `Z_sub / Z_root` scaling fix & Flop `TB-2` / `TB-5` Turn-Net evaluation
+
+### Architecture
+
+Fixed a boundary-normalization bug in [ddls.rs](crates/slab-cfr/src/ddls.rs) where subgame CFVnet predictions (normalized by subgame `Z_sub`) were spliced back into the parent `slab-cfr` tree (normalized by `Z_root = game.num_combinations` and chance `1 / cf`) without multiplying by `Z_sub / Z_root`, which previously inflated low-reach Bet/Call branches relative to Fold. Added `O(H0 + H1)` inclusion-exclusion combination counting (`boundary_num_combinations`, `boundary_z_scale`) across all 4 boundary splice sites, plus a Turn-Net Flop `TB-2` locked-resolve exploitability evaluator (`ddls_tb2_flop_locked_resolve_exploitability`, keeping locked `solver.rs` untouched). See [slab-cfr](docs/codemap/slab-cfr.md).
+
+### Modules
+
+- [slab-cfr](docs/codemap/slab-cfr.md): added `boundary_num_combinations`, `boundary_z_scale`, `lock_flop_decision_nodes`, `ddls_tb2_flop_locked_resolve_exploitability`, `ExactTurnOracleNet` proof test (`0.097% pot`), ONNX `tb2_flop_onnx_locked_resolve_exploitability`, and fixed `AtomicBool`/`Mutex` test imports (`--features inference`); **74/74** `tier-b` and **46/46** default unit tests passed.
+- Head-to-head ONNX eval (`cfvnet_turn_gpu_v2_100k.onnx` 100k vs legacy `cfvnet_turn.onnx` 1M): all 3 Flop `TB-2` spots **GO** (`0.003% / 0.001% / 0.310%` vs `0.008% / 0.003% / 0.781%` pot), Flop `TB-5` zero-sum gap `-0.000000` vs `-0.016513` pot, River `TB-2` (`cfvnet_p1c_bweighted.onnx`) `0.000%` pot **GO**.
+
+## 2026-12-09 `slab-gpu-v2` cross-GPU 3-layer auto-detection & auto-tuning
+
+### Architecture
+
+Replaced the hardcoded `sm_120` / 4 GiB / 48 KiB / WDDM defaults in `slab-gpu-v2` with a 3-layer cross-GPU pipeline: (1) cross-platform CUDA Toolkit discovery + `SLAB_CUDA_ARCH` (`auto`/`multi`/explicit `-gencode` + PTX + `sm_75` BF16 guard) in `build.rs` & `v2_types.cuh`, (2) runtime CUDA device attribute/VRAM querying (`slab_gpu_v2_query_device`, dynamic `optin_limit` for shared memory, `GpuV2Config::auto_for_device` distinguishing WDDM display GPUs vs headless/TCC), and (3) an opt-in 3-bucket micro-benchmark auto-tuner with local JSON cache (`autotune_or_load` in `autotune.rs`), wired into `slab-nn-export` (`SLAB_GPU_V2_{AUTOTUNE,MAX_VRAM_MB}`) and benchmarks. See [slab-gpu-v2](docs/codemap/slab-gpu-v2.md) and [slab-nn-export](docs/codemap/slab-nn-export.md).
+
+### Modules
+
+- [slab-gpu-v2](docs/codemap/slab-gpu-v2.md): auto CUDA/arch `build.rs`, `GpuV2DeviceInfo` (`200B` C ABI) & `__CUDA_ARCH__ >= 800` guard, `slab_gpu_v2_query_device` & dynamic `optin_limit`, `GpuV2Config::auto_for_device`, `autotune.rs`, and `bench_v2.rs` (`--autotune`); **10/10** unit tests passed and `SLAB_CUDA_ARCH=75,86,89,120` compiled cleanly with **0/144 ptxas spills**.
+- [slab-nn-export](docs/codemap/slab-nn-export.md): `src/main.rs` (`auto_for_device`, `SLAB_GPU_V2_MAX_VRAM_MB`, `SLAB_GPU_V2_AUTOTUNE`) & `src/bin/bench_gpu_v2.rs` (`--autotune`, `--bench-spots 0` guard); RTX 5070 Ti live `--autotune` gate passed (`100` Turn `rel_RMSE=0.002260`, `400` VARSPR `0/400 > 1e-4`).
+
+## 2026-12-09 Turn CFVnet `--target-mode rsum_spr` & `--zero-sum-head` scale-invariant upgrade
+
+### Architecture
+
+Upgraded [train_cfvnet.py](crates/slab-nn-export/python/train_cfvnet.py) with opt-in `--target-mode rsum_spr` and `--zero-sum-head` (plus `--weight-decay`, `--cosine-lr`, `--grad-clip`) while keeping default `--target-mode raw` and the Rust ONNX `[batch, 2920] -> [batch, 2652]` contract intact. Under sparse fractional v2-orbit data, raw `y = CFV / pot` scales as `1 / rsum_p` (up to `|y| = 379.9`), hijacking MSE; `rsum_spr` normalizes reach inputs inside `CfvNet`, trains in bounded scale-invariant space `v_p = y_p * rsum_p / (1 + spr)`, projects zero-sum in FP32 `v`-space, and bakes inverse scaling + unreachable zeroing back into ONNX (`opset 17`). See [slab-nn-export](docs/codemap/slab-nn-export.md).
+
+### Modules
+
+- [slab-nn-export](docs/codemap/slab-nn-export.md): added `raw_to_v_np`, `raw_to_v_torch`, `streaming_rsum_spr_stats`, `CfvNet._forward_rsum_spr_v`, checkpoint metadata `target_mode`/`zero_sum_head` validation, and 4 unit tests in [test_train_cfvnet.py](crates/slab-nn-export/python/test_train_cfvnet.py) (**28/28 passed**).
+- 100k+5k Turn retraining (`cfvnet_turn_gpu_v2_100k.{pt,onnx}`): 5,000-row ONNX CPU EP eval vs legacy `cfvnet_turn.onnx`: `v_reach_rel` `0.7799 -> 0.2950`, `EV_reach_rel` `0.7711 -> 0.3446`, `raw_y_reach_rel` `0.9998 -> 0.2526`, `unreach_max` `4.13e-2 -> 0.00`, `zs_y_max` `3.42e-1 -> 1.46e-7`, 16-row scale-invariance max diff `4.11e-7`.
+
 ## 2026-12-09 GPU v2 Step 2：FP64 final eval, symmetry/div precision fix & PDCFR+ empirical benchmark
 
 ### Architecture

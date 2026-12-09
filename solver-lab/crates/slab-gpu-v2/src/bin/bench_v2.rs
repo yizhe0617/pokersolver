@@ -108,8 +108,10 @@ fn main() {
     let mut gamma = 5.0f64;
     let mut bf16 = false;
     let mut varspr = false;
-    let mut target_chunk_ms = 120u32;
-    let mut yield_ms = 16u64;
+    let mut target_chunk_ms_override: Option<u32> = None;
+    let mut yield_ms_override: Option<u64> = None;
+    let mut autotune = false;
+    let mut autotune_refresh = false;
     let mut i = 1usize;
     while i < args.len() {
         match args[i].as_str() {
@@ -139,14 +141,19 @@ fn main() {
             }
             "--chunk-ms" => {
                 i += 1;
-                target_chunk_ms = args[i].parse().unwrap();
+                target_chunk_ms_override = Some(args[i].parse().unwrap());
             }
             "--yield-ms" => {
                 i += 1;
-                yield_ms = args[i].parse().unwrap();
+                yield_ms_override = Some(args[i].parse().unwrap());
             }
             "--varspr" => {
                 varspr = true;
+            }
+            "--autotune" => autotune = true,
+            "--autotune-refresh" => {
+                autotune = true;
+                autotune_refresh = true;
             }
             other => {
                 panic!("unknown arg: {other}");
@@ -162,16 +169,37 @@ fn main() {
         games.iter().map(|g| g.private_cards[1].len() as f64).sum::<f64>() / games.len() as f64;
 
     let mut exec = GpuV2Executor::new().expect("CUDA init");
-    let cfg = GpuV2Config {
-        algo,
-        n_iters,
-        pdcfr_alpha: alpha,
-        pdcfr_gamma: gamma,
-        use_bf16_cf: bf16,
-        target_chunk_ms,
-        yield_ms,
-        ..Default::default()
-    };
+    println!("GPU_V2_DEVICE {}", exec.device_info().summary_line());
+
+    let mut cfg = GpuV2Config::auto_for_device(exec.device_info());
+    cfg.algo = algo;
+    cfg.n_iters = n_iters;
+    cfg.pdcfr_alpha = alpha;
+    cfg.pdcfr_gamma = gamma;
+    cfg.use_bf16_cf = bf16;
+    if let Some(c) = target_chunk_ms_override {
+        cfg.target_chunk_ms = c;
+    }
+    if let Some(y) = yield_ms_override {
+        cfg.yield_ms = y;
+    }
+    if autotune {
+        let rep = exec
+            .autotune_or_load(&mut cfg, None, autotune_refresh)
+            .expect("autotune");
+        println!(
+            "GPU_V2_AUTOTUNE from_cache={} elapsed={:.0}ms buckets=[({}T/{}),({}T/{}),({}T/{})]",
+            rep.from_cache,
+            rep.elapsed_ms,
+            cfg.buckets[0].block_threads,
+            cfg.buckets[0].max_spots_per_launch,
+            cfg.buckets[1].block_threads,
+            cfg.buckets[1].max_spots_per_launch,
+            cfg.buckets[2].block_threads,
+            cfg.buckets[2].max_spots_per_launch,
+        );
+    }
+
     let _ = exec
         .solve_games_root_cfv(&games[..games.len().min(16)], &cfg)
         .unwrap();
@@ -191,8 +219,8 @@ fn main() {
         gamma,
         bf16,
         varspr,
-        target_chunk_ms,
-        yield_ms,
+        cfg.target_chunk_ms,
+        cfg.yield_ms,
         avg_h0,
         avg_h1,
         stats.num_sub_batches,

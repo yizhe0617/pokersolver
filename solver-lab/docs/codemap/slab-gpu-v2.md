@@ -1,10 +1,44 @@
-# slab-gpu-v2 — Multi-Spot Compact GPU CFR 引擎 (Step 2)
+# slab-gpu-v2 — Multi-Spot Compact GPU CFR 引擎 (Cross-GPU Auto-Tune)
 
 > 上層導覽：[../../codemap.md](../../codemap.md) | 相關產線：[slab-nn-export.md](./slab-nn-export.md)
-> 狀態：🟢 **Step 2 完成（FP64 末輪評估分離、對稱/除數精度修正 0/1200 零和越界、0 register spill、opt-in PDCFR+ 實測裁決維持 `DCFR+ 255` 預設）**；不取代鎖定 oracle (`crates/slab-cfr/src/solver.rs`) 與舊核 (`crates/slab-equity-cuda/`)。
-> 🔒 **隔離**：未列入 workspace `default-members`，`bare cargo build` 不碰 CUDA；建置需 CUDA Toolkit (`CUDA_PATH`，預設 `C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.1`) 與 `sm_120` 支援。
+> 狀態：🟢 **跨顯卡 3 層自動化完成（自動 CUDA/架構探索 + 執行期屬性自配置 + opt-in 微基準本機快取，支援 Turing `sm_75` 以上至 Blackwell `sm_120` + PTX、0 spill、10/10 單元測試通過）**；不取代鎖定 oracle (`crates/slab-cfr/src/solver.rs`) 與舊核 (`crates/slab-equity-cuda/`)。
+> 🔒 **隔離**：未列入 workspace `default-members`，`bare cargo build` 不碰 CUDA；建置需任意現代 NVIDIA CUDA Toolkit（`build.rs` 自動搜尋 `CUDA_PATH` / 系統安裝路徑 / `PATH`，並依 `SLAB_CUDA_ARCH` 選擇架構）。
 
 ---
+
+## 2026-12-09 跨顯卡三層自動偵測與自動調校（Build Arch + Runtime Heuristic + Micro-Bench Cache）
+
+### 架構
+
+```
+1. 編譯期 (build.rs + v2_types.cuh)
+   ├─ 跨平台搜尋 CUDA Toolkit (CUDA_PATH → Windows CUDA v* / Linux /usr/local/cuda* → PATH)
+   ├─ SLAB_CUDA_ARCH=auto (預設, nvidia-smi compute_cap ∩ nvcc --list-gpu-arch) | multi | 明示清單
+   └─ 發射 -gencode=compute_A/sm_A + PTX forward-compat + sm_75 BF16 compile guard
+        ↓
+2. 啟動期硬體自配置 (slab_gpu_v2_query_device + GpuV2Config::auto_for_device)
+   ├─ 動態 opt-in Shared Memory 門檻 (max_smem_per_block_optin - 2048 取代寫死 48 KiB)
+   ├─ VRAM 上限 = min(total*0.60, (free - reserve)*0.70).clamp(256MiB, 16GiB)
+   ├─ WDDM 螢幕卡保留 chunk_ms(80/120) + yield_ms(16) 防 TDR；Headless/TCC 自動 (0, 0)
+   └─ 3 桶 max_spots 依 sm_count 與暫存器駐留數縮放；cc_major < 8 拒開 BF16
+        ↓
+3. 選用微基準 Auto-Tuner (autotune.rs: GpuV2Executor::autotune_or_load)
+   └─ 於 3 個 stride 桶以 TUNED_ITERS=31 實測 block_threads∈{64,128,256} 與波次 → 本機 JSON 快取
+```
+
+- **驗證紀錄**：
+  - 多架構編譯檢查：`SLAB_CUDA_ARCH=75,86,89,120 cargo check -p slab-gpu-v2 -vv` 通過，4 架構 × 36 核共 **144 條 `ptxas` 報告皆為 `0 bytes spill`**。
+  - `cargo test --release -p slab-gpu-v2 --lib`：**10/10 通過**（新增 `gpu_v2_device_query_and_auto_config_sanity`、`gpu_v2_auto_config_profiles_across_synthetic_gpus`、`gpu_v2_autotune_roundtrip_and_cache_hit`）。
+  - RTX 5070 Ti 實機 `bench_gpu_v2 --acc-spots 100 --oracle-spots 0 --bench-spots 400 --varspr-only --autotune`：`GPU_V2_DEVICE` 偵測 `sm=70, cc=12.0, vram=14.68/15.89 GiB, smem_optin=99 KiB, wddm=true`，24.4s 完成微基準調校為 `[(256T/560),(256T/350),(256T/70)]`（`rps=[197.5, 63.2, 3.7]`、`vram_mb=9450`）；100 局 Turn 對 CPU 255 `rel_RMSE=0.002260, spot_p50=0.000980, zero_sum_max=1.325e-6`；400 局 VARSPR `active_gpu=22.94 rec/s, zero_sum max=3.223e-7 (0/400 > 1e-4)`。
+
+### 模塊
+
+- [build.rs](../../crates/slab-gpu-v2/build.rs)：跨平台 CUDA Toolkit 搜尋、`parse_arch_token`、`query_nvcc_arches`、`query_local_gpu_arches`、`resolve_target_arches`、MSVC `/utf-8` 條件旗標與 `SLAB_GPU_V2_COMPILED_ARCHS` 編譯期環境變數。
+- [cuda/v2_types.cuh](../../crates/slab-gpu-v2/cuda/v2_types.cuh)：`__CUDA_ARCH__ >= 800` BF16 `cf_load`/`cf_store` 保護與 `GpuV2DeviceInfo`（`static_assert(sizeof == 200)`）。
+- [cuda/multispot_cfr.cu](../../crates/slab-gpu-v2/cuda/multispot_cfr.cu)：`slab_gpu_v2_query_device`（以 CUDA 13 相容 `cudaDeviceGetAttribute` 查詢屬性）、`cc_major < 8` BF16 拒絕、`optin_limit` 動態 smem 檢查。
+- [src/ffi.rs](../../crates/slab-gpu-v2/src/ffi.rs)：`GpuV2DeviceInfoRaw` FFI 映射與 `RawGpuV2Context::query_device`。
+- [src/lib.rs](../../crates/slab-gpu-v2/src/lib.rs) & [Cargo.toml](../../crates/slab-gpu-v2/Cargo.toml)：新增 `serde`/`serde_json`、`GpuV2DeviceInfo`、`GpuV2BucketSpec`、`GpuV2Config::auto_for_device`、`GpuV2Executor::{device_info,refresh_device_info}`、動態桶與架構驗證及 3 支新測試。
+- [src/autotune.rs](../../crates/slab-gpu-v2/src/autotune.rs) & [src/bin/bench_v2.rs](../../crates/slab-gpu-v2/src/bin/bench_v2.rs)：`GpuV2Executor::autotune_or_load`、`default_cache_path`（含 `%TEMP%` 寫入退避）、`bench_v2 --autotune/--autotune-refresh`。
 
 ## 2026-12-09 Step 2：FP64 末輪評估、同構對稱/除數精度修正與 PDCFR+ 實測裁決
 

@@ -7,6 +7,35 @@
 
 ---
 
+## 2026-12-09 接入 `slab-gpu-v2` 跨顯卡自動調校與 VRAM/WDDM 自配置
+
+### 架構
+
+[src/main.rs](../../crates/slab-nn-export/src/main.rs) 與 [src/bin/bench_gpu_v2.rs](../../crates/slab-nn-export/src/bin/bench_gpu_v2.rs) 在建立 `GpuV2Executor` 後改以 `GpuV2Config::auto_for_device(exec.device_info())` 作為預設組態（自動依本機顯卡與 WDDM/TCC 決定 VRAM 上限、分塊毫秒、讓步與 3 桶上限），僅於使用者明確設定環境變數／CLI 旗標時才覆寫，並提供 opt-in 微基準快取調校。
+
+### 模塊
+
+- `src/main.rs`：啟動印出 `GPU_V2_DEVICE` 摘要；`SLAB_GPU_V2_{CHUNK_MS,YIELD_MS}` 改為僅在設定時覆寫 `auto_for_device`；新增 `SLAB_GPU_V2_MAX_VRAM_MB`（`>= 256`）與 `SLAB_GPU_V2_AUTOTUNE`（`0/1/auto/refresh`）；於 `cc_major < 8` 拒絕開啟 `SLAB_GPU_V2_BF16=1`。無 CUDA `cargo check -p slab-nn-export --bin slab-nn-export` 維持通過。
+- `src/bin/bench_gpu_v2.rs`：新增 `--autotune` / `--autotune-refresh`、印出 `GPU_V2_DEVICE` / `GPU_V2_AUTOTUNE` / `GPU_V2_CONFIG`、支援 `--chunk-ms`/`--yield-ms` 覆寫與 `--bench-spots 0` 安全跳過吞吐段。RTX 5070 Ti 實機 `--acc-spots 100 --oracle-spots 0 --bench-spots 400 --varspr-only --autotune` 通過。
+
+## 2026-12-09 Turn CFVnet `--target-mode rsum_spr` 與 `--zero-sum-head` 尺度不變訓練升級
+
+### 架構
+
+[python/train_cfvnet.py](../../crates/slab-nn-export/python/train_cfvnet.py) 新增 opt-in `--target-mode rsum_spr`、`--zero-sum-head` 與 `--weight-decay`/`--cosine-lr`/`--grad-clip`（預設維持 `raw`，完全相容既有流程），並維持 ONNX `[batch, 2920] -> [batch, 2652]`（輸出 `CFV / pot`）不變以供 `slab-nn` `ort` 推論。針對 `forward_sparse_fractional_v2_orbit` 因極低 `rsum_p` 導致原始 `y` 出現極端離群值（100k 訓練集 `max |y| = 379.9`）的問題，`rsum_spr` 在模型前端將 `r_0, r_1` 正規化為 `r_p / clamp_min(rsum_p, 1e-8)` 才輸入 MLP，並將訓練目標與驗證切換至嚴格尺度不變空間 `v_p = y_p * rsum_p / (1 + spr)`（在 100k+5k 中收斂於 `[-1.06, +1.06]`、`v_reach_std = 0.2294`），配合均勻標量 `y_std = v_reach_train_std`（避免 576 個零活躍通道的 `1e-8` 除數爆炸）；若開啟 `--zero-sum-head`，在 FP32 `v` 空間施加精確歸一化零和投影；`forward(raw=False)` 與 ONNX (`opset 17`) 匯出自動乘回 `(1 + spr) / rsum_p` 並遮罩不可達手 (`r_p == 0 -> 0.0`) 與全零輸入 (`0.0`)。
+
+### 模塊
+
+- `python/train_cfvnet.py`：新增 `raw_to_v_np`、`raw_to_v_torch`、`streaming_rsum_spr_stats`、`CfvNet._forward_rsum_spr_v`，以及 CLI 旗標 `--target-mode`、`--zero-sum-head`、`--weight-decay`、`--cosine-lr`、`--grad-clip`；checkpoint `normalization` 記錄 `target_mode` 與 `zero_sum_head`，`--init` 時若模式不符立即報錯；ONNX 匯出額外驗證最多 8 筆真實 validation 列的一致性。
+- `python/test_train_cfvnet.py`：新增 `RsumSprTargetModeTest`（4 項測試：尺度不變性與零和、ONNX `opset 17` 數值一致與尺度不變、CPU CLI 端到端冒煙、`--init` 模式不匹配拒絕）；`python -m unittest discover ...` **28/28 通過**（`8.625s`）。
+- **100k+5k Turn 模型重訓與 5,000 筆 ONNX (`CPUExecutionProvider`) 獨立評測**：
+  - 資料：`turn_train_gpu_v2_100k`（100,000 筆）+ `turn_val_gpu_v2_5k`（5,000 筆），產出 `data/cfvnet_turn_gpu_v2_100k.{pt,onnx}`（未覆寫既有 `data/cfvnet_turn.{pt,onnx}`）。
+  - 指標對比（`cfvnet_turn.onnx` → `cfvnet_turn_gpu_v2_100k.onnx`）：
+    - `v-space reach_rel`：`0.7799` → **`0.2950`**（spot `p50=0.0542, p95=0.1568`）
+    - `EV-space reach_rel`：`0.7711`（raw 100k 為 `4.5618`）→ **`0.3446`**（spot `p50=0.1276, p95=0.3721`）
+    - `raw-y reach_rel`：`0.9998` → **`0.2526`**
+    - `unreach_max`：`4.13e-02` → **`0.00e+00`**；`zs_y_max`：`3.42e-01` → **`1.46e-07`**；`zs_v_max`：`1.84e-01` → **`6.54e-08`**；16 筆真實列 `r0*0.01, r1*100` 尺度不變誤差 `4.11e-07`。
+
 ## 2026-12-09 GPU v2 Step 2：opt-in 算法選擇器 (`SLAB_GPU_V2_{ALGO,ALPHA,GAMMA}`) 與 100/1200 局重測
 
 ### 架構

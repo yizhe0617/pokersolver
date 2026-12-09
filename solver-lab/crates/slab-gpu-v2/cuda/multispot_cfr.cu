@@ -1060,6 +1060,10 @@ struct DevBuf {
 };
 
 struct GpuV2Context {
+    int32_t device_id = 0;
+    int32_t cc_major = 0;
+    int32_t max_smem_per_block_optin = 48 * 1024;
+
     cudaStream_t stream = nullptr;
     cudaEvent_t ev_start = nullptr;
     cudaEvent_t ev_h2d = nullptr;
@@ -1341,6 +1345,19 @@ cudaError_t launch_eval_dispatch(
 
 extern "C" void* slab_gpu_v2_create() {
     auto* ctx = new GpuV2Context();
+    int dev_id = 0;
+    if (cudaGetDevice(&dev_id) != cudaSuccess) {
+        delete ctx;
+        return nullptr;
+    }
+    ctx->device_id = dev_id;
+    if (cudaDeviceGetAttribute(&ctx->cc_major, cudaDevAttrComputeCapabilityMajor, dev_id) != cudaSuccess) {
+        ctx->cc_major = 0;
+    }
+    int optin = 0;
+    if (cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev_id) == cudaSuccess && optin > 0) {
+        ctx->max_smem_per_block_optin = optin;
+    }
     if (cudaStreamCreate(&ctx->stream) != cudaSuccess ||
         cudaEventCreate(&ctx->ev_start) != cudaSuccess ||
         cudaEventCreate(&ctx->ev_h2d) != cudaSuccess ||
@@ -1352,6 +1369,65 @@ extern "C" void* slab_gpu_v2_create() {
         return nullptr;
     }
     return ctx;
+}
+
+extern "C" int slab_gpu_v2_query_device(void* raw_ctx, GpuV2DeviceInfo* out) {
+    if (!out) {
+        return 997;
+    }
+    std::memset(out, 0, sizeof(GpuV2DeviceInfo));
+    int dev_id = 0;
+    if (raw_ctx) {
+        dev_id = static_cast<GpuV2Context*>(raw_ctx)->device_id;
+        cudaSetDevice(dev_id);
+    } else {
+        cudaError_t ge = cudaGetDevice(&dev_id);
+        if (ge != cudaSuccess) {
+            return (int)ge;
+        }
+    }
+    out->device_id = dev_id;
+
+    cudaDeviceProp prop{};
+    cudaError_t pe = cudaGetDeviceProperties(&prop, dev_id);
+    if (pe != cudaSuccess) {
+        return (int)pe;
+    }
+    std::strncpy(out->name, prop.name, sizeof(out->name) - 1);
+    out->name[sizeof(out->name) - 1] = '\0';
+
+    auto attr = [dev_id](cudaDeviceAttr a, int fallback) -> int32_t {
+        int val = 0;
+        return (cudaDeviceGetAttribute(&val, a, dev_id) == cudaSuccess) ? (int32_t)val : (int32_t)fallback;
+    };
+    out->cc_major = attr(cudaDevAttrComputeCapabilityMajor, prop.major);
+    out->cc_minor = attr(cudaDevAttrComputeCapabilityMinor, prop.minor);
+    out->sm_count = attr(cudaDevAttrMultiProcessorCount, prop.multiProcessorCount);
+    out->max_threads_per_sm = attr(cudaDevAttrMaxThreadsPerMultiProcessor, prop.maxThreadsPerMultiProcessor);
+    out->regs_per_sm = attr(cudaDevAttrMaxRegistersPerMultiprocessor, prop.regsPerMultiprocessor);
+    out->max_smem_per_block = attr(cudaDevAttrMaxSharedMemoryPerBlock, (int)prop.sharedMemPerBlock);
+    out->max_smem_per_block_optin = attr(cudaDevAttrMaxSharedMemoryPerBlockOptin, (int)prop.sharedMemPerBlockOptin);
+    out->l2_cache_bytes = attr(cudaDevAttrL2CacheSize, prop.l2CacheSize);
+    out->kernel_exec_timeout_enabled = attr(cudaDevAttrKernelExecTimeout, 0);
+    out->tcc_driver = attr(cudaDevAttrTccDriver, prop.tccDriver);
+
+    int drv = 0, rt = 0;
+    if (cudaDriverGetVersion(&drv) == cudaSuccess) {
+        out->driver_version = (int32_t)drv;
+    }
+    if (cudaRuntimeGetVersion(&rt) == cudaSuccess) {
+        out->runtime_version = (int32_t)rt;
+    }
+
+    size_t free_b = 0, total_b = 0;
+    if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+        out->free_vram_bytes = (uint64_t)free_b;
+        out->total_vram_bytes = (uint64_t)total_b;
+    } else {
+        out->total_vram_bytes = (uint64_t)prop.totalGlobalMem;
+        out->free_vram_bytes = (uint64_t)prop.totalGlobalMem;
+    }
+    return 0;
 }
 
 extern "C" void slab_gpu_v2_destroy(void* raw_ctx) {
@@ -1384,6 +1460,9 @@ extern "C" int slab_gpu_v2_solve_batch(
         return 995;
     }
     auto* ctx = static_cast<GpuV2Context*>(raw_ctx);
+    if (b->use_bf16_cf != 0 && ctx->cc_major > 0 && ctx->cc_major < 8) {
+        return 993;
+    }
     const size_t cf_elem_size = b->use_bf16_cf ? sizeof(__nv_bfloat16) : sizeof(float);
 
     #define CHECK_CUDA(expr) do { cudaError_t _e = (expr); if (_e != cudaSuccess) return (int)_e; } while (0)
@@ -1480,13 +1559,17 @@ extern "C" int slab_gpu_v2_solve_batch(
     CHECK_CUDA(cudaEventElapsedTime(&h2d_ms, ctx->ev_start, ctx->ev_h2d));
 
     const uint32_t smem_m = (b->max_m > 0u) ? b->max_m : 1u;
-    const bool warp_term = (b->max_m <= 256u);
     const uint32_t num_warps = b->block_threads >> 5;
     if (num_warps == 0u || (b->block_threads & 31u) != 0u) {
         return 996;
     }
+    const size_t optin_limit = (ctx->max_smem_per_block_optin > 2048)
+        ? (size_t)(ctx->max_smem_per_block_optin - 2048)
+        : (size_t)(48u * 1024u);
+    const size_t train_warp_smem = (size_t)num_warps * (size_t)(52u + 3u * smem_m) * sizeof(float);
+    const bool warp_term = (b->max_m <= 256u) && (train_warp_smem <= optin_limit);
     const size_t dyn_smem_bytes = warp_term
-        ? ((size_t)num_warps * (size_t)(52u + 3u * smem_m) * sizeof(float))
+        ? train_warp_smem
         : ((size_t)3u * smem_m * sizeof(float));
 
     float total_kernel_ms = 0.0f;
@@ -1533,7 +1616,7 @@ extern "C" int slab_gpu_v2_solve_batch(
 
     // Dedicated FP64-accumulated final average-strategy evaluation pass.
     const size_t eval_warp_smem = (size_t)num_warps * (size_t)(52u + 3u * smem_m) * sizeof(double);
-    const bool eval_warp_term = (b->max_m <= 256u) && (eval_warp_smem <= 48u * 1024u);
+    const bool eval_warp_term = (b->max_m <= 256u) && (eval_warp_smem <= optin_limit);
     const size_t eval_smem_bytes = eval_warp_term
         ? eval_warp_smem
         : ((size_t)3u * smem_m * sizeof(double));
