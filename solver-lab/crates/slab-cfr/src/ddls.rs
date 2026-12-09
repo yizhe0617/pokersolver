@@ -70,6 +70,7 @@ use slab_core::{
     PLAYER_MASK, PLAYER_OOP, PLAYER_TERMINAL_FLAG,
 };
 use slab_nn::{pbs_features, CfvNet, CfvOutput, PbsInput, PBS_INPUT_DIM};
+use slab_tree::action_tree::ActionTree;
 
 use crate::game::SlabGame;
 use crate::node::SlabNode;
@@ -558,9 +559,72 @@ fn boundary_z_scale(game: &SlabGame, r_oop: &[f32], r_ip: &[f32], blocked: &[Car
     }
 }
 
+/// Ensure every unblocked hero hand in the root range has strictly positive reach when querying
+/// a boundary CFV oracle/network, while leaving the opponent's reach 100% untouched.
+/// Returns `None` iff the opponent has zero unblocked reach (in which case hero CFV is identically 0).
+fn boundary_hero_floored_reach(
+    game: &SlabGame,
+    player: usize,
+    r_oop: &[f32],
+    r_ip: &[f32],
+    blocked: &[Card],
+) -> Option<(Vec<f32>, Vec<f32>)> {
+    let opp = player ^ 1;
+    let (r_hero, r_opp) = if player == PLAYER_OOP as usize {
+        (r_oop, r_ip)
+    } else {
+        (r_ip, r_oop)
+    };
+    let opp_has_reach = game.private_cards[opp]
+        .iter()
+        .enumerate()
+        .any(|(j, &(a, b))| !blocked.contains(&a) && !blocked.contains(&b) && r_opp[j] > 0.0);
+    if !opp_has_reach {
+        return None;
+    }
+    let init_hero = &game.initial_weights[player];
+    let mut hero_sum = 0.0f64;
+    let mut active_cnt = 0usize;
+    for (h, &(a, b)) in game.private_cards[player].iter().enumerate() {
+        if blocked.contains(&a) || blocked.contains(&b) || init_hero[h] <= 0.0 {
+            continue;
+        }
+        active_cnt += 1;
+        if r_hero[h] > 0.0 {
+            hero_sum += r_hero[h] as f64;
+        }
+    }
+    if active_cnt == 0 {
+        return None;
+    }
+    let mut tilde_hero = vec![0.0f32; r_hero.len()];
+    if hero_sum > 0.0 {
+        let eps = ((1e-4 * (hero_sum / active_cnt as f64)) as f32).max(1e-7);
+        for (h, &(a, b)) in game.private_cards[player].iter().enumerate() {
+            if !blocked.contains(&a) && !blocked.contains(&b) && init_hero[h] > 0.0 {
+                tilde_hero[h] = r_hero[h].max(eps);
+            }
+        }
+    } else {
+        // Hero put 0% reach on this line while opponent has positive reach: fall back to root range
+        // on hero side so Z_sub > 0 and Z_sub cancels between oracle/net (÷ Z_sub) and boundary_z_scale (× Z_sub / Z_root).
+        for (h, &(a, b)) in game.private_cards[player].iter().enumerate() {
+            if !blocked.contains(&a) && !blocked.contains(&b) && init_hero[h] > 0.0 {
+                tilde_hero[h] = init_hero[h];
+            }
+        }
+    }
+    if player == PLAYER_OOP as usize {
+        Some((tilde_hero, r_ip.to_vec()))
+    } else {
+        Some((r_oop.to_vec(), tilde_hero))
+    }
+}
+
 /// river-root 邊界 splice(**單筆**):PBS → `CfvNet`(原始)→ ×pot×(Z_sub/Z_root) + gather 回 `result`。
 /// chance fanout 對多 river-root 邊界改走 [`CfvNet::boundary_cfv_batch`] 批次(見 chance 分支),
 /// 與此單筆**逐位元等價**(同 PBS、同 net、×pot/gather 共用 helper)。
+#[allow(clippy::too_many_arguments)]
 fn ddls_river_root_splice(
     result: &mut [f32],
     game: &SlabGame,
@@ -570,17 +634,30 @@ fn ddls_river_root_splice(
     r_ip: &[f32],
     d: &EvalData,
     net: &dyn CfvNet,
+    floor_hero: bool,
 ) {
     let blocked: [Card; 2] = match (node.turn, node.river) {
         (Some(t), Some(r)) => [t, r],
         _ => panic!("river-root node missing turn/river"),
     };
-    let z_scale = boundary_z_scale(game, r_oop, r_ip, &blocked);
+    let floored;
+    let (eff_oop, eff_ip) = if floor_hero {
+        let Some((to, ti)) = boundary_hero_floored_reach(game, player, r_oop, r_ip, &blocked)
+        else {
+            result.fill(0.0);
+            return;
+        };
+        floored = (to, ti);
+        (floored.0.as_slice(), floored.1.as_slice())
+    } else {
+        (r_oop, r_ip)
+    };
+    let z_scale = boundary_z_scale(game, eff_oop, eff_ip, &blocked);
     if z_scale == 0.0 {
         result.fill(0.0);
         return;
     }
-    let pbs = boundary_pbs_scattered(game, node, r_oop, r_ip, d);
+    let pbs = boundary_pbs_scattered(game, node, eff_oop, eff_ip, d);
     let out = net.boundary_cfv(&pbs);
     validate_cfv_output(&out, "river boundary");
     gather_boundary_cfv_into(
@@ -593,6 +670,7 @@ fn ddls_river_root_splice(
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn ddls_turn_root_splice(
     result: &mut [f32],
     game: &SlabGame,
@@ -602,14 +680,28 @@ fn ddls_turn_root_splice(
     r_ip: &[f32],
     _d: &EvalData,
     net: &dyn CfvNet,
+    floor_hero: bool,
 ) {
     let turn = node.turn.expect("turn-root turn");
-    let z_scale = boundary_z_scale(game, r_oop, r_ip, &[turn]);
+    let blocked = [turn];
+    let floored;
+    let (eff_oop, eff_ip) = if floor_hero {
+        let Some((to, ti)) = boundary_hero_floored_reach(game, player, r_oop, r_ip, &blocked)
+        else {
+            result.fill(0.0);
+            return;
+        };
+        floored = (to, ti);
+        (floored.0.as_slice(), floored.1.as_slice())
+    } else {
+        (r_oop, r_ip)
+    };
+    let z_scale = boundary_z_scale(game, eff_oop, eff_ip, &blocked);
     if z_scale == 0.0 {
         result.fill(0.0);
         return;
     }
-    let pbs = turn_root_pbs(game, node, r_oop, r_ip);
+    let pbs = turn_root_pbs(game, node, eff_oop, eff_ip);
     let out = net.boundary_cfv(&pbs);
     validate_cfv_output(&out, "turn boundary");
     gather_turn_boundary_cfv_into(
@@ -661,11 +753,11 @@ fn ddls_recursive(
 
     // 截斷:river-root 邊界 → NN splice → **不遞迴**(整條 river 下注子樹被截掉)。
     if is_turn_root_boundary(node, cfg) {
-        ddls_turn_root_splice(result, game, node, player, r_oop, r_ip, d, turn_net);
+        ddls_turn_root_splice(result, game, node, player, r_oop, r_ip, d, turn_net, true);
         return;
     }
     if is_river_root_boundary(node, cfg) {
-        ddls_river_root_splice(result, game, node, player, r_oop, r_ip, d, river_net);
+        ddls_river_root_splice(result, game, node, player, r_oop, r_ip, d, river_net, true);
         return;
     }
 
@@ -717,32 +809,45 @@ fn ddls_recursive(
         frame.strat.clear();
         frame.strat.extend(cfreach.iter().map(|&x| x / cf));
         let mut batch_pbs: Vec<f32> = Vec::new();
-        let mut batch_actions: Vec<usize> = Vec::new();
+        let mut batch_actions: Vec<(usize, f32)> = Vec::new();
         let mut turn_batch_pbs: Vec<f32> = Vec::new();
-        let mut turn_batch_actions: Vec<usize> = Vec::new();
+        let mut turn_batch_actions: Vec<(usize, f32)> = Vec::new();
         {
             let cfv = &mut frame.cfv; // 與 frame.strat 為不相交欄位 → 同時借用無衝突。
             let strat: &[f32] = &frame.strat;
             for a in 0..num_actions {
                 let child = children.start + a;
                 if is_turn_root_boundary(&game.node_arena[child], cfg) {
-                    turn_batch_pbs.extend_from_slice(&turn_root_pbs(
-                        game,
-                        &game.node_arena[child],
-                        r_oop,
-                        r_ip,
-                    ));
-                    turn_batch_actions.push(a);
+                    let node_child = &game.node_arena[child];
+                    let blocked = [node_child.turn.expect("turn-root turn")];
+                    if let Some((to, ti)) =
+                        boundary_hero_floored_reach(game, player, r_oop, r_ip, &blocked)
+                    {
+                        let z_scale = boundary_z_scale(game, &to, &ti, &blocked);
+                        if z_scale > 0.0 {
+                            turn_batch_pbs.extend_from_slice(&turn_root_pbs(
+                                game, node_child, &to, &ti,
+                            ));
+                            turn_batch_actions.push((a, z_scale));
+                        }
+                    }
                 } else if is_river_root_boundary(&game.node_arena[child], cfg) {
-                    // 邊界子:收集 PBS,NN 延到批次(此 slot 暫不填,批次後 gather)。
-                    batch_pbs.extend_from_slice(&boundary_pbs_scattered(
-                        game,
-                        &game.node_arena[child],
-                        r_oop,
-                        r_ip,
-                        d,
-                    ));
-                    batch_actions.push(a);
+                    let node_child = &game.node_arena[child];
+                    let blocked = [
+                        node_child.turn.expect("river-root turn"),
+                        node_child.river.expect("river-root river"),
+                    ];
+                    if let Some((to, ti)) =
+                        boundary_hero_floored_reach(game, player, r_oop, r_ip, &blocked)
+                    {
+                        let z_scale = boundary_z_scale(game, &to, &ti, &blocked);
+                        if z_scale > 0.0 {
+                            batch_pbs.extend_from_slice(&boundary_pbs_scattered(
+                                game, node_child, &to, &ti, d,
+                            ));
+                            batch_actions.push((a, z_scale));
+                        }
+                    }
                 } else {
                     // 非邊界子(終端 / 較深):cfreach = ÷cf 後整條 strat(同 oracle);forward reach 原樣傳下
                     // (chance 牌不改 belief;river 阻擋於邊界處理)。
@@ -774,14 +879,9 @@ fn ddls_recursive(
             );
             let outs = river_net.boundary_cfv_batch(&batch_pbs, batch_actions.len());
             validate_cfv_batch(&outs, batch_actions.len(), "river batch");
-            for (i, &a) in batch_actions.iter().enumerate() {
+            for (i, &(a, z_scale)) in batch_actions.iter().enumerate() {
                 let node_child = &game.node_arena[children.start + a];
                 let (lo, hi) = (a * num_hands, (a + 1) * num_hands);
-                let blocked = [
-                    node_child.turn.expect("river-root turn"),
-                    node_child.river.expect("river-root river"),
-                ];
-                let z_scale = boundary_z_scale(game, r_oop, r_ip, &blocked);
                 gather_boundary_cfv_into(
                     &mut frame.cfv[lo..hi],
                     &outs[i],
@@ -805,11 +905,9 @@ fn ddls_recursive(
             );
             let outs = turn_net.boundary_cfv_batch(&turn_batch_pbs, turn_batch_actions.len());
             validate_cfv_batch(&outs, turn_batch_actions.len(), "turn batch");
-            for (i, &a) in turn_batch_actions.iter().enumerate() {
+            for (i, &(a, z_scale)) in turn_batch_actions.iter().enumerate() {
                 let node_child = &game.node_arena[children.start + a];
                 let (lo, hi) = (a * num_hands, (a + 1) * num_hands);
-                let turn = node_child.turn.expect("turn-root turn");
-                let z_scale = boundary_z_scale(game, r_oop, r_ip, &[turn]);
                 gather_turn_boundary_cfv_into(
                     &mut frame.cfv[lo..hi],
                     &outs[i],
@@ -1090,11 +1188,11 @@ fn ddls_avg_cfv_recursive(
     let node = &game.node_arena[node_idx];
 
     if is_turn_root_boundary(node, cfg) {
-        ddls_turn_root_splice(result, game, node, player, r_oop, r_ip, d, turn_net);
+        ddls_turn_root_splice(result, game, node, player, r_oop, r_ip, d, turn_net, false);
         return;
     }
     if is_river_root_boundary(node, cfg) {
-        ddls_river_root_splice(result, game, node, player, r_oop, r_ip, d, river_net);
+        ddls_river_root_splice(result, game, node, player, r_oop, r_ip, d, river_net, false);
         return;
     }
     if node.is_terminal() {
@@ -1699,25 +1797,39 @@ fn lock_turn_decision_nodes(game: &mut SlabGame) {
     }
 }
 
-/// 【⑤ TB-2 權威量測】把 DDLS(NN 邊界)解出的 **turn 平均策略鎖定** → **river 子樹精確重解** →
-/// 全樹 [`compute_exploitability`](SlabGame::compute_exploitability)。回 σ̄_ddls(turn)+ 精確(river) 的
-/// **全樹可剝削度**(籌碼;÷ 起始 pot 得尺度無關 go/no-go,設計書 §6 ≤ 2% pot)。
-///
-/// 對齊使用者「對精確解的可剝削度」裁決(2026-06-17):量到的是 **NN 誤差害 turn 策略偏掉、再被精確
-/// best-response 剝削**的真實損失 —— **非**設計書 M11 的 in-arena 必要非充分量(那種把 NN 值當葉、
-/// solver 本就對其最佳化 → 恆低、抓不到 NN 誤差)。
-///
-/// 步驟:① [`ddls_run_iterations`](截斷開、NN 邊界,`ddls_iters`)→ turn 節點累積 σ̄_ddls;
-/// ② 鎖所有 turn 決策節點([`lock_turn_decision_nodes`]);③ [`SlabGame::reset_for_resolve`]
-/// (保留鎖定手累積、歸零 river);④ [`SlabGame::run_iterations`](`resolve_iters`,精確、turn 凍結);
-/// ⑤ [`SlabGame::finalize`] + `compute_exploitability`。**前提**:非壓縮、無預存鎖(全新 turn 樹)。
-pub fn ddls_tb2_locked_resolve_exploitability(
+/// TB-2 exploitability measurements after locking the trunk and resolving deeper streets.
+#[derive(Debug, Clone, Copy)]
+pub struct Tb2Exploitability {
+    /// True unconstrained full-game exploitability (hero best-responds across locked trunk nodes too).
+    pub unconstrained: f32,
+    /// Diagnostic constrained exploitability with trunk nodes left locked during best-response.
+    pub locked_residual: f32,
+}
+
+fn resolve_and_measure_tb2(game: &mut SlabGame, resolve_iters: u32) -> Tb2Exploitability {
+    game.reset_for_resolve().expect("reset_for_resolve(非壓縮)");
+    game.run_iterations(resolve_iters);
+    game.finalize();
+    let locked_residual = game.compute_exploitability();
+    let saved_locked = std::mem::take(&mut game.locked_nodes);
+    let saved_masks = std::mem::take(&mut game.locked_hand_masks);
+    let unconstrained = game.compute_exploitability();
+    game.locked_nodes = saved_locked;
+    game.locked_hand_masks = saved_masks;
+    Tb2Exploitability {
+        unconstrained,
+        locked_residual,
+    }
+}
+
+/// 【⑤ TB-2 權威量測（明細）】同 [`ddls_tb2_locked_resolve_exploitability`]，但同時回傳無約束全樹可剝削度與鎖定後重解殘差。
+pub fn ddls_tb2_locked_resolve_exploitability_detail(
     game: &mut SlabGame,
     net: &dyn CfvNet,
     cfg: &DdlsConfig,
     ddls_iters: u32,
     resolve_iters: u32,
-) -> f32 {
+) -> Tb2Exploitability {
     ddls_run_iterations(game, net, cfg, ddls_iters);
     lock_turn_decision_nodes(game);
     // 防假 GO:若無 turn 節點被鎖(如 ddls_iters 太小 → turn 累積全 0),reset+重解會退化成純精確解,
@@ -1726,10 +1838,21 @@ pub fn ddls_tb2_locked_resolve_exploitability(
         game.locked_node_count() > 0,
         "TB-2:無 turn 決策節點被鎖定(ddls_iters={ddls_iters} 太小?)→ 退化成純精確重解 = 假 GO"
     );
-    game.reset_for_resolve().expect("reset_for_resolve(非壓縮)");
-    game.run_iterations(resolve_iters);
-    game.finalize();
-    game.compute_exploitability()
+    resolve_and_measure_tb2(game, resolve_iters)
+}
+
+/// 【⑤ TB-2 權威量測】把 DDLS(NN 邊界)解出的 **turn 平均策略鎖定** → **river 子樹精確重解** →
+/// 暫時解除節點鎖定並計算無約束全樹 [`compute_exploitability`](SlabGame::compute_exploitability)。
+/// 回 σ̄_ddls(turn)+ 精確(river) 的**真實全樹可剝削度**(籌碼;÷ 起始 pot 得尺度無關 go/no-go,設計書 §6 ≤ 2% pot)。
+pub fn ddls_tb2_locked_resolve_exploitability(
+    game: &mut SlabGame,
+    net: &dyn CfvNet,
+    cfg: &DdlsConfig,
+    ddls_iters: u32,
+    resolve_iters: u32,
+) -> f32 {
+    ddls_tb2_locked_resolve_exploitability_detail(game, net, cfg, ddls_iters, resolve_iters)
+        .unconstrained
 }
 
 /// Lock all flop decision nodes (`!terminal && !chance && turn.is_none()`) after DDLS iterations.
@@ -1762,14 +1885,14 @@ fn lock_flop_decision_nodes(game: &mut SlabGame) {
     }
 }
 
-/// Flop TB-2: solve flop DDLS (turn-root boundary) -> lock flop decision nodes -> exact turn+river resolve -> exploitability.
-pub fn ddls_tb2_flop_locked_resolve_exploitability(
+/// Flop TB-2 (detail): solve flop DDLS (turn-root boundary) -> lock flop decision nodes -> exact turn+river resolve -> unconstrained & locked-residual exploitability.
+pub fn ddls_tb2_flop_locked_resolve_exploitability_detail(
     game: &mut SlabGame,
     turn_net: &dyn CfvNet,
     cfg: &DdlsConfig,
     ddls_iters: u32,
     resolve_iters: u32,
-) -> f32 {
+) -> Tb2Exploitability {
     assert!(
         cfg.truncate_at_turn && !cfg.truncate_at_river,
         "ddls_tb2_flop_locked_resolve_exploitability requires truncate_at_turn=true && truncate_at_river=false"
@@ -1786,10 +1909,108 @@ pub fn ddls_tb2_flop_locked_resolve_exploitability(
         game.locked_node_count() > 0,
         "Flop TB-2: 無 flop 決策節點被鎖定(ddls_iters={ddls_iters} 太小?)"
     );
-    game.reset_for_resolve().expect("reset_for_resolve(非壓縮)");
-    game.run_iterations(resolve_iters);
-    game.finalize();
-    game.compute_exploitability()
+    resolve_and_measure_tb2(game, resolve_iters)
+}
+
+/// Flop TB-2: solve flop DDLS (turn-root boundary) -> lock flop decision nodes -> exact turn+river resolve -> unconstrained exploitability.
+pub fn ddls_tb2_flop_locked_resolve_exploitability(
+    game: &mut SlabGame,
+    turn_net: &dyn CfvNet,
+    cfg: &DdlsConfig,
+    ddls_iters: u32,
+    resolve_iters: u32,
+) -> f32 {
+    ddls_tb2_flop_locked_resolve_exploitability_detail(
+        game,
+        turn_net,
+        cfg,
+        ddls_iters,
+        resolve_iters,
+    )
+    .unconstrained
+}
+
+fn snapshot_and_splice_flop_strategies(
+    dst: &mut SlabGame,
+    dst_idx: usize,
+    src: &SlabGame,
+    src_idx: usize,
+    saved: &mut Vec<(usize, Vec<f32>)>,
+) {
+    let dst_node = &dst.node_arena[dst_idx];
+    let src_node = &src.node_arena[src_idx];
+    assert_eq!(dst_node.is_terminal(), src_node.is_terminal(), "flop node terminal mismatch");
+    assert_eq!(dst_node.is_chance(), src_node.is_chance(), "flop node chance mismatch");
+    assert_eq!(dst_node.turn.is_some(), src_node.turn.is_some(), "flop node turn boundary mismatch");
+    if dst_node.is_terminal() || dst_node.turn.is_some() {
+        return;
+    }
+    let num_actions = dst_node.num_actions;
+    assert_eq!(num_actions, src_node.num_actions, "flop node num_actions mismatch");
+    let dst_children = dst_node.children.clone();
+    let src_children = src_node.children.clone();
+    assert_eq!(dst_children.len(), src_children.len(), "flop node children len mismatch");
+
+    if !dst_node.is_chance() {
+        let orig = dst_node.strategy().to_vec();
+        let mut norm = Vec::new();
+        avg_strategy_local_into(&mut norm, src_node, num_actions);
+        assert_eq!(orig.len(), norm.len(), "flop node strategy len mismatch");
+        saved.push((dst_idx, orig));
+        dst.node_arena[dst_idx].strategy.as_mut_slice().copy_from_slice(&norm);
+    }
+
+    for (dc, sc) in dst_children.zip(src_children) {
+        snapshot_and_splice_flop_strategies(dst, dc, src, sc, saved);
+    }
+}
+
+/// Flop TB-2 (exact continuation): solve turn-truncated flop DDLS -> temporarily splice flop strategies
+/// into an already-solved exact full game -> compute unconstrained exploitability -> restore original flop strategies.
+pub fn ddls_tb2_flop_exact_continuation_exploitability(
+    exact: &mut SlabGame,
+    turn_net: &dyn CfvNet,
+    cfg: &DdlsConfig,
+    ddls_iters: u32,
+) -> (f32, Vec<f32>, usize) {
+    assert!(!exact.compression_enabled, "Flop exact-continuation TB-2 requires uncompressed arena");
+    assert!(!exact.turn_subtrees_truncated(), "exact must be a full flop game");
+    assert_eq!(exact.locked_node_count(), 0, "exact must have no locked nodes");
+    assert!(
+        cfg.truncate_at_turn && !cfg.truncate_at_river,
+        "ddls_tb2_flop_exact_continuation_exploitability requires truncate_at_turn=true && truncate_at_river=false"
+    );
+    struct UnreachableRiverNet;
+    impl CfvNet for UnreachableRiverNet {
+        fn boundary_cfv(&self, _pbs: &[f32]) -> CfvOutput {
+            unreachable!("river boundary must not be queried when truncate_at_river=false")
+        }
+    }
+
+    let mut ddls = SlabGame::new_ddls_flop_truncated(
+        exact.card_config.clone(),
+        ActionTree::new(exact.tree_config.clone()).unwrap(),
+    )
+    .expect("build turn-truncated flop DDLS arena");
+    if ddls.initial_weights != exact.initial_weights {
+        ddls.set_initial_weights(exact.initial_weights.clone())
+            .expect("sync initial_weights to truncated DDLS arena");
+    }
+    ddls_run_iterations_flop(&mut ddls, turn_net, &UnreachableRiverNet, cfg, ddls_iters);
+    let s_ddls = ddls.root_average_strategy();
+
+    let mut saved = Vec::new();
+    snapshot_and_splice_flop_strategies(exact, exact.root_index, &ddls, ddls.root_index, &mut saved);
+    let flop_nodes = saved.len();
+    assert!(flop_nodes > 0, "Flop TB-2: no flop decision nodes spliced");
+
+    let expl = exact.compute_exploitability();
+
+    for (idx, orig) in saved {
+        exact.node_arena[idx].strategy.as_mut_slice().copy_from_slice(&orig);
+    }
+
+    (expl, s_ddls, flop_nodes)
 }
 
 #[cfg(test)]
@@ -2742,6 +2963,7 @@ mod tests {
                     short: true,
                     calls: calls.clone(),
                 },
+                false,
             )
         }));
         assert_eq!(calls.load(Ordering::Relaxed), 1);
@@ -2777,6 +2999,7 @@ mod tests {
                     short: false,
                     calls: calls.clone(),
                 },
+                false,
             )
         }));
         assert_eq!(calls.load(Ordering::Relaxed), 1);
@@ -3236,9 +3459,10 @@ mod tests {
         exact.finalize();
         let expl_exact = exact.compute_exploitability();
 
-        // DDLS(NN 邊界)→ 鎖 turn → 精確重解 river → 全樹可剝削度。
+        // DDLS(NN 邊界)→ 鎖 turn → 精確重解 river → 無約束全樹可剝削度。
         let mut g = tiny_turn_game();
-        let expl_ddls = ddls_tb2_locked_resolve_exploitability(&mut g, &net, &cfg, 300, 1000);
+        let tb2 = ddls_tb2_locked_resolve_exploitability_detail(&mut g, &net, &cfg, 300, 1000);
+        let expl_ddls = tb2.unconstrained;
 
         // 防假 GO:鎖定須生效(否則退化成精確重解)+ 量 σ̄_ddls vs σ̄_exact 差異。
         // L1≈0 = 可疑(鎖失敗 / NN 完美再現精確解);L1>0 + expl 低 = 真結果(NN 導引 turn 仍近最優)。
@@ -3256,11 +3480,13 @@ mod tests {
             / s_ddls.len().max(1) as f32;
 
         let pct_ddls = 100.0 * expl_ddls / pot;
+        let pct_locked = 100.0 * tb2.locked_residual / pot;
         let pct_exact = 100.0 * expl_exact / pot;
         let pct_gap = 100.0 * (expl_ddls - expl_exact) / pot;
         eprintln!(
             "[TB-2] pot={pot} expl_exact={expl_exact:.4}({pct_exact:.3}%) \
-             expl_ddls={expl_ddls:.4}({pct_ddls:.3}%) NN-gap={pct_gap:.3}%"
+             expl_ddls={expl_ddls:.4}({pct_ddls:.3}%) locked_res={:.4}({pct_locked:.3}%) NN-gap={pct_gap:.3}%",
+            tb2.locked_residual
         );
         eprintln!(
             "[TB-2] locked_turn_nodes={locked} root-strat-L1(σ̄_ddls vs σ̄_exact)={root_l1:.5} \
@@ -4734,69 +4960,434 @@ mod tests {
             }
         }
 
-        let make_small_flop = || {
-            let bet = BetSizeOptions::try_from(("75%", "")).unwrap();
-            let tc = TreeConfig {
-                initial_state: BoardState::Flop,
-                starting_pot: 60,
-                effective_stack: 200,
-                rake_rate: 0.0,
-                rake_cap: 0.0,
-                flop_bet_sizes: [bet.clone(), bet.clone()],
-                turn_bet_sizes: [bet.clone(), bet.clone()],
-                river_bet_sizes: [bet.clone(), bet],
-                turn_donk_sizes: None,
-                river_donk_sizes: None,
-                add_allin_threshold: 0.0,
-                force_allin_threshold: 0.0,
-                merging_threshold: 0.1,
-            };
-            SlabGame::new(
-                CardConfig {
-                    range: [
-                        "QQ,99".parse().unwrap(),
-                        "JJ,TT".parse().unwrap(),
-                    ],
-                    flop: [
-                        Card::new(Rank::Queen, Suit::Hearts),
-                        Card::new(Rank::Eight, Suit::Diamonds),
-                        Card::new(Rank::Three, Suit::Clubs),
-                    ],
-                    turn: None,
-                    river: None,
-                },
-                ActionTree::new(tc).unwrap(),
-            )
-            .unwrap()
-        };
-
-        let mut exact = make_small_flop();
+        let mut exact = small_flop_diag_game();
         let pot = exact.tree_config.starting_pot as f32;
-        exact.run_iterations(400);
+        exact.run_iterations(500);
         exact.finalize();
         let expl_exact = exact.compute_exploitability();
+        let s_exact = exact.root_average_strategy();
 
-        let mut ddls = make_small_flop();
         let oracle_net = ExactTurnOracleNet {
-            template_tree: ddls.tree_config.clone(),
-            iters: 80,
+            template_tree: exact.tree_config.clone(),
+            iters: 127,
         };
         let cfg = DdlsConfig {
             truncate_at_turn: true,
             truncate_at_river: false,
         };
-        let expl_ddls =
-            ddls_tb2_flop_locked_resolve_exploitability(&mut ddls, &oracle_net, &cfg, 40, 300);
+        let (expl_ddls, s_ddls, flop_nodes) =
+            ddls_tb2_flop_exact_continuation_exploitability(&mut exact, &oracle_net, &cfg, 127);
+        let root_l1: f32 = s_ddls
+            .iter()
+            .zip(&s_exact)
+            .map(|(a, b)| (a - b).abs())
+            .sum::<f32>()
+            / s_ddls.len().max(1) as f32;
         let pct_exact = 100.0 * expl_exact / pot;
         let pct_ddls = 100.0 * expl_ddls / pot;
         eprintln!(
-            "[TB-2 FLOP ExactTurnOracle] pot={pot} expl_exact={expl_exact:.4}({pct_exact:.3}%) expl_ddls={expl_ddls:.4}({pct_ddls:.3}%) locked={}",
-            ddls.locked_node_count()
+            "[TB-2 FLOP ExactTurnOracle] pot={pot} expl_exact={expl_exact:.4}({pct_exact:.3}%) expl_ddls={expl_ddls:.4}({pct_ddls:.3}%) root_l1={root_l1:.5} flop_nodes={flop_nodes}"
         );
-        assert!(ddls.locked_node_count() > 0);
+        assert!(flop_nodes > 0);
         assert!(
-            pct_ddls <= 1.0,
-            "ExactTurnOracle Flop TB-2 exploitability {pct_ddls:.3}% > 1.0% pot (Z_sub/Z_root scaling bug?)"
+            pct_ddls <= 2.0,
+            "ExactTurnOracle Flop TB-2 unconstrained exploitability {pct_ddls:.3}% > 2.0% pot (root_l1={root_l1:.5})"
+        );
+
+        // Negative control: ZeroNet (all-zero boundary CFV) must have high unconstrained exploitability (>5% pot)
+        // and be >= 3x more exploitable than ExactTurnOracleNet.
+        let (expl_zero, _s_zero, _) =
+            ddls_tb2_flop_exact_continuation_exploitability(&mut exact, &ZeroNet, &cfg, 127);
+        let pct_zero = 100.0 * expl_zero / pot;
+        eprintln!(
+            "[TB-2 FLOP ZeroNet NegCtrl] pot={pot} unconstrained={expl_zero:.4}({pct_zero:.3}%)"
+        );
+        assert!(
+            pct_zero > 5.0,
+            "ZeroNet Flop negative control unconstrained exploitability {pct_zero:.3}% must exceed 5.0% pot"
+        );
+        assert!(
+            expl_zero >= expl_ddls * 3.0,
+            "ZeroNet ({expl_zero:.4}) must be >= 3x more exploitable than ExactTurnOracle ({expl_ddls:.4})"
+        );
+    }
+
+    fn small_flop_diag_game() -> SlabGame {
+        let bet = BetSizeOptions::try_from(("50%", "")).unwrap();
+        let tc = TreeConfig {
+            initial_state: BoardState::Flop,
+            starting_pot: 100,
+            effective_stack: 200,
+            rake_rate: 0.0,
+            rake_cap: 0.0,
+            flop_bet_sizes: [bet.clone(), bet.clone()],
+            turn_bet_sizes: [bet.clone(), bet.clone()],
+            river_bet_sizes: [bet.clone(), bet],
+            turn_donk_sizes: None,
+            river_donk_sizes: None,
+            add_allin_threshold: 0.0,
+            force_allin_threshold: 0.0,
+            merging_threshold: 0.1,
+        };
+        SlabGame::new(
+            CardConfig {
+                range: [
+                    "AsAd,QdQc,9s9d".parse().unwrap(),
+                    "KsKd,QsQc,JsJd".parse().unwrap(),
+                ],
+                flop: [
+                    Card::new(Rank::Queen, Suit::Hearts),
+                    Card::new(Rank::Eight, Suit::Diamonds),
+                    Card::new(Rank::Three, Suit::Clubs),
+                ],
+                turn: None,
+                river: None,
+            },
+            ActionTree::new(tc).unwrap(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn tb2_flop_turn_boundary_splice_matches_direct_turn_subgame() {
+        use rayon::prelude::*;
+
+        struct BoundaryOracleNet {
+            template_tree: TreeConfig,
+            iters: u32,
+        }
+        impl BoundaryOracleNet {
+            fn solve_pbs(&self, pbs: &[f32]) -> CfvOutput {
+                assert_eq!(pbs.len(), PBS_INPUT_DIM);
+                let mut flop = [Card::from_index(0).unwrap(); 3];
+                for slot in 0..3 {
+                    let base = 2652 + slot * 52;
+                    let idx = (0..52).find(|&c| pbs[base + c] > 0.5).unwrap();
+                    flop[slot] = Card::from_index(idx as u8).unwrap();
+                }
+                let turn_idx = (0..52).find(|&c| pbs[2652 + 3 * 52 + c] > 0.5).unwrap();
+                let turn = Card::from_index(turn_idx as u8).unwrap();
+                let spr = pbs[2918].max(0.0);
+                let pot_i = 10_000i32;
+                let stack_i = ((pot_i as f64) * (spr as f64)).round().max(1.0) as i32;
+                let mut range = [Range::default(), Range::default()];
+                let (mut any0, mut any1) = (false, false);
+                for k in 0..NUM_COMBOS {
+                    let hc = Range::index_to_hole(k);
+                    if pbs[k] > 0.0 {
+                        range[0].set(hc, pbs[k]);
+                        any0 = true;
+                    }
+                    if pbs[NUM_COMBOS + k] > 0.0 {
+                        range[1].set(hc, pbs[NUM_COMBOS + k]);
+                        any1 = true;
+                    }
+                }
+                if !any0 || !any1 {
+                    return CfvOutput {
+                        cfv_oop: vec![0.0; NUM_COMBOS],
+                        cfv_ip: vec![0.0; NUM_COMBOS],
+                    };
+                }
+                let mut tcfg = self.template_tree.clone();
+                tcfg.initial_state = BoardState::Turn;
+                tcfg.starting_pot = pot_i;
+                tcfg.effective_stack = stack_i;
+                let cc = CardConfig {
+                    range,
+                    flop,
+                    turn: Some(turn),
+                    river: None,
+                };
+                let mut subgame = SlabGame::new(cc, ActionTree::new(tcfg).unwrap()).unwrap();
+                subgame.solve(self.iters, 0.0);
+                let pot_f = pot_i as f32;
+                let mut cfv_oop = vec![0.0f32; NUM_COMBOS];
+                let mut cfv_ip = vec![0.0f32; NUM_COMBOS];
+                for (val, &(a, b)) in subgame
+                    .expected_value_per_hand(0)
+                    .into_iter()
+                    .zip(subgame.private_cards[0].iter())
+                {
+                    cfv_oop[combo_index(HoleCards::new(a, b).unwrap())] = val / pot_f;
+                }
+                for (val, &(a, b)) in subgame
+                    .expected_value_per_hand(1)
+                    .into_iter()
+                    .zip(subgame.private_cards[1].iter())
+                {
+                    cfv_ip[combo_index(HoleCards::new(a, b).unwrap())] = val / pot_f;
+                }
+                CfvOutput { cfv_oop, cfv_ip }
+            }
+        }
+        impl CfvNet for BoundaryOracleNet {
+            fn boundary_cfv(&self, pbs: &[f32]) -> CfvOutput {
+                self.solve_pbs(pbs)
+            }
+            fn boundary_cfv_batch(&self, pbs: &[f32], n: usize) -> Vec<CfvOutput> {
+                (0..n)
+                    .into_par_iter()
+                    .map(|i| self.solve_pbs(&pbs[i * PBS_INPUT_DIM..(i + 1) * PBS_INPUT_DIM]))
+                    .collect()
+            }
+        }
+
+        let exact0 = small_flop_diag_game();
+        let oracle_net = BoundaryOracleNet {
+            template_tree: exact0.tree_config.clone(),
+            iters: 127,
+        };
+        let r_oop = vec![1.0f32; exact0.private_cards[0].len()];
+        let r_ip = vec![1.0f32; exact0.private_cards[1].len()];
+        let ah = Card::new(Rank::Ace, Suit::Hearts);
+        let d0 = exact0.eval_data();
+        let mut checked = 0usize;
+        for node in &exact0.node_arena {
+            if node.turn == Some(ah)
+                && node.river.is_none()
+                && matches!(node.prev_action, Action::Chance(_))
+            {
+                let z_scale = boundary_z_scale(&exact0, &r_oop, &r_ip, &[ah]);
+                let mut splice_oop = vec![0.0f32; exact0.private_cards[0].len()];
+                let mut splice_ip = vec![0.0f32; exact0.private_cards[1].len()];
+                ddls_turn_root_splice(
+                    &mut splice_oop,
+                    &exact0,
+                    node,
+                    0,
+                    &r_oop,
+                    &r_ip,
+                    &d0,
+                    &oracle_net,
+                    true,
+                );
+                ddls_turn_root_splice(
+                    &mut splice_ip,
+                    &exact0,
+                    node,
+                    1,
+                    &r_oop,
+                    &r_ip,
+                    &d0,
+                    &oracle_net,
+                    true,
+                );
+                for v in &mut splice_oop {
+                    *v /= 45.0;
+                }
+                for v in &mut splice_ip {
+                    *v /= 45.0;
+                }
+
+                let mut tcfg = exact0.tree_config.clone();
+                tcfg.initial_state = BoardState::Turn;
+                tcfg.starting_pot = exact0.tree_config.starting_pot + 2 * node.amount;
+                tcfg.effective_stack = exact0.tree_config.effective_stack - node.amount;
+                let mut sub = SlabGame::new(
+                    CardConfig {
+                        range: exact0.card_config.range.clone(),
+                        flop: exact0.card_config.flop,
+                        turn: Some(ah),
+                        river: None,
+                    },
+                    ActionTree::new(tcfg).unwrap(),
+                )
+                .unwrap();
+                sub.solve(127, 0.0);
+                let direct_oop: Vec<f32> = sub
+                    .expected_value_per_hand(0)
+                    .into_iter()
+                    .map(|v| v * z_scale / 45.0)
+                    .collect();
+                let direct_ip: Vec<f32> = sub
+                    .expected_value_per_hand(1)
+                    .into_iter()
+                    .map(|v| v * z_scale / 45.0)
+                    .collect();
+
+                for (s, d) in splice_oop.iter().zip(&direct_oop) {
+                    assert!(
+                        (s - d).abs() <= 1e-3,
+                        "amt={} OOP splice {s} vs direct {d}",
+                        node.amount
+                    );
+                }
+                for (s, d) in splice_ip.iter().zip(&direct_ip) {
+                    assert!(
+                        (s - d).abs() <= 1e-3,
+                        "amt={} IP splice {s} vs direct {d}",
+                        node.amount
+                    );
+                }
+                checked += 1;
+            }
+        }
+        assert!(checked >= 2, "expected at least Check->Check and Bet->Call turn boundaries");
+    }
+
+    #[test]
+    fn tb2_turn_exact_river_oracle_and_zeronet_control() {
+        use rayon::prelude::*;
+
+        struct ExactRiverOracleNet {
+            template_tree: TreeConfig,
+            iters: u32,
+        }
+
+        impl ExactRiverOracleNet {
+            fn solve_pbs(&self, pbs: &[f32]) -> CfvOutput {
+                assert_eq!(pbs.len(), PBS_INPUT_DIM);
+                let mut flop = [Card::from_index(0).unwrap(); 3];
+                for slot in 0..3 {
+                    let base = 2652 + slot * 52;
+                    let idx = (0..52)
+                        .find(|&c| pbs[base + c] > 0.5)
+                        .expect("flop board card");
+                    flop[slot] = Card::from_index(idx as u8).unwrap();
+                }
+                let turn_idx = (0..52)
+                    .find(|&c| pbs[2652 + 3 * 52 + c] > 0.5)
+                    .expect("turn board card");
+                let river_idx = (0..52)
+                    .find(|&c| pbs[2652 + 4 * 52 + c] > 0.5)
+                    .expect("river board card");
+                let turn = Card::from_index(turn_idx as u8).unwrap();
+                let river = Card::from_index(river_idx as u8).unwrap();
+
+                let spr = pbs[2918].max(0.0);
+                let pot_i = 10_000i32;
+                let stack_i = ((pot_i as f64) * (spr as f64)).round().max(1.0) as i32;
+
+                let mut range = [Range::default(), Range::default()];
+                let (mut any0, mut any1) = (false, false);
+                for k in 0..NUM_COMBOS {
+                    let hc = Range::index_to_hole(k);
+                    let w0 = pbs[k];
+                    let w1 = pbs[NUM_COMBOS + k];
+                    if w0 > 0.0 {
+                        range[0].set(hc, w0);
+                        any0 = true;
+                    }
+                    if w1 > 0.0 {
+                        range[1].set(hc, w1);
+                        any1 = true;
+                    }
+                }
+                if !any0 || !any1 {
+                    return CfvOutput {
+                        cfv_oop: vec![0.0; NUM_COMBOS],
+                        cfv_ip: vec![0.0; NUM_COMBOS],
+                    };
+                }
+
+                let mut tcfg = self.template_tree.clone();
+                tcfg.initial_state = BoardState::River;
+                tcfg.starting_pot = pot_i;
+                tcfg.effective_stack = stack_i;
+                let cc = CardConfig {
+                    range,
+                    flop,
+                    turn: Some(turn),
+                    river: Some(river),
+                };
+                let Ok(mut subgame) = SlabGame::new(cc, ActionTree::new(tcfg).unwrap()) else {
+                    return CfvOutput {
+                        cfv_oop: vec![0.0; NUM_COMBOS],
+                        cfv_ip: vec![0.0; NUM_COMBOS],
+                    };
+                };
+                subgame.solve(self.iters, 0.0);
+                let pot_f = pot_i as f32;
+                let mut cfv_oop = vec![0.0f32; NUM_COMBOS];
+                let mut cfv_ip = vec![0.0f32; NUM_COMBOS];
+                for (val, &(a, b)) in subgame
+                    .expected_value_per_hand(0)
+                    .into_iter()
+                    .zip(subgame.private_cards[0].iter())
+                {
+                    cfv_oop[combo_index(HoleCards::new(a, b).unwrap())] = val / pot_f;
+                }
+                for (val, &(a, b)) in subgame
+                    .expected_value_per_hand(1)
+                    .into_iter()
+                    .zip(subgame.private_cards[1].iter())
+                {
+                    cfv_ip[combo_index(HoleCards::new(a, b).unwrap())] = val / pot_f;
+                }
+                CfvOutput { cfv_oop, cfv_ip }
+            }
+        }
+
+        impl CfvNet for ExactRiverOracleNet {
+            fn boundary_cfv(&self, pbs: &[f32]) -> CfvOutput {
+                self.solve_pbs(pbs)
+            }
+
+            fn boundary_cfv_batch(&self, pbs: &[f32], n: usize) -> Vec<CfvOutput> {
+                (0..n)
+                    .into_par_iter()
+                    .map(|i| self.solve_pbs(&pbs[i * PBS_INPUT_DIM..(i + 1) * PBS_INPUT_DIM]))
+                    .collect()
+            }
+        }
+
+        let cfg = DdlsConfig {
+            truncate_at_turn: false,
+            truncate_at_river: true,
+        };
+        let mut exact_255 = tiny_turn_game();
+        let pot = exact_255.tree_config.starting_pot as f32;
+        exact_255.run_iterations(255);
+        exact_255.finalize();
+        let s_exact_255 = exact_255.root_average_strategy();
+
+        let oracle_net = ExactRiverOracleNet {
+            template_tree: exact_255.tree_config.clone(),
+            iters: 127,
+        };
+        let mut g_oracle = tiny_turn_game();
+        let oracle_res =
+            ddls_tb2_locked_resolve_exploitability_detail(&mut g_oracle, &oracle_net, &cfg, 255, 255);
+        let pct_oracle = 100.0 * oracle_res.unconstrained / pot;
+        let s_ddls = g_oracle.root_average_strategy();
+        let root_l1: f32 = s_ddls
+            .iter()
+            .zip(&s_exact_255)
+            .map(|(a, b)| (a - b).abs())
+            .sum::<f32>()
+            / s_ddls.len().max(1) as f32;
+        eprintln!(
+            "[TB-2 TURN ExactRiverOracle] pot={pot} unconstrained={:.4}({pct_oracle:.3}%) locked_res={:.4}({:.3}%) root_l1={root_l1:.5}",
+            oracle_res.unconstrained,
+            oracle_res.locked_residual,
+            100.0 * oracle_res.locked_residual / pot,
+        );
+        assert!(
+            pct_oracle <= 0.5,
+            "ExactRiverOracle Turn TB-2 unconstrained exploitability {pct_oracle:.3}% > 0.5% pot"
+        );
+
+        let mut g_zero = tiny_turn_game();
+        let zero_res =
+            ddls_tb2_locked_resolve_exploitability_detail(&mut g_zero, &ZeroNet, &cfg, 100, 300);
+        let pct_zero = 100.0 * zero_res.unconstrained / pot;
+        eprintln!(
+            "[TB-2 TURN ZeroNet NegCtrl] pot={pot} unconstrained={:.4}({pct_zero:.3}%) locked_res={:.4}({:.3}%)",
+            zero_res.unconstrained,
+            zero_res.locked_residual,
+            100.0 * zero_res.locked_residual / pot,
+        );
+        assert!(g_zero.locked_node_count() > 0);
+        assert!(
+            zero_res.unconstrained > zero_res.locked_residual,
+            "unconstrained ({:.4}) must exceed locked_residual ({:.4})",
+            zero_res.unconstrained,
+            zero_res.locked_residual
+        );
+        assert!(
+            pct_zero > 2.0,
+            "ZeroNet Turn negative control {pct_zero:.3}% must exceed 2.0% pot"
         );
     }
 
@@ -4842,71 +5433,55 @@ mod tests {
             .unwrap()
         };
 
-        let spots: Vec<(&str, SlabGame, SlabGame)> = vec![
-            ("e3_flop_75", tb3_e3_flop_game(), tb3_e3_flop_game()),
+        let spot_builders: Vec<(&str, Box<dyn Fn() -> SlabGame>)> = vec![
+            ("e3_flop_75", Box::new(tb3_e3_flop_game)),
             (
                 "flop_matched_spr3",
-                make_matched_flop(
-                    "QQ+,AQs+,KQs,AKo",
-                    "JJ+,AJs+,KQs,AQo",
-                    [
-                        Card::new(Rank::Ace, Suit::Spades),
-                        Card::new(Rank::King, Suit::Diamonds),
-                        Card::new(Rank::Seven, Suit::Clubs),
-                    ],
-                    300,
-                ),
-                make_matched_flop(
-                    "QQ+,AQs+,KQs,AKo",
-                    "JJ+,AJs+,KQs,AQo",
-                    [
-                        Card::new(Rank::Ace, Suit::Spades),
-                        Card::new(Rank::King, Suit::Diamonds),
-                        Card::new(Rank::Seven, Suit::Clubs),
-                    ],
-                    300,
-                ),
+                Box::new(move || {
+                    make_matched_flop(
+                        "QQ+,AQs+,KQs,AKo",
+                        "JJ+,AJs+,KQs,AQo",
+                        [
+                            Card::new(Rank::Ace, Suit::Spades),
+                            Card::new(Rank::King, Suit::Diamonds),
+                            Card::new(Rank::Seven, Suit::Clubs),
+                        ],
+                        300,
+                    )
+                }),
             ),
             (
                 "flop_matched_spr9",
-                make_matched_flop(
-                    "JJ+,AQs+,KQs,AKo",
-                    "TT+,AJs+,KQs,AQo+",
-                    [
-                        Card::new(Rank::Ten, Suit::Spades),
-                        Card::new(Rank::Eight, Suit::Spades),
-                        Card::new(Rank::Three, Suit::Clubs),
-                    ],
-                    900,
-                ),
-                make_matched_flop(
-                    "JJ+,AQs+,KQs,AKo",
-                    "TT+,AJs+,KQs,AQo+",
-                    [
-                        Card::new(Rank::Ten, Suit::Spades),
-                        Card::new(Rank::Eight, Suit::Spades),
-                        Card::new(Rank::Three, Suit::Clubs),
-                    ],
-                    900,
-                ),
+                Box::new(move || {
+                    make_matched_flop(
+                        "JJ+,AQs+,KQs,AKo",
+                        "TT+,AJs+,KQs,AQo+",
+                        [
+                            Card::new(Rank::Ten, Suit::Spades),
+                            Card::new(Rank::Eight, Suit::Spades),
+                            Card::new(Rank::Three, Suit::Clubs),
+                        ],
+                        900,
+                    )
+                }),
             ),
         ];
 
         eprintln!("[TB-2 FLOP] Turn-Net={path}");
-        for (label, mut exact, mut ddls) in spots {
+        for (label, build_game) in spot_builders {
+            let mut exact = build_game();
             let pot = exact.tree_config.starting_pot as f32;
             let spr = exact.tree_config.effective_stack as f32 / pot;
             let nodes = exact.node_arena.len();
             exact.run_iterations(600);
             exact.finalize();
             let expl_exact = exact.compute_exploitability();
+            let s_exact = exact.root_average_strategy();
 
-            let expl_ddls =
-                ddls_tb2_flop_locked_resolve_exploitability(&mut ddls, &net, &cfg, 150, 500);
-            let locked = ddls.locked_node_count();
-            assert!(locked > 0 && expl_ddls.is_finite() && expl_ddls >= 0.0);
+            let (expl_ddls, s_ddls, flop_nodes) =
+                ddls_tb2_flop_exact_continuation_exploitability(&mut exact, &net, &cfg, 150);
+            assert!(flop_nodes > 0 && expl_ddls.is_finite() && expl_ddls >= 0.0);
 
-            let (s_ddls, s_exact) = (ddls.root_average_strategy(), exact.root_average_strategy());
             let root_l1: f32 = s_ddls
                 .iter()
                 .zip(&s_exact)
@@ -4919,8 +5494,212 @@ mod tests {
             let pct_gap = 100.0 * (expl_ddls - expl_exact) / pot;
             let verdict = if pct_ddls <= 2.0 { "GO" } else { "NO-GO" };
             eprintln!(
-                "[TB-2 FLOP] spot={label} nodes={nodes} pot={pot} spr={spr:.2} expl_exact={expl_exact:.4}({pct_exact:.3}%) expl_ddls={expl_ddls:.4}({pct_ddls:.3}%) NN-gap={pct_gap:.3}% locked={locked} root_l1={root_l1:.5} verdict={verdict}"
+                "[TB-2 FLOP] spot={label} nodes={nodes} pot={pot} spr={spr:.2} expl_exact={expl_exact:.4}({pct_exact:.3}%) expl_ddls={expl_ddls:.4}({pct_ddls:.3}%) NN-gap={pct_gap:.3}% flop_nodes={flop_nodes} root_l1={root_l1:.5} verdict={verdict}"
             );
+        }
+    }
+
+    #[cfg(feature = "inference")]
+    #[test]
+    #[ignore = "Wide real preflop chart range Flop TB-2 stress test (--ignored --nocapture)"]
+    fn tb2_flop_wide_preflop_onnx_stress() {
+        use std::time::Instant;
+
+        let exact_iters: u32 = std::env::var("SLAB_TB2_EXACT_ITERS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(255);
+        let ddls_iters: u32 = std::env::var("SLAB_TB2_DDLS_ITERS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(150);
+        let wide_filter = std::env::var("SLAB_TB2_WIDE_FILTER").unwrap_or_default();
+
+        let default_models = [
+            (
+                "new_100k".to_owned(),
+                "C:/pokersolver/pokersolver/solver-lab/data/cfvnet_turn_gpu_v2_100k.onnx"
+                    .to_owned(),
+            ),
+            (
+                "legacy_1m".to_owned(),
+                "C:/pokersolver/pokersolver/solver-lab/data/cfvnet_turn.onnx".to_owned(),
+            ),
+        ];
+        let model_specs: Vec<(String, String)> = match std::env::var("SLAB_TURN_CFVNET_ONNX_LIST") {
+            Ok(raw) if !raw.trim().is_empty() => raw
+                .split(';')
+                .filter_map(|item| {
+                    let item = item.trim();
+                    if item.is_empty() {
+                        return None;
+                    }
+                    let (name, path) = item.split_once('=')?;
+                    Some((name.trim().to_owned(), path.trim().to_owned()))
+                })
+                .collect(),
+            _ => default_models.to_vec(),
+        };
+        let loaded_nets: Vec<(String, slab_nn::OnnxCfvNet)> = model_specs
+            .iter()
+            .map(|(name, path)| {
+                let net = slab_nn::OnnxCfvNet::from_file(path)
+                    .unwrap_or_else(|e| panic!("載入 {name} ({path}) 失敗: {e}"));
+                (name.clone(), net)
+            })
+            .collect();
+
+        let cfg = DdlsConfig {
+            truncate_at_turn: true,
+            truncate_at_river: false,
+        };
+
+        struct WideSpotSpec {
+            label: &'static str,
+            oop: &'static str,
+            ip: &'static str,
+            flop: [Card; 3],
+            stack: i32,
+        }
+
+        let specs = [
+            WideSpotSpec {
+                label: "3bp_co_vs_btn_dry",
+                oop: "AQs,AJs,ATs,A9s,A5s,KQs,KJs,KTs,K9s,AQo,KQo,QJs,QTs,Q9s,AJo,JTs,J9s,T9s,T8s,99,98s,88,87s,77,76s,66,65s,55,44",
+                ip: "AA,AKs,AQs,AJs,A8s,A7s,A6s,A3s,A2s,AKo,KK,K8s,AQo,QQ,Q8s,QJo,J8s,KTo,A9o,86s,75s,65s,64s,54s,43s",
+                flop: [
+                    Card::new(Rank::King, Suit::Spades),
+                    Card::new(Rank::Eight, Suit::Diamonds),
+                    Card::new(Rank::Three, Suit::Clubs),
+                ],
+                stack: 350,
+            },
+            WideSpotSpec {
+                label: "3bp_bb_vs_btn_wet",
+                oop: "AA,AKs,AQs,AJs,ATs,AKo,KK,KQs,KJs,KTs,AQo,KQo,QQ,QJs,QTs,AJo,JJ,JTs,TT,99,76s,75s,74s,73s,Q6o,65s,64s,63s,K5o,Q5o,75o,65o,54s,53s,52s,K4o,43s,42s,A3o,K3o,32s,A2o,K2o",
+                ip: "ATs,A9s,A8s,A7s,A6s,A5s,A4s,A3s,A2s,KQs,KJs,KTs,K9s,K8s,K7s,KQo,QJs,QTs,Q9s,Q8s,AJo,KJo,QJo,JTs,J9s,J8s,ATo,KTo,T9s,T8s,T7s,A9o,98s,97s,88,87s,77,76s,66,65s,55,44,33,22",
+                flop: [
+                    Card::new(Rank::Jack, Suit::Hearts),
+                    Card::new(Rank::Nine, Suit::Hearts),
+                    Card::new(Rank::Six, Suit::Clubs),
+                ],
+                stack: 350,
+            },
+            WideSpotSpec {
+                label: "srp_bb_vs_utg_spr9",
+                oop: "AJs,ATs,A9s,A8s,A7s,A6s,A5s,A4s,A3s,A2s,AKo,KQs,KJs,KTs,K9s,K8s,K7s,K6s,K5s,AQo,KQo,QJs,QTs,Q9s,Q8s,Q7s,AJo,KJo,QJo,JJ,JTs,J9s,J8s,J7s,ATo,KTo,QTo,JTo,TT,T9s,T8s,T7s,99,98s,97s,96s,88,87s,77,66,55,44,33,22",
+                ip: "AA,AKs,AQs,AJs,ATs,A9s,A5s,AKo,KK,KQs,KJs,KTs,AQo,QQ,QJs,QTs,JJ,JTs,TT,T9s,99,98s,88,77,66",
+                flop: [
+                    Card::new(Rank::Queen, Suit::Spades),
+                    Card::new(Rank::Ten, Suit::Diamonds),
+                    Card::new(Rank::Four, Suit::Clubs),
+                ],
+                stack: 900,
+            },
+            WideSpotSpec {
+                label: "srp_bb_vs_co_spr6",
+                oop: "A9s,A8s,A7s,A6s,A5s,A4s,A3s,A2s,KTs,K9s,K8s,K7s,K6s,K5s,K4s,K3s,K2s,QTs,Q9s,Q8s,Q7s,Q6s,Q5s,Q4s,KJo,QJo,JTs,J9s,J8s,J7s,J6s,J5s,J4s,ATo,KTo,QTo,JTo,T9s,T8s,T7s,T6s,T5s,T4s,A9o,K9o,Q9o,J9o,T9o,99,98s,97s,96s,95s,94s,A8o,98o,88,87s,86s,77,66,A5o,55,44,33,22",
+                ip: "AA,AKs,AQs,AJs,ATs,A9s,A8s,A7s,A6s,A5s,A4s,A3s,A2s,AKo,KK,KQs,KJs,KTs,K9s,K8s,K7s,AQo,KQo,QQ,QJs,QTs,Q9s,Q8s,AJo,KJo,QJo,JJ,JTs,J9s,J8s,ATo,KTo,QTo,JTo,TT,T9s,T8s,A9o,99,98s,97s,88,87s,86s,77,76s,75s,66,65s,64s,55,54s,44,43s,33,22",
+                flop: [
+                    Card::new(Rank::Ace, Suit::Clubs),
+                    Card::new(Rank::Seven, Suit::Spades),
+                    Card::new(Rank::Two, Suit::Diamonds),
+                ],
+                stack: 600,
+            },
+            WideSpotSpec {
+                label: "srp_bb_vs_btn_spr35",
+                oop: "A9s,A8s,A7s,A6s,A5s,A4s,A3s,A2s,K9s,K8s,K7s,K6s,K5s,K4s,K3s,K2s,Q9s,Q8s,Q7s,Q6s,Q5s,Q4s,Q3s,Q2s,KJo,QJo,J9s,J8s,J7s,J6s,J5s,J4s,J3s,J2s,ATo,KTo,QTo,JTo,T9s,T8s,T7s,T6s,T5s,T4s,T3s,T2s,A9o,K9o,Q9o,J9o,T9o,98s,97s,96s,95s,94s,93s,92s,A8o,K8o,Q8o,J8o,T8o,98o,88,87s,86s,85s,84s,83s,82s,A7o,K7o,Q7o,J7o,T7o,97o,87o,77,72s,A6o,K6o,J6o,T6o,96o,86o,76o,66,62s,A5o,55,A4o,44,33,22",
+                ip: "AA,AKs,AQs,AJs,ATs,A9s,A8s,A7s,A6s,A5s,A4s,A3s,A2s,AKo,KK,KQs,KJs,KTs,K9s,K8s,K7s,K6s,K5s,K4s,K3s,K2s,AQo,KQo,QQ,QJs,QTs,Q9s,Q8s,Q7s,Q6s,Q5s,Q4s,Q3s,Q2s,AJo,KJo,QJo,JJ,JTs,J9s,J8s,J7s,J6s,ATo,KTo,QTo,JTo,TT,T9s,T8s,T7s,T6s,A9o,K9o,Q9o,J9o,T9o,99,98s,97s,96s,A8o,K8o,Q8o,J8o,T8o,98o,88,87s,86s,85s,A7o,K7o,97o,87o,77,76s,75s,74s,A6o,76o,66,65s,64s,A5o,55,54s,53s,A4o,44,43s,A3o,33,32s,A2o,22",
+                flop: [
+                    Card::new(Rank::Nine, Suit::Spades),
+                    Card::new(Rank::Seven, Suit::Diamonds),
+                    Card::new(Rank::Four, Suit::Spades),
+                ],
+                stack: 350,
+            },
+        ];
+
+        let build_wide_game = |spec: &WideSpotSpec| -> SlabGame {
+            let bet = BetSizeOptions::try_from(("50%, a", "2.5x")).unwrap();
+            let tc = TreeConfig {
+                initial_state: BoardState::Flop,
+                starting_pot: 100,
+                effective_stack: spec.stack,
+                rake_rate: 0.0,
+                rake_cap: 0.0,
+                flop_bet_sizes: [bet.clone(), bet.clone()],
+                turn_bet_sizes: [bet.clone(), bet.clone()],
+                river_bet_sizes: [bet.clone(), bet],
+                turn_donk_sizes: None,
+                river_donk_sizes: None,
+                add_allin_threshold: 1.5,
+                force_allin_threshold: 0.15,
+                merging_threshold: 0.1,
+            };
+            SlabGame::new(
+                CardConfig {
+                    range: [spec.oop.parse().unwrap(), spec.ip.parse().unwrap()],
+                    flop: spec.flop,
+                    turn: None,
+                    river: None,
+                },
+                ActionTree::new(tc).unwrap(),
+            )
+            .unwrap()
+        };
+
+        eprintln!(
+            "[TB-2 WIDE] exact_iters={exact_iters} ddls_iters={ddls_iters} filter={wide_filter:?}"
+        );
+        for spec in &specs {
+            if !wide_filter.is_empty() && !spec.label.contains(&wide_filter) {
+                continue;
+            }
+            let t_exact = Instant::now();
+            let mut exact = build_wide_game(spec);
+            let pot = exact.tree_config.starting_pot as f32;
+            let spr = exact.tree_config.effective_stack as f32 / pot;
+            let nodes = exact.node_arena.len();
+            let mem_mb = exact.memory_usage() as f64 / (1024.0 * 1024.0);
+            let h0 = exact.private_cards[0].len();
+            let h1 = exact.private_cards[1].len();
+            exact.run_iterations(exact_iters);
+            exact.finalize();
+            let expl_exact = exact.compute_exploitability();
+            let s_exact = exact.root_average_strategy();
+            let exact_s = t_exact.elapsed().as_secs_f64();
+            let pct_exact = 100.0 * expl_exact / pot;
+            eprintln!(
+                "[TB-2 WIDE SPOT] spot={} spr={spr:.2} nodes={nodes} mem_mb={mem_mb:.1} h0={h0} h1={h1} expl_exact={expl_exact:.4}({pct_exact:.3}%) exact_s={exact_s:.2}",
+                spec.label
+            );
+
+            let mut run_eval = |model_name: &str, net: &dyn CfvNet| {
+                let t0 = Instant::now();
+                let (expl, s_ddls, flop_nodes) =
+                    ddls_tb2_flop_exact_continuation_exploitability(&mut exact, net, &cfg, ddls_iters);
+                let elapsed_s = t0.elapsed().as_secs_f64();
+                assert!(flop_nodes > 0 && expl.is_finite() && expl >= 0.0);
+                let root_l1: f32 = s_ddls
+                    .iter()
+                    .zip(&s_exact)
+                    .map(|(a, b)| (a - b).abs())
+                    .sum::<f32>()
+                    / s_ddls.len().max(1) as f32;
+                let pct_unconstrained = 100.0 * expl / pot;
+                let pct_gap = 100.0 * (expl - expl_exact) / pot;
+                let verdict = if pct_unconstrained <= 2.0 { "GO" } else { "NO-GO" };
+                eprintln!(
+                    "[TB-2 WIDE] spot={} model={model_name} unconstrained={expl:.4}({pct_unconstrained:.3}%) NN-gap={pct_gap:.3}% flop_nodes={flop_nodes} root_l1={root_l1:.5} elapsed_s={elapsed_s:.2} verdict={verdict}",
+                    spec.label
+                );
+            };
+
+            run_eval("zero_net", &ZeroNet);
+            for (name, net) in &loaded_nets {
+                run_eval(name, net);
+            }
         }
     }
 }

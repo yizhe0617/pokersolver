@@ -6,6 +6,26 @@
 
 ---
 
+## 2026-12-09 無約束 `TB-2` 口徑、Hero 零到達保底、Exact-Continuation 與 5 局寬範圍 Flop 壓力測試
+
+### 架構
+
+在 [ddls.rs](../../crates/slab-cfr/src/ddls.rs) 修正三項關鍵 DDLS 與 `TB-2` 評測問題，使 Turn/Flop `TB-2` 成為無假 GO 的真實全樹可剝削度指標（鎖定的 `solver.rs` 與 `slab-equity-cuda` 均未改動）：
+- **無約束最佳反應口徑**：`resolve_and_measure_tb2` 在完成 `reset_for_resolve` + `run_iterations` + `finalize` 後，先記 `locked_residual`，再暫時 `std::mem::take` 清空 `locked_nodes` / `locked_hand_masks` 呼叫 `compute_exploitability()` 取得真實 `unconstrained` 值後還原鎖狀態（防止 `best_cfv_recursive` 因鎖定節點拒絕英雄偏離而放行假 GO）。
+- **Hero 零到達（Zero-Reach）邊界保底資料流**：`ddls_recursive` 於 4 處邊界先經過 `boundary_hero_floored_reach`（對手無未阻擋 reach 則直接回 0；否則維持對手 `r_opp` 不變，對英雄根範圍內未阻擋手施加 `max(eps)` 或在全 0 時暫代 `init_hero`），再以 `(eff_oop, eff_ip)` 同算 `boundary_z_scale` 與 PBS，使 `Z_sub` 對消並給予敗局動作正確負 CFV，消除盲目正遺憾；`ddls_avg_cfv_recursive` 維持 raw reach 以保留 `TB-5` 零和性。
+- **Exact-Continuation Flop `TB-2` 驗證流**：以輕量截斷樹 `SlabGame::new_ddls_flop_truncated` 執行 `ddls_run_iterations_flop`，再由 `snapshot_and_splice_flop_strategies` 暫時覆寫所有 Flop 決策節點平均策略進已收斂的完整 `exact` 樹、算無約束 `compute_exploitability()` 後還原原策略——消除冷重解 off-path 偽誤差且加速 ~4×。
+
+### 模塊
+
+- `crates/slab-cfr/src/ddls.rs`：
+  - 新增 `pub struct Tb2Exploitability`、`resolve_and_measure_tb2`、`boundary_hero_floored_reach`、`ddls_tb2_locked_resolve_exploitability_detail`、`ddls_tb2_flop_locked_resolve_exploitability_detail`、`snapshot_and_splice_flop_strategies` 與 `pub fn ddls_tb2_flop_exact_continuation_exploitability`。
+  - 新增並更新測試：`tb2_flop_turn_boundary_splice_matches_direct_turn_subgame`（3v3 `pot=100, stack=200, 50%` 單邊界誤差 `<= 1e-3`）、`tb2_turn_exact_river_oracle_and_zeronet_control`（`ExactRiverOracle 0.077%` vs `ZeroNet 36.491%`）、`tb2_flop_exact_turn_oracle_matches_full_flop_exploitability`（`ExactTurnOracle 1.995%` vs `ZeroNet 26.552%`），與 5 局真實 `charts.json` 寬範圍壓力測試 `tb2_flop_wide_preflop_onnx_stress`（`--features inference`）。
+- `crates/slab-cfr/src/solver.rs`：未改動。
+- **實測結果**：
+  - 單元測試：`cargo test --release -p slab-cfr --features tier-b --lib` **76 passed, 0 failed, 24 ignored**；`cargo test -p slab-cfr --lib` **46 passed, 0 failed, 20 ignored**。
+  - 原 3 局無約束 ONNX（`new_100k` vs `legacy_1m`）：`e3_flop_75` `16.015%` vs `86.813%`、`flop_matched_spr3` `5.277%` (`root_l1=0.02398`) vs `57.437%`、`flop_matched_spr9` `46.183%` vs `184.824%`；River `TB-2`（`cfvnet_p1c_bweighted.onnx`）`35.635% pot`（舊 `locked_res=0.001%`）；Flop `TB-5` 零和維持 `-0.000000 pot`。
+  - 5 局真實寬範圍 Flop 壓力測試（`zero_net` / 舊版 `1M` / 新版 `100k`）：`3bp_co_vs_btn_dry` `62.339% / 53.060% / 6.441%`、`3bp_bb_vs_btn_wet` `49.281% / 43.197% / 7.774%`、`srp_bb_vs_utg_spr9` `134.373% / 118.607% / 18.736%`、`srp_bb_vs_co_spr6` `142.275% / 102.800% / 11.987%`、`srp_bb_vs_btn_spr35` `39.622% / 29.834% / 8.956%`（新版皆比舊版低 **3.3×–8.6×**）。
+
 ## 2026-12-09 DDLS 邊界 `Z_sub / Z_root` 歸一化修補與 Flop `TB-2` 評測框架
 
 ### 架構

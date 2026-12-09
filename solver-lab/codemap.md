@@ -1,5 +1,16 @@
 # codemap — solver-lab(自足導覽)
 
+## 2026-12-09 Unconstrained `TB-2` fix, hero zero-reach floor, exact-continuation & 5-spot wide Flop stress benchmark
+
+### Architecture
+
+Fixed three subtle evaluation/DDLS bugs in [ddls.rs](crates/slab-cfr/src/ddls.rs) uncovered while testing wide real preflop chart ranges (while keeping `solver.rs` and `slab-equity-cuda` untouched): (1) temporarily clearing `locked_nodes` / `locked_hand_masks` via `std::mem::take` before `compute_exploitability()` (`resolve_and_measure_tb2`), exposing prior fake-GO results on `ZeroNet` and legacy nets; (2) adding `boundary_hero_floored_reach` on `ddls_recursive` boundaries so hero zero-reach hands still receive opponent-conditioned CFVs without altering `ddls_avg_cfv_recursive` zero-sum probes; and (3) adding `ddls_tb2_flop_exact_continuation_exploitability` (solving Flop DDLS on a truncated arena and splicing Flop strategies into a solved full game) to eliminate cold-resolve unsafe-subgame-resolving artifacts (~4× faster, single-tree peak memory). See [slab-cfr](docs/codemap/slab-cfr.md).
+
+### Modules
+
+- [slab-cfr](docs/codemap/slab-cfr.md): added `Tb2Exploitability`, `boundary_hero_floored_reach`, `ddls_tb2_{locked,flop_locked}_resolve_exploitability_detail`, `ddls_tb2_flop_exact_continuation_exploitability`, unit gates (`tb2_flop_turn_boundary_splice_matches_direct_turn_subgame`, `tb2_turn_exact_river_oracle_and_zeronet_control`, updated `tb2_flop_exact_turn_oracle_matches_full_flop_exploitability`), and 5-spot `charts.json` stress test `tb2_flop_wide_preflop_onnx_stress`; **76/76** `tier-b` and **46/46** default unit tests passed (0 warnings).
+- True unconstrained ONNX results: Turn `ExactRiverOracle` `0.077%` vs `ZeroNet` `36.491%`; Flop `ExactTurnOracle` `1.995%` vs `ZeroNet` `26.552%`. On 5 real wide preflop spots (`139×128` to `576×606` hands, SPR `3.5–9.0`), `new_100k` achieves **`6.441%–18.736% pot`** vs legacy `1m` **`29.834%–118.607% pot`** (and `zero_net` **`39.622%–142.275% pot`**), cutting exploitability **3.3×–8.6×** while Flop `TB-5` zero-sum stays `-0.000000 pot`.
+
 ## 2026-12-09 DDLS boundary `Z_sub / Z_root` scaling fix & Flop `TB-2` / `TB-5` Turn-Net evaluation
 
 ### Architecture
