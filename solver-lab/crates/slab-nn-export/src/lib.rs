@@ -35,6 +35,7 @@ pub const REACH_MODE_INITIAL: &str = "initial_weights_v1";
 pub const REACH_MODE_FORWARD_SPARSE_FRACTIONAL_V1: &str = "forward_sparse_fractional_v1";
 pub const REACH_MODE_FORWARD_SPARSE_FRACTIONAL_V2_ORBIT: &str =
     "forward_sparse_fractional_v2_orbit";
+pub const REACH_MODE_FORWARD_FLOP_CONTINUOUS_V3: &str = "forward_flop_continuous_v3";
 /// Opt-in only: v2 formal/candidate/canary QA can keep one chart pair per batch.
 pub const GPU_V2_FIXED_TOPOLOGY_ENV: &str = "SLAB_GPU_V2_FIXED_TOPOLOGY";
 
@@ -1276,6 +1277,89 @@ fn forward_sparse_fractional_weights_v2_orbit_legacy(
     Err("forward_sparse_fractional_v2_orbit 無法建立有效 orbit reach".to_string())
 }
 
+fn build_orbit_components(game: &SlabGame) -> [Vec<Vec<usize>>; 2] {
+    let mut components = [Vec::<Vec<usize>>::new(), Vec::<Vec<usize>>::new()];
+    for player in 0..2 {
+        let n = game.private_cards[player].len();
+        let mut adj = vec![Vec::<usize>::new(); n];
+        for swaps in game.isomorphism_swap_turn.iter() {
+            for &(a, b) in swaps[player].iter() {
+                adj[a as usize].push(b as usize);
+                adj[b as usize].push(a as usize);
+            }
+        }
+        for turn_suit in 0..4 {
+            for removed_suit in 0..4 {
+                for &(a, b) in game.isomorphism_swap_river[turn_suit][removed_suit][player].iter() {
+                    adj[a as usize].push(b as usize);
+                    adj[b as usize].push(a as usize);
+                }
+            }
+        }
+        let mut seen = vec![false; n];
+        for start in 0..n {
+            if seen[start] {
+                continue;
+            }
+            let mut stack = vec![start];
+            let mut comp = Vec::new();
+            seen[start] = true;
+            while let Some(i) = stack.pop() {
+                comp.push(i);
+                for &j in &adj[i] {
+                    if !seen[j] {
+                        seen[j] = true;
+                        stack.push(j);
+                    }
+                }
+            }
+            comp.sort_unstable();
+            components[player].push(comp);
+        }
+    }
+    components
+}
+
+fn prune_incompatible_orbits(
+    game: &SlabGame,
+    components: &[Vec<Vec<usize>>; 2],
+    weights: &mut [Vec<f32>; 2],
+) {
+    for _ in 0..weights[0].len().max(weights[1].len()) {
+        let mut changed = false;
+        for player in 0..2 {
+            let other = player ^ 1;
+            let bad: Vec<usize> = game.private_cards[player]
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &(a, b))| {
+                    if weights[player][i] == 0.0 {
+                        return None;
+                    }
+                    let ok = game.private_cards[other]
+                        .iter()
+                        .enumerate()
+                        .any(|(j, &(c, d))| {
+                            weights[other][j] > 0.0 && a != c && a != d && b != c && b != d
+                        });
+                    (!ok).then_some(i)
+                })
+                .collect();
+            for i in bad {
+                if let Some(comp) = components[player].iter().find(|c| c.contains(&i)) {
+                    for &h in comp {
+                        weights[player][h] = 0.0;
+                    }
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+}
+
 pub fn forward_sparse_fractional_weights_v2_orbit(
     game: &SlabGame,
     seed: u64,
@@ -1283,47 +1367,7 @@ pub fn forward_sparse_fractional_weights_v2_orbit(
 ) -> Result<[Vec<f32>; 2], String> {
     for salt in 0..128u64 {
         let mut rng = SplitMix64::new(derive_seed(seed, index, 0xB20B17u64.wrapping_add(salt)));
-        let mut components = [Vec::<Vec<usize>>::new(), Vec::<Vec<usize>>::new()];
-        for player in 0..2 {
-            let n = game.private_cards[player].len();
-            let mut adj = vec![Vec::<usize>::new(); n];
-            for swaps in game.isomorphism_swap_turn.iter() {
-                for &(a, b) in swaps[player].iter() {
-                    adj[a as usize].push(b as usize);
-                    adj[b as usize].push(a as usize);
-                }
-            }
-            for turn_suit in 0..4 {
-                for removed_suit in 0..4 {
-                    for &(a, b) in
-                        game.isomorphism_swap_river[turn_suit][removed_suit][player].iter()
-                    {
-                        adj[a as usize].push(b as usize);
-                        adj[b as usize].push(a as usize);
-                    }
-                }
-            }
-            let mut seen = vec![false; n];
-            for start in 0..n {
-                if seen[start] {
-                    continue;
-                }
-                let mut stack = vec![start];
-                let mut comp = Vec::new();
-                seen[start] = true;
-                while let Some(i) = stack.pop() {
-                    comp.push(i);
-                    for &j in &adj[i] {
-                        if !seen[j] {
-                            seen[j] = true;
-                            stack.push(j);
-                        }
-                    }
-                }
-                comp.sort_unstable();
-                components[player].push(comp);
-            }
-        }
+        let components = build_orbit_components(game);
         let mut weights = [
             vec![0.0; game.private_cards[0].len()],
             vec![0.0; game.private_cards[1].len()],
@@ -1379,58 +1423,14 @@ pub fn forward_sparse_fractional_weights_v2_orbit(
                 }
             }
         }
-        for _ in 0..weights[0].len().max(weights[1].len()) {
-            let mut changed = false;
-            for player in 0..2 {
-                let other = player ^ 1;
-                let bad: Vec<usize> = game.private_cards[player]
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, &(a, b))| {
-                        if weights[player][i] == 0.0 {
-                            return None;
-                        }
-                        let ok =
-                            game.private_cards[other]
-                                .iter()
-                                .enumerate()
-                                .any(|(j, &(c, d))| {
-                                    weights[other][j] > 0.0 && a != c && a != d && b != c && b != d
-                                });
-                        (!ok).then_some(i)
-                    })
-                    .collect();
-                for i in bad {
-                    if let Some(comp) = components[player].iter().find(|c| c.contains(&i)) {
-                        for &h in comp {
-                            weights[player][h] = 0.0;
-                        }
-                        changed = true;
-                    }
-                }
-            }
-            if !changed {
-                break;
-            }
-        }
+        prune_incompatible_orbits(game, &components, &mut weights);
         let in_band = (0..2).all(|p| {
             let k = weights[p].iter().filter(|&&w| w > 0.0).count();
             k >= bands[p].0 && k <= bands[p].1
         });
         let valid = in_band
             && weights.iter().all(|w| w.iter().any(|&x| x > 0.0))
-            && game.private_cards[0]
-                .iter()
-                .enumerate()
-                .any(|(i, &(a, b))| {
-                    weights[0][i] > 0.0
-                        && game.private_cards[1]
-                            .iter()
-                            .enumerate()
-                            .any(|(j, &(c, d))| {
-                                weights[1][j] > 0.0 && a != c && a != d && b != c && b != d
-                            })
-                });
+            && has_compatible_assignment(game, &weights);
         if valid {
             return Ok(weights);
         }
@@ -1446,6 +1446,144 @@ pub fn apply_forward_sparse_fractional_v2_orbit(
     game.set_initial_weights(forward_sparse_fractional_weights_v2_orbit(
         game, seed, index,
     )?)
+}
+
+/// Draw a continuous fractional weight matching post-flop Turn boundary belief distributions.
+fn sample_v3_component_weight(rng: &mut SplitMix64, regime: u8) -> f32 {
+    let p = rng.next_f32();
+    let r = rng.next_f32();
+    let raw = match regime {
+        0 => {
+            if p < 0.70 {
+                0.55 + 0.45 * r
+            } else if p < 0.90 {
+                0.08 + 0.47 * r
+            } else {
+                1e-4 * 800.0f32.powf(r)
+            }
+        }
+        1 => {
+            if p < 0.50 {
+                0.45 + 0.55 * r
+            } else if p < 0.85 {
+                0.05 + 0.40 * r
+            } else {
+                1e-4 * 500.0f32.powf(r)
+            }
+        }
+        2 => {
+            if p < 0.40 {
+                0.50 + 0.50 * r
+            } else if p < 0.75 {
+                0.05 + 0.45 * r
+            } else {
+                1e-4 * 500.0f32.powf(r)
+            }
+        }
+        3 => {
+            if p < 0.45 {
+                0.55 + 0.45 * r
+            } else if p < 0.75 {
+                0.05 + 0.50 * r
+            } else {
+                1e-4 * 200.0f32.powf(r)
+            }
+        }
+        _ => {
+            if p < 0.85 {
+                0.05 + 0.95 * r
+            } else {
+                1e-4 * 500.0f32.powf(r)
+            }
+        }
+    };
+    raw.clamp(1e-4, 1.0)
+}
+
+/// Flop-aligned continuous orbit-aware v3 reach sampler (no 500-hand cap, heavy continuous weights + 1e-4 tail).
+pub fn forward_flop_continuous_weights_v3(
+    game: &SlabGame,
+    seed: u64,
+    index: u64,
+) -> Result<[Vec<f32>; 2], String> {
+    let components = build_orbit_components(game);
+    for salt in 0..128u64 {
+        let mut rng = SplitMix64::new(derive_seed(seed, index, 0xF10C_0003u64.wrapping_add(salt)));
+        let mut weights = [
+            vec![0.0f32; game.private_cards[0].len()],
+            vec![0.0f32; game.private_cards[1].len()],
+        ];
+        for player in 0..2 {
+            let n = weights[player].len();
+            let n_comp = components[player].len();
+            if n == 0 || n_comp == 0 {
+                continue;
+            }
+            let mut order: Vec<usize> = (0..n_comp).collect();
+            for i in (1..order.len()).rev() {
+                let j = rng.below((i + 1) as u64) as usize;
+                order.swap(i, j);
+            }
+            let u = rng.next_f32();
+            let pct_bounds = |lo_pct: usize, hi_pct: usize| -> (usize, usize) {
+                let lo = (n_comp * lo_pct).div_ceil(100).clamp(1, n_comp);
+                let hi = (n_comp * hi_pct).div_ceil(100).clamp(lo, n_comp);
+                (lo, hi)
+            };
+            let (regime, selected) = if u < 0.15 {
+                let (lo, hi) = pct_bounds(85, 100);
+                let k = lo + rng.below((hi - lo + 1) as u64) as usize;
+                (0u8, order[..k].to_vec())
+            } else if u < 0.50 {
+                let (lo, hi) = pct_bounds(45, 85);
+                let k = lo + rng.below((hi - lo + 1) as u64) as usize;
+                (1u8, order[..k].to_vec())
+            } else if u < 0.80 {
+                let (lo, hi) = pct_bounds(15, 45);
+                let k = lo + rng.below((hi - lo + 1) as u64) as usize;
+                (2u8, order[..k].to_vec())
+            } else if u < 0.92 {
+                let (lo, hi) = pct_bounds(4, 15);
+                let k = lo + rng.below((hi - lo + 1) as u64) as usize;
+                (3u8, order[..k].to_vec())
+            } else {
+                let target = 1 + rng.below(15.min(n) as u64) as usize;
+                let mut picked = Vec::new();
+                let mut count = 0usize;
+                for &ci in &order {
+                    if !picked.is_empty() && count >= target {
+                        break;
+                    }
+                    picked.push(ci);
+                    count += components[player][ci].len();
+                }
+                (4u8, picked)
+            };
+            for ci in selected {
+                let value = sample_v3_component_weight(&mut rng, regime);
+                for &h in &components[player][ci] {
+                    weights[player][h] = value;
+                }
+            }
+        }
+        prune_incompatible_orbits(game, &components, &mut weights);
+        let both_active = weights.iter().all(|w| w.iter().any(|&x| x > 0.0));
+        let has_fractional = weights
+            .iter()
+            .any(|w| w.iter().any(|&x| x > 0.0 && x < 1.0));
+        if both_active && has_fractional && has_compatible_assignment(game, &weights) {
+            return Ok(weights);
+        }
+    }
+    Err("forward_flop_continuous_v3 failed after deterministic retries".to_string())
+}
+
+pub fn apply_forward_flop_continuous_v3(
+    game: &mut SlabGame,
+    seed: u64,
+    index: u64,
+) -> Result<(), String> {
+    game.set_initial_weights(forward_flop_continuous_weights_v3(game, seed, index)?)
 }
 
 fn sample_indist_range_pair(rng: &mut SplitMix64, ranges: &[Range]) -> Option<[Range; 2]> {
@@ -1568,7 +1706,6 @@ fn weights_on_universe(game: &SlabGame, range: &Range, player: usize) -> Vec<f32
         .collect()
 }
 
-#[cfg(any(feature = "gpu", test))]
 fn has_compatible_assignment(game: &SlabGame, weights: &[Vec<f32>; 2]) -> bool {
     for (oop_index, &(c1, c2)) in game.private_cards[0].iter().enumerate() {
         if weights[0][oop_index] == 0.0 {
@@ -1756,6 +1893,80 @@ mod tests {
     use slab_core::{Range, Rank, Suit};
     use slab_tree::action_tree::{ActionTree, BoardState, TreeConfig};
     use slab_tree::bet_size::BetSizeOptions;
+
+    #[test]
+    fn forward_flop_continuous_v3_preserves_orbits_and_covers_wide_continuous_weights() {
+        let wide_oop: Range = "A9s-A2s,K9s-K2s,Q9s-Q2s,J9s-J2s,T9s-T2s,98s-92s,87s-82s,72s,62s,KJo,QJo,ATo-A4o,KTo-K6o,QTo-Q7o,JTo-J6o,T9o-T6o,98o-96o,87o-86o,76o,88-22".parse().unwrap();
+        let wide_ip: Range = "AA-22,AKs-A2s,KQs-K2s,QJs-Q2s,JTs-J6s,T9s-T6s,98s-96s,87s-85s,76s-74s,65s-64s,54s-53s,43s,32s,AKo-A2o,KQo-K7o,QJo-Q9o,JTo-J9o,T9o,98o-97o,87o,76o".parse().unwrap();
+        let game = SlabGame::new(
+            CardConfig {
+                range: [wide_oop, wide_ip],
+                flop: [
+                    Card::new(Rank::Nine, Suit::Spades),
+                    Card::new(Rank::Seven, Suit::Diamonds),
+                    Card::new(Rank::Four, Suit::Spades),
+                ],
+                turn: Some(Card::new(Rank::Two, Suit::Clubs)),
+                river: None,
+            },
+            ActionTree::new(turn_sampler_tree_config()).unwrap(),
+        )
+        .unwrap();
+        assert!(game.private_cards[0].len() > 500);
+        assert!(game.private_cards[1].len() > 500);
+
+        let mut wide_500_count = 0usize;
+        let mut pos_total = 0usize;
+        let mut frac_total = 0usize;
+        let mut tail_total = 0usize;
+        for idx in 0..64u64 {
+            let w = forward_flop_continuous_weights_v3(&game, 20261210, idx).unwrap();
+            let mut active = [0usize; 2];
+            for p in 0..2 {
+                for &v in &w[p] {
+                    assert!(v.is_finite());
+                    if v > 0.0 {
+                        assert!((1e-4..=1.0).contains(&v), "weight {v} out of [1e-4, 1]");
+                        active[p] += 1;
+                        pos_total += 1;
+                        if v < 1.0 {
+                            frac_total += 1;
+                        }
+                        if v < 0.05 {
+                            tail_total += 1;
+                        }
+                    }
+                }
+                assert!(active[p] > 0);
+                for swaps in &game.isomorphism_swap_turn {
+                    for &(a, b) in &swaps[p] {
+                        assert_eq!(w[p][a as usize], w[p][b as usize]);
+                    }
+                }
+                for ts in 0..4 {
+                    for rs in 0..4 {
+                        for &(a, b) in &game.isomorphism_swap_river[ts][rs][p] {
+                            assert_eq!(w[p][a as usize], w[p][b as usize]);
+                        }
+                    }
+                }
+            }
+            assert!(has_compatible_assignment(&game, &w));
+            if active[0] > 500 || active[1] > 500 {
+                wide_500_count += 1;
+            }
+        }
+        assert!(wide_500_count > 0, "expected >500 active hand Turn spots");
+        assert!(
+            frac_total * 100 > pos_total * 80,
+            "expected >80% strictly fractional weights, got {frac_total}/{pos_total}"
+        );
+        assert!(tail_total > 0, "expected <0.05 low-tail floor weights");
+
+        let v2_a = forward_sparse_fractional_weights_v2_orbit(&game, 20261210, 7).unwrap();
+        let v2_b = forward_sparse_fractional_weights_v2_orbit(&game, 20261210, 7).unwrap();
+        assert_eq!(v2_a, v2_b);
+    }
 
     #[cfg(feature = "gpu")]
     fn parse_profile_host_sleep_ms(raw: Option<&str>) -> Result<u64, String> {

@@ -11,13 +11,15 @@ import unittest
 import numpy as np
 import torch
 
-from train_cfvnet import (CfvNet, ShardedMemmap, current_data_label_stds,
-                          build_checkpoint_metadata, init_architecture,
-                          load_init_checkpoint, load_init_model, masked_mse_sum_count,
-                          reachable_output_mask, renormalize_init_model,
-                          streaming_reachable_label_stats, read_manifest,
-                          selected_metric, split_train_val, summarize_validation_metrics,
-                          validate_init_schema)
+from train_cfvnet import (CfvNet, ShardedMemmap, apply_hero_floor_aug,
+                          augment_pbs_batch, build_checkpoint_metadata,
+                          build_poker_sym_tables, current_data_label_stds,
+                          init_architecture, init_input_mode,
+                          load_init_checkpoint, load_init_model,
+                          masked_mse_sum_count, reachable_output_mask,
+                          renormalize_init_model, streaming_reachable_label_stats,
+                          read_manifest, selected_metric, split_train_val,
+                          summarize_validation_metrics, validate_init_schema)
 
 
 def write_shard(root, name, count, base, **overrides):
@@ -538,6 +540,359 @@ class RsumSprTargetModeTest(unittest.TestCase):
             ], capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("target_mode", result.stdout + result.stderr)
+
+
+class ResNetRsumEvAndSymmetryTest(unittest.TestCase):
+    def _sample_inputs(self):
+        return torch.tensor(
+            [
+                [0.2, 0.0, 4.0, 12.0, 1.0, 0.0, 2.5, 0.0],
+                [0.01, 0.02, 0.0, 0.05, 0.0, 1.0, 9.0, 0.0],
+                [50.0, 25.0, 0.5, 0.25, 0.3, 0.7, 0.2, 0.0],
+            ],
+            dtype=torch.float32,
+        )
+
+    def test_rsum_ev_resnet_rich_scale_invariance_zero_sum_and_onnx(self):
+        import onnxruntime as ort_rt
+
+        torch.manual_seed(11)
+        model = CfvNet(
+            8, 4, 16, 2,
+            torch.zeros(4, dtype=torch.float32),
+            torch.full((4,), 0.4, dtype=torch.float32),
+            target_mode="rsum_ev",
+            zero_sum_head=True,
+            arch="resnet",
+            rich_inputs=True,
+            dropout=0.0,
+        )
+        model.eval()
+        x = self._sample_inputs()
+        x_scaled = x.clone()
+        x_scaled[:, :2] *= 0.005
+        x_scaled[:, 2:4] *= 40.0
+        with torch.no_grad():
+            y = model(x)
+            y_scaled = model(x_scaled)
+            y_zero = model(torch.zeros(2, 8, dtype=torch.float32))
+
+        torch.testing.assert_close(y_scaled[:, :2], y[:, :2] * 200.0, rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(y_scaled[:, 2:4], y[:, 2:4] * 0.025, rtol=1e-5, atol=1e-5)
+        self.assertEqual(float(y[0, 1]), 0.0)
+        self.assertEqual(float(y[1, 2]), 0.0)
+        zs = ((x[:, :2] * y[:, :2]).sum(dim=-1) + (x[:, 2:4] * y[:, 2:4]).sum(dim=-1)).abs()
+        self.assertLess(float(zs.max()), 1e-6)
+        self.assertTrue(torch.isfinite(y_zero).all())
+        torch.testing.assert_close(y_zero, torch.zeros_like(y_zero))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            onnx_path = Path(tmp) / "resnet_rsum_ev.onnx"
+            zeros = torch.zeros(1, 8, dtype=torch.float32)
+            torch.onnx.export(
+                model, zeros, str(onnx_path),
+                input_names=["pbs"], output_names=["cfv"],
+                dynamic_axes={"pbs": {0: "batch"}, "cfv": {0: "batch"}},
+                opset_version=17,
+            )
+            sess = ort_rt.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
+            in_name = sess.get_inputs()[0].name
+            onnx_zeros = sess.run(None, {in_name: zeros.numpy()})[0]
+            onnx_x = sess.run(None, {in_name: x.numpy()})[0]
+            onnx_scaled = sess.run(None, {in_name: x_scaled.numpy()})[0]
+        np.testing.assert_allclose(onnx_zeros, np.zeros((1, 4), dtype=np.float32), atol=1e-6)
+        np.testing.assert_allclose(onnx_x, y.numpy(), rtol=1e-4, atol=1e-4)
+        np.testing.assert_allclose(onnx_scaled[:, :2], onnx_x[:, :2] * 200.0, rtol=1e-4, atol=1e-4)
+        np.testing.assert_allclose(onnx_scaled[:, 2:4], onnx_x[:, 2:4] * 0.025, rtol=1e-4, atol=1e-4)
+
+    def test_augment_pbs_batch_preserves_zero_sum_multiset_and_blockers(self):
+        combo_cards = []
+        for c1 in range(52):
+            for c2 in range(c1 + 1, 52):
+                combo_cards.append((c1, c2))
+
+        xb = torch.zeros((4, 2920), dtype=torch.float32)
+        yb = torch.zeros((4, 2652), dtype=torch.float32)
+        boards = [
+            [0, 5, 10, 15],
+            [4, 9, 14, 19],
+            [48, 49, 44, 41],
+            [1, 13, 27, 38],
+        ]
+        for row, b in enumerate(boards):
+            bset = set(b)
+            for slot, card in enumerate(b):
+                xb[row, 2652 + slot * 52 + card] = 1.0
+            xb[row, 2913] = 1.0  # Turn street
+            xb[row, 2915] = 1.0
+            xb[row, 2917] = 1.0 / (1.0 + 2.0 * 3.5)
+            xb[row, 2918] = 3.5
+
+            oop_picked = [k for k, (a, c) in enumerate(combo_cards) if a not in bset and c not in bset][:5]
+            ip_picked = [k for k, (a, c) in enumerate(combo_cards) if a not in bset and c not in bset][5:9]
+            for j, k in enumerate(oop_picked):
+                xb[row, k] = 0.2 * (j + 1)
+                yb[row, k] = (j - 2) * 0.15
+            for j, k in enumerate(ip_picked):
+                xb[row, 1326 + k] = 0.15 * (j + 1)
+                yb[row, 1326 + k] = 0.1 * (j + 1)
+            # Balance last IP entry so sum(r0*y0) + sum(r1*y1) == 0.
+            k_last = ip_picked[-1]
+            rem = -(
+                (xb[row, :1326] * yb[row, :1326]).sum()
+                + (xb[row, 1326:2652] * yb[row, 1326:2652]).sum()
+                - xb[row, 1326 + k_last] * yb[row, 1326 + k_last]
+            )
+            yb[row, 1326 + k_last] = rem / xb[row, 1326 + k_last]
+
+        tables = build_poker_sym_tables(torch.device("cpu"))
+        torch.manual_seed(123)
+        for _ in range(10):
+            xa, ya = augment_pbs_batch(xb, yb, tables)
+            self.assertTrue(torch.equal(xa[:, 2912:], xb[:, 2912:]))
+            zs = (
+                (xa[:, :1326] * ya[:, :1326]).sum(dim=1)
+                + (xa[:, 1326:2652] * ya[:, 1326:2652]).sum(dim=1)
+            ).abs()
+            self.assertLess(float(zs.max()), 1e-5)
+            for r in range(4):
+                board_5x52 = xa[r, 2652:2912].view(5, 52)
+                self.assertEqual(int((board_5x52[4] != 0).sum()), 0)
+                new_board_cards = set()
+                for s in range(4):
+                    nz = torch.nonzero(board_5x52[s] == 1.0, as_tuple=False).flatten()
+                    self.assertEqual(len(nz), 1)
+                    new_board_cards.add(int(nz[0]))
+                self.assertEqual(len(new_board_cards), 4)
+                for offset, y_off in ((0, 0), (1326, 1326)):
+                    orig_pairs = sorted(
+                        (float(xb[r, offset + k]), float(yb[r, y_off + k]))
+                        for k in torch.nonzero(xb[r, offset : offset + 1326] > 0, as_tuple=False).flatten()
+                    )
+                    aug_idx = torch.nonzero(xa[r, offset : offset + 1326] > 0, as_tuple=False).flatten()
+                    aug_pairs = sorted(
+                        (float(xa[r, offset + k]), float(ya[r, y_off + k])) for k in aug_idx
+                    )
+                    self.assertEqual(len(orig_pairs), len(aug_pairs))
+                    np.testing.assert_allclose(orig_pairs, aug_pairs, atol=1e-6)
+                    for k in aug_idx:
+                        a, c = combo_cards[int(k)]
+                        self.assertNotIn(a, new_board_cards)
+                        self.assertNotIn(c, new_board_cards)
+
+    def test_split_train_val_allows_val_frac_one_only_for_multishard(self):
+        np.random.seed(5)
+        selected_multi = [
+            np.arange(4, dtype=np.int64),
+            np.arange(4, 7, dtype=np.int64),
+        ]
+        tr, va = split_train_val(selected_multi, val_shard=1, val_frac=1.0)
+        self.assertEqual(set(va.tolist()), {4, 5, 6})
+        self.assertEqual(set(tr.tolist()), {0, 1, 2, 3})
+        self.assertTrue(set(va.tolist()).isdisjoint(set(tr.tolist())))
+
+        selected_single = [np.arange(4, dtype=np.int64)]
+        with self.assertRaisesRegex(ValueError, "val-frac"):
+            split_train_val(selected_single, val_shard=0, val_frac=1.0)
+
+    def test_huber_resnet_cli_and_arch_init_mismatch_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            prefix = root / "ev_smoke"
+            manifest = {
+                "schema": "slab-nn-export/v1", "input_dim": 8, "output_dim": 2,
+                "record_floats": 12, "num_samples": 4, "dtype": "f32",
+                "byte_order": "little_endian", "layout": ["x", "y_oop", "y_ip"],
+                "pot_normalized": True, "reach": "unnormalized_initial_weights",
+            }
+            rows = np.asarray([
+                [0.1, 0.2, 0.3, 0.4, 1.0, 0.0, 1.0, 0.0, 0.6, -0.3, 0.2, -0.15],
+                [2.0, 0.0, 0.5, 0.5, 0.0, 1.0, 3.0, 0.0, 0.1, 0.0, -0.2, -0.2],
+                [0.05, 0.1, 1.0, 2.0, 0.5, 0.5, 5.0, 0.0, -1.0, 0.5, 0.1, -0.05],
+                [1.0, 1.0, 0.2, 0.8, 0.2, 0.8, 0.5, 0.0, 0.2, -0.2, 0.5, -0.125],
+            ], dtype="<f4")
+            rows.tofile(str(prefix) + ".bin")
+            with open(str(prefix) + ".json", "w", encoding="utf-8") as f:
+                json.dump(manifest, f)
+
+            out = root / "out_resnet"
+            res = subprocess.run([
+                sys.executable, str(Path(__file__).with_name("train_cfvnet.py")),
+                "--data", str(prefix), "--out", str(out),
+                "--target-mode", "rsum_ev", "--zero-sum-head", "--loss-mode", "reachable",
+                "--arch", "resnet", "--rich-inputs", "--dropout", "0.1",
+                "--loss-fn", "huber", "--huber-delta", "1.5",
+                "--warmup-epochs", "1", "--cosine-lr", "--grad-clip", "1.0",
+                "--epochs", "2", "--batch", "2", "--lr", "1e-3",
+                "--width", "8", "--depth", "2", "--val-frac", "0.5", "--seed", "0", "--device", "cpu",
+            ], capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            meta = torch.load(str(out) + ".pt", map_location="cpu", weights_only=True)
+            self.assertEqual(meta["normalization"]["target_mode"], "rsum_ev")
+            self.assertEqual(meta["effective_architecture"]["arch"], "resnet")
+            self.assertTrue(meta["effective_architecture"]["rich_inputs"])
+
+            bad_out = root / "bad_mismatch"
+            bad_res = subprocess.run([
+                sys.executable, str(Path(__file__).with_name("train_cfvnet.py")),
+                "--data", str(prefix), "--init", str(out) + ".pt", "--out", str(bad_out),
+                "--target-mode", "rsum_ev", "--zero-sum-head", "--arch", "mlp",
+                "--epochs", "1", "--batch", "2", "--val-frac", "0.5", "--device", "cpu",
+            ], capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
+            self.assertNotEqual(bad_res.returncode, 0)
+            self.assertIn("arch", bad_res.stdout + bad_res.stderr)
+
+    def test_input_mode_board_spr_omits_rmax_zero_sum_and_onnx_parity(self):
+        import onnxruntime as ort_rt
+
+        with self.assertRaisesRegex(ValueError, "cannot combine"):
+            CfvNet(
+                2920, 2652, 16, 1,
+                torch.zeros(2652, dtype=torch.float32),
+                torch.ones(2652, dtype=torch.float32),
+                target_mode="rsum_ev", zero_sum_head=True,
+                arch="resnet", rich_inputs=True, input_mode="board_spr",
+            )
+
+        torch.manual_seed(17)
+        model = CfvNet(
+            2920, 2652, 32, 2,
+            torch.zeros(2652, dtype=torch.float32),
+            torch.full((2652,), 0.4, dtype=torch.float32),
+            target_mode="rsum_ev",
+            zero_sum_head=True,
+            arch="resnet",
+            input_mode="board_spr",
+        )
+        self.assertEqual(model.input_mode, "board_spr")
+        self.assertFalse(model.rich_inputs)
+        # board_spr appends log1p(spr) (1) + board_set (52) = +53 dims, NO rmax (+out_dim).
+        self.assertEqual(model.in_proj[0].in_features, 2920 + 1 + 52)
+        model.eval()
+
+        rng = np.random.default_rng(7)
+        x = torch.zeros((4, 2920), dtype=torch.float32)
+        for row in range(4):
+            x[row, :100] = torch.from_numpy(rng.uniform(0.05, 1.0, size=100).astype(np.float32))
+            x[row, 1326:1426] = torch.from_numpy(rng.uniform(0.05, 1.0, size=100).astype(np.float32))
+            for slot in range(4):
+                x[row, 2652 + slot * 52 + slot * 3 + row] = 1.0
+            x[row, 2913] = 1.0
+            x[row, 2915] = 1.0
+            x[row, 2918] = float(0.5 + row * 2.0)
+
+        with torch.no_grad():
+            y = model(x)
+        zs = ((x[:, :1326] * y[:, :1326]).sum(dim=-1) + (x[:, 1326:2652] * y[:, 1326:2652]).sum(dim=-1)).abs()
+        self.assertLess(float(zs.max()), 1e-6)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            onnx_path = Path(tmp) / "board_spr.onnx"
+            zeros = torch.zeros(1, 2920, dtype=torch.float32)
+            torch.onnx.export(
+                model, zeros, str(onnx_path),
+                input_names=["pbs"], output_names=["cfv"],
+                dynamic_axes={"pbs": {0: "batch"}, "cfv": {0: "batch"}},
+                opset_version=17,
+            )
+            sess = ort_rt.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
+            in_name = sess.get_inputs()[0].name
+            onnx_y = sess.run(None, {in_name: x.numpy()})[0]
+        np.testing.assert_allclose(onnx_y, y.numpy(), rtol=1e-4, atol=1e-4)
+
+    def test_apply_hero_floor_aug_preserves_mask_and_ddls_scale(self):
+        torch.manual_seed(23)
+        xb = torch.zeros((6, 20), dtype=torch.float32)
+        # Rows 0..3: >= 16 active combos out of 8 per half? Need out_dim >= 32!
+        xb = torch.zeros((6, 68), dtype=torch.float32)  # output_dim=32, 2*32=64 + 4 rest
+        for row in range(4):
+            xb[row, :24] = torch.linspace(0.2, 1.0, 24)
+            xb[row, 32:52] = torch.linspace(0.1, 0.9, 20)
+        # Rows 4..5: < 16 active combos -> must remain untouched.
+        xb[4, :10] = 0.5
+        xb[4, 32:44] = 0.8
+        xb[5, :15] = 1.0
+        xb[5, 32:47] = 1.0
+
+        xb_pert, dropped = apply_hero_floor_aug(
+            xb, output_dim=32, prob=1.0, drop_frac=0.10, min_active=16, eps_ratio=1e-4
+        )
+        self.assertEqual(tuple(dropped.shape), (6, 64))
+        self.assertTrue(torch.equal(xb_pert[:, :64] > 0.0, xb[:, :64] > 0.0))
+        self.assertTrue(torch.equal(xb_pert[:, 64:], xb[:, 64:]))
+        # Rows 4 and 5 (<16 active) must be completely untouched.
+        self.assertEqual(int(dropped[4:].sum()), 0)
+        torch.testing.assert_close(xb_pert[4:], xb[4:])
+        # Rows 0..3: dropped entries have exact max(1e-4 * mean_r, 1e-7) and <=15% of active per half.
+        for row in range(4):
+            for p in range(2):
+                lo, hi = p * 32, (p + 1) * 32
+                r_orig = xb[row, lo:hi]
+                r_new = xb_pert[row, lo:hi]
+                d_half = dropped[row, lo:hi]
+                cnt = int((r_orig > 0.0).sum())
+                self.assertLessEqual(int(d_half.sum()), max(1, int(cnt * 0.15)))
+                if bool(d_half.any()):
+                    expected_eps = max(1e-4 * float(r_orig[r_orig > 0.0].mean()), 1e-7)
+                    np.testing.assert_allclose(r_new[d_half].numpy(), expected_eps, rtol=1e-5, atol=1e-8)
+                torch.testing.assert_close(r_new[~d_half], r_orig[~d_half])
+
+    def test_cli_board_spr_and_hero_floor_aug_smoke_train_and_init_resume(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            prefix = root / "bs_smoke"
+            manifest = {
+                "schema": "slab-nn-export/v1", "input_dim": 8, "output_dim": 2,
+                "record_floats": 12, "num_samples": 4, "dtype": "f32",
+                "byte_order": "little_endian", "layout": ["x", "y_oop", "y_ip"],
+                "pot_normalized": True, "reach": "unnormalized_initial_weights",
+            }
+            rows = np.asarray([
+                [0.1, 0.2, 0.3, 0.4, 1.0, 0.0, 1.0, 0.0, 0.6, -0.3, 0.2, -0.15],
+                [2.0, 0.0, 0.5, 0.5, 0.0, 1.0, 3.0, 0.0, 0.1, 0.0, -0.2, -0.2],
+                [0.05, 0.1, 1.0, 2.0, 0.5, 0.5, 5.0, 0.0, -1.0, 0.5, 0.1, -0.05],
+                [1.0, 1.0, 0.2, 0.8, 0.2, 0.8, 0.5, 0.0, 0.2, -0.2, 0.5, -0.125],
+            ], dtype="<f4")
+            rows.tofile(str(prefix) + ".bin")
+            with open(str(prefix) + ".json", "w", encoding="utf-8") as f:
+                json.dump(manifest, f)
+
+            out = root / "out_bs"
+            res = subprocess.run([
+                sys.executable, str(Path(__file__).with_name("train_cfvnet.py")),
+                "--data", str(prefix), "--out", str(out),
+                "--target-mode", "rsum_ev", "--zero-sum-head", "--loss-mode", "reachable",
+                "--arch", "resnet", "--input-mode", "board_spr",
+                "--hero-floor-aug", "0.5", "--hero-floor-weight", "4.0", "--hero-floor-drop-frac", "0.04",
+                "--epochs", "2", "--batch", "2", "--lr", "1e-3",
+                "--width", "8", "--depth", "2", "--val-frac", "0.5", "--seed", "0", "--device", "cpu",
+            ], capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            meta = torch.load(str(out) + ".pt", map_location="cpu", weights_only=True)
+            self.assertEqual(meta["effective_architecture"]["input_mode"], "board_spr")
+            self.assertFalse(meta["effective_architecture"]["rich_inputs"])
+            self.assertEqual(init_input_mode(meta), "board_spr")
+
+            # Valid --init resume with --input-mode board_spr
+            res_ok = subprocess.run([
+                sys.executable, str(Path(__file__).with_name("train_cfvnet.py")),
+                "--data", str(prefix), "--init", str(out) + ".pt", "--out", str(root / "out_bs2"),
+                "--target-mode", "rsum_ev", "--zero-sum-head", "--loss-mode", "reachable",
+                "--arch", "resnet", "--input-mode", "board_spr",
+                "--epochs", "1", "--batch", "2", "--width", "8", "--depth", "2", "--val-frac", "0.5", "--device", "cpu",
+            ], capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
+            self.assertEqual(res_ok.returncode, 0, res_ok.stdout + res_ok.stderr)
+
+            # Reject mismatched --input-mode rich
+            bad_res = subprocess.run([
+                sys.executable, str(Path(__file__).with_name("train_cfvnet.py")),
+                "--data", str(prefix), "--init", str(out) + ".pt", "--out", str(root / "out_bad"),
+                "--target-mode", "rsum_ev", "--zero-sum-head", "--loss-mode", "reachable",
+                "--arch", "resnet", "--input-mode", "rich",
+                "--epochs", "1", "--batch", "2", "--val-frac", "0.5", "--device", "cpu",
+            ], capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
+            self.assertNotEqual(bad_res.returncode, 0)
+            self.assertIn("input_mode", bad_res.stdout + bad_res.stderr)
 
 
 if __name__ == "__main__":

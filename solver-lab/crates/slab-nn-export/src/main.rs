@@ -32,19 +32,20 @@ use slab_gpu_v2::{AlgoV2, GpuV2Config, GpuV2Executor};
 #[cfg(feature = "gpu-v2")]
 use slab_nn::{pbs_features, PbsInput};
 use slab_nn_export::{
-    append_pair, apply_forward_sparse_fractional_v2_orbit,
+    append_pair, apply_forward_flop_continuous_v3, apply_forward_sparse_fractional_v2_orbit,
     extract_training_pair, load_chart_ranges, mask_unreached_targets, sample_river_game_seeded,
-    sample_river_game_seeded_indist, sample_turn_game_seeded_indist,
-    solve_for_export, validate_zero_sum_target, write_manifest_file, Manifest, SplitMix64,
-    TrainingPair, REACH_MODE_FORWARD_SPARSE_FRACTIONAL_V2_ORBIT, REACH_MODE_INITIAL, RECORD_FLOATS,
+    sample_river_game_seeded_indist, sample_turn_game_seeded_indist, solve_for_export,
+    validate_zero_sum_target, write_manifest_file, Manifest, SplitMix64, TrainingPair,
+    REACH_MODE_FORWARD_FLOP_CONTINUOUS_V3, REACH_MODE_FORWARD_SPARSE_FRACTIONAL_V2_ORBIT,
+    REACH_MODE_INITIAL, RECORD_FLOATS,
 };
 #[cfg(feature = "gpu")]
 use slab_nn_export::{
-    chart_range_union, seeded_turn_range_pair,
+    chart_range_union, forward_flop_continuous_weights_v3,
     forward_sparse_fractional_weights_v2_orbit, parse_gpu_v2_fixed_topology,
-    sample_turn_gpu_weight_batch_seeded_indist_retry, solve_gpu_weight_batch_for_export,
-    solve_gpu_weight_batch_for_export_profiled_with_sleep, GpuBatchStageTiming,
-    GPU_V2_FIXED_TOPOLOGY_ENV,
+    sample_turn_gpu_weight_batch_seeded_indist_retry, seeded_turn_range_pair,
+    solve_gpu_weight_batch_for_export, solve_gpu_weight_batch_for_export_profiled_with_sleep,
+    GpuBatchStageTiming, GPU_V2_FIXED_TOPOLOGY_ENV,
 };
 use slab_tree::action_tree::{ActionTree, BoardState, TreeConfig};
 use slab_tree::bet_size::BetSizeOptions;
@@ -83,6 +84,35 @@ fn turn_tree_config() -> TreeConfig {
     config
 }
 
+const VARSPR_MODE_DEFAULT: &str = "default";
+const VARSPR_MODE_FLOP_ALIGNED: &str = "flop_aligned";
+
+fn default_varspr_mode() -> String {
+    VARSPR_MODE_DEFAULT.to_string()
+}
+
+fn parse_varspr_mode(raw: Option<&str>) -> Result<String, String> {
+    match raw.map(str::trim) {
+        None | Some("") | Some("default") => Ok(VARSPR_MODE_DEFAULT.to_string()),
+        Some("flop_aligned") => Ok(VARSPR_MODE_FLOP_ALIGNED.to_string()),
+        Some(other) => Err(format!(
+            "SLAB_VARSPR_MODE 僅支援 default 或 flop_aligned，實得 {other:?}"
+        )),
+    }
+}
+
+fn parse_gpu_v2_zs_tol(raw: Option<&str>, default_tol: f64) -> Result<f64, String> {
+    match raw.map(str::trim) {
+        None | Some("") => Ok(default_tol),
+        Some(val) => match val.parse::<f64>() {
+            Ok(tol) if tol.is_finite() && tol > 0.0 => Ok(tol),
+            _ => Err(format!(
+                "SLAB_GPU_V2_ZS_TOL 須為正有限浮點數，實得 {val:?}"
+            )),
+        },
+    }
+}
+
 fn varspr_tree_config(base: &TreeConfig, seed: u64, index: u64) -> TreeConfig {
     let mut rng =
         SplitMix64::new(seed ^ 0x5350_5256_5350_5256 ^ index.wrapping_mul(0x9E37_79B9_7F4A_7C15));
@@ -92,6 +122,48 @@ fn varspr_tree_config(base: &TreeConfig, seed: u64, index: u64) -> TreeConfig {
     let mut tc = base.clone();
     tc.effective_stack = stack;
     tc
+}
+
+fn varspr_tree_config_with_mode(base: &TreeConfig, seed: u64, index: u64, mode: &str) -> TreeConfig {
+    if mode != VARSPR_MODE_FLOP_ALIGNED {
+        return varspr_tree_config(base, seed, index);
+    }
+    let mut rng = SplitMix64::new(
+        seed ^ 0x5350_5256_F10C_0003 ^ index.wrapping_mul(0x9E37_79B9_7F4A_7C15),
+    );
+    let u = rng.next_f32();
+    let r = rng.next_f32() as f64;
+    let spr = if u < 0.20 {
+        0.25 * (1.0f64 / 0.25).powf(r)
+    } else if u < 0.65 {
+        1.0 * (4.0f64 / 1.0).powf(r)
+    } else {
+        4.0 * (12.0f64 / 4.0).powf(r)
+    };
+    let stack = (base.starting_pot as f64 * spr).round().clamp(20.0, 5000.0) as i32;
+    let mut tc = base.clone();
+    tc.effective_stack = stack;
+    tc
+}
+
+fn is_sparse_masked_reach_mode(reach_mode: &str) -> bool {
+    reach_mode == REACH_MODE_FORWARD_SPARSE_FRACTIONAL_V2_ORBIT
+        || reach_mode == REACH_MODE_FORWARD_FLOP_CONTINUOUS_V3
+}
+
+fn apply_reach_mode_to_game(
+    game: &mut SlabGame,
+    reach_mode: &str,
+    seed: u64,
+    idx: u64,
+) -> Result<(), String> {
+    if reach_mode == REACH_MODE_FORWARD_SPARSE_FRACTIONAL_V2_ORBIT {
+        apply_forward_sparse_fractional_v2_orbit(game, seed, idx)
+    } else if reach_mode == REACH_MODE_FORWARD_FLOP_CONTINUOUS_V3 {
+        apply_forward_flop_continuous_v3(game, seed, idx)
+    } else {
+        Ok(())
+    }
 }
 
 /// E2 canonical river spot(flop Td9d6h / turn Qc / river 2c)。
@@ -133,6 +205,8 @@ struct ExportProgress {
     target_spots: usize,
     seed: u64,
     varspr: bool,
+    #[serde(default = "default_varspr_mode")]
+    varspr_mode: String,
     #[serde(default)]
     gpu_batch: usize,
     range_source: Option<String>,
@@ -170,6 +244,7 @@ impl ExportProgress {
             target_spots,
             seed,
             varspr,
+            varspr_mode: default_varspr_mode(),
             gpu_batch,
             range_source: range_source.map(str::to_owned),
             reach_mode: reach_mode.to_string(),
@@ -181,6 +256,11 @@ impl ExportProgress {
         }
     }
 
+    fn with_varspr_mode(mut self, mode: &str) -> Self {
+        self.varspr_mode = mode.to_string();
+        self
+    }
+
     fn ensure_compatible(&self, expected: &Self) -> Result<(), String> {
         if self.schema != PROGRESS_SCHEMA {
             return Err(format!("checkpoint schema 不相容: {}", self.schema));
@@ -190,12 +270,13 @@ impl ExportProgress {
             || self.target_spots != expected.target_spots
             || self.seed != expected.seed
             || self.varspr != expected.varspr
+            || self.varspr_mode != expected.varspr_mode
             || self.gpu_batch != expected.gpu_batch
             || self.range_source != expected.range_source
             || self.reach_mode != expected.reach_mode
         {
             return Err(
-                "checkpoint 與本次 street/iters/spots/seed/VARSPR/GPU_BATCH/charts 設定不一致"
+                "checkpoint 與本次 street/iters/spots/seed/VARSPR/VARSPR_MODE/GPU_BATCH/charts 設定不一致"
                     .to_string(),
             );
         }
@@ -2016,6 +2097,7 @@ fn main() -> ExitCode {
     let reach_mode = env::var("SLAB_REACH_MODE").unwrap_or_else(|_| REACH_MODE_INITIAL.to_string());
     if reach_mode != REACH_MODE_INITIAL
         && reach_mode != REACH_MODE_FORWARD_SPARSE_FRACTIONAL_V2_ORBIT
+        && reach_mode != REACH_MODE_FORWARD_FLOP_CONTINUOUS_V3
     {
         eprintln!("SLAB_REACH_MODE 不支援: {reach_mode}");
         return ExitCode::from(2);
@@ -2028,9 +2110,16 @@ fn main() -> ExitCode {
     let varspr = std::env::var("SLAB_VARSPR")
         .map(|v| v != "0")
         .unwrap_or(false);
+    let varspr_mode = match parse_varspr_mode(env::var("SLAB_VARSPR_MODE").ok().as_deref()) {
+        Ok(mode) => mode,
+        Err(msg) => {
+            eprintln!("{msg}");
+            return ExitCode::from(2);
+        }
+    };
     if varspr {
         println!(
-            "VARSPR on (per-spot SPR log-uniform [0.1,10], pot-norm 基底固定 {})",
+            "VARSPR on (mode={varspr_mode}, pot-norm 基底固定 {})",
             base_tree_config.starting_pot
         );
     }
@@ -2247,6 +2336,11 @@ fn main() -> ExitCode {
             args.get(5).map(String::as_str),
             &reach_mode,
         )
+        .with_varspr_mode(if varspr {
+            &varspr_mode
+        } else {
+            VARSPR_MODE_DEFAULT
+        })
     });
     let candidate_mode = env::var("SLAB_EXPORT_CANDIDATE").ok();
     if matches!(
@@ -2335,7 +2429,17 @@ fn main() -> ExitCode {
             let mut written = progress.as_ref().map_or(0, |p| p.records_written);
             let mut index_base = progress.as_ref().map_or(0, |p| p.next_index);
             let index_budget = (spots as u64).saturating_mul(4).max(64);
-            let zs_tol = if cfg.use_bf16_cf { 1e-3 } else { 1e-4 };
+            let default_zs_tol = if cfg.use_bf16_cf { 1e-3 } else { 1e-4 };
+            let zs_tol = match parse_gpu_v2_zs_tol(
+                env::var("SLAB_GPU_V2_ZS_TOL").ok().as_deref(),
+                default_zs_tol,
+            ) {
+                Ok(tol) => tol,
+                Err(msg) => {
+                    eprintln!("{msg}");
+                    return ExitCode::from(2);
+                }
+            };
             while written < spots && index_base < index_budget {
                 let want = (spots - written).min(CHUNK_GPU_V2);
                 let next_index = index_base
@@ -2354,7 +2458,7 @@ fn main() -> ExitCode {
                         let idx = index_base + j;
                         let local_tc;
                         let tcr = if varspr {
-                            local_tc = varspr_tree_config(&tc, seed, idx);
+                            local_tc = varspr_tree_config_with_mode(&tc, seed, idx, &varspr_mode);
                             &local_tc
                         } else {
                             &tc
@@ -2367,9 +2471,7 @@ fn main() -> ExitCode {
                             (None, false) => sample_river_game_seeded(seed, idx, tcr)?,
                             (None, true) => unreachable!("turn 匯出已要求 charts.json"),
                         };
-                        if reach_mode == REACH_MODE_FORWARD_SPARSE_FRACTIONAL_V2_ORBIT {
-                            apply_forward_sparse_fractional_v2_orbit(&mut game, seed, idx).ok()?;
-                        }
+                        apply_reach_mode_to_game(&mut game, &reach_mode, seed, idx).ok()?;
                         let mut r_oop = [0.0f32; NUM_COMBOS];
                         for (&v, &(a, b)) in
                             game.initial_weights[0].iter().zip(game.private_cards[0].iter())
@@ -2461,8 +2563,15 @@ fn main() -> ExitCode {
                         y_oop,
                         y_ip,
                     };
-                    if reach_mode == REACH_MODE_FORWARD_SPARSE_FRACTIONAL_V2_ORBIT {
+                    if is_sparse_masked_reach_mode(&reach_mode) {
                         mask_unreached_targets(&mut pair);
+                    }
+                    if zs_tol > 1e-4 {
+                        if let Err(err) = validate_zero_sum_target(&pair, 1e-4) {
+                            eprintln!(
+                                "WARN gpu-v2 zero-sum > 1e-4 (within zs_tol={zs_tol:.2e}) at written={written}: {err}"
+                            );
+                        }
                     }
                     validate_zero_sum_target(&pair, zs_tol).expect("gpu-v2 zero-sum gate");
                     if let Err(e) = append_pair(&mut w, &pair) {
@@ -2599,14 +2708,22 @@ fn main() -> ExitCode {
                             }
                         };
                     let slot_weights =
-                        if reach_mode == REACH_MODE_FORWARD_SPARSE_FRACTIONAL_V2_ORBIT {
+                        if is_sparse_masked_reach_mode(&reach_mode) {
                             match (0..slot_weights.len())
                                 .map(|offset| {
-                                    forward_sparse_fractional_weights_v2_orbit(
-                                        &game,
-                                        seed,
-                                        batch_index + offset as u64,
-                                    )
+                                    if reach_mode == REACH_MODE_FORWARD_FLOP_CONTINUOUS_V3 {
+                                        forward_flop_continuous_weights_v3(
+                                            &game,
+                                            seed,
+                                            batch_index + offset as u64,
+                                        )
+                                    } else {
+                                        forward_sparse_fractional_weights_v2_orbit(
+                                            &game,
+                                            seed,
+                                            batch_index + offset as u64,
+                                        )
+                                    }
                                 })
                                 .collect::<Result<Vec<_>, _>>()
                             {
@@ -2637,7 +2754,7 @@ fn main() -> ExitCode {
                         let idx = index_base + j;
                         let local_tc;
                         let tcr = if varspr {
-                            local_tc = varspr_tree_config(&tc, seed, idx);
+                            local_tc = varspr_tree_config_with_mode(&tc, seed, idx, &varspr_mode);
                             &local_tc
                         } else {
                             &tc
@@ -2650,13 +2767,11 @@ fn main() -> ExitCode {
                             (None, false) => sample_river_game_seeded(seed, idx, tcr)?,
                             (None, true) => unreachable!("turn 匯出已要求 charts.json"),
                         };
-                        if reach_mode == REACH_MODE_FORWARD_SPARSE_FRACTIONAL_V2_ORBIT {
-                            apply_forward_sparse_fractional_v2_orbit(&mut game, seed, idx)
-                                .expect("forward_sparse_fractional_v2_orbit retry limit exceeded");
-                        }
+                        apply_reach_mode_to_game(&mut game, &reach_mode, seed, idx)
+                            .expect("reach sampler retry limit exceeded");
                         solve_for_export(&mut game, iters);
                         let mut pair = extract_training_pair(&mut game);
-                        if reach_mode == REACH_MODE_FORWARD_SPARSE_FRACTIONAL_V2_ORBIT {
+                        if is_sparse_masked_reach_mode(&reach_mode) {
                             mask_unreached_targets(&mut pair);
                         }
                         validate_zero_sum_target(&pair, 1e-5)
@@ -2673,7 +2788,7 @@ fn main() -> ExitCode {
                     // varspr 開 → per-spot 隨機 SPR 的 tc;關 → 用固定 tc(行為位元不變、舊資料可重現)。
                     let local_tc;
                     let tcr = if varspr {
-                        local_tc = varspr_tree_config(&tc, seed, idx);
+                        local_tc = varspr_tree_config_with_mode(&tc, seed, idx, &varspr_mode);
                         &local_tc
                     } else {
                         &tc
@@ -2684,13 +2799,11 @@ fn main() -> ExitCode {
                         (None, false) => sample_river_game_seeded(seed, idx, tcr)?,
                         (None, true) => unreachable!("turn 匯出已要求 charts.json"),
                     };
-                    if reach_mode == REACH_MODE_FORWARD_SPARSE_FRACTIONAL_V2_ORBIT {
-                        apply_forward_sparse_fractional_v2_orbit(&mut game, seed, idx)
-                            .expect("forward_sparse_fractional_v2_orbit retry limit exceeded");
-                    }
+                    apply_reach_mode_to_game(&mut game, &reach_mode, seed, idx)
+                        .expect("reach sampler retry limit exceeded");
                     solve_for_export(&mut game, iters); // CPU solve / GPU(由 `gpu` feature 決定)
                     let mut pair = extract_training_pair(&mut game);
-                    if reach_mode == REACH_MODE_FORWARD_SPARSE_FRACTIONAL_V2_ORBIT {
+                    if is_sparse_masked_reach_mode(&reach_mode) {
                         mask_unreached_targets(&mut pair);
                     }
                     validate_zero_sum_target(&pair, 1e-5).expect("profile target zero-sum gate");
@@ -2778,6 +2891,52 @@ mod tests {
     #[cfg(feature = "gpu")]
     use std::time::Instant;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn varspr_flop_aligned_distribution_and_progress_compatibility() {
+        let base = turn_tree_config();
+        let (mut lt1, mut mid, mut gt4) = (0usize, 0usize, 0usize);
+        for i in 0..500u64 {
+            let tc_def = varspr_tree_config(&base, 123, i);
+            assert_eq!(
+                tc_def.effective_stack,
+                varspr_tree_config_with_mode(&base, 123, i, VARSPR_MODE_DEFAULT).effective_stack
+            );
+            let tc_fa = varspr_tree_config_with_mode(&base, 123, i, VARSPR_MODE_FLOP_ALIGNED);
+            let spr = tc_fa.effective_stack as f64 / tc_fa.starting_pot as f64;
+            assert!((0.25..=12.0).contains(&spr), "unexpected spr={spr}");
+            if spr < 1.0 {
+                lt1 += 1;
+            } else if spr < 4.0 {
+                mid += 1;
+            } else {
+                gt4 += 1;
+            }
+        }
+        assert!(lt1 > 60 && lt1 < 150, "lt1={lt1}");
+        assert!(mid > 170 && mid < 280, "mid={mid}");
+        assert!(gt4 > 120 && gt4 < 230, "gt4={gt4}");
+
+        let p_def = ExportProgress::new(
+            "turn",
+            255,
+            100,
+            7,
+            true,
+            0,
+            Some("charts.json"),
+            REACH_MODE_FORWARD_FLOP_CONTINUOUS_V3,
+        );
+        let p_fa = p_def.clone().with_varspr_mode(VARSPR_MODE_FLOP_ALIGNED);
+        assert!(p_def.ensure_compatible(&p_fa).is_err());
+        assert!(parse_varspr_mode(Some("bad")).is_err());
+        assert_eq!(parse_gpu_v2_zs_tol(None, 1e-4).unwrap(), 1e-4);
+        assert_eq!(parse_gpu_v2_zs_tol(Some(""), 1e-3).unwrap(), 1e-3);
+        assert_eq!(parse_gpu_v2_zs_tol(Some("2e-3"), 1e-4).unwrap(), 2e-3);
+        assert!(parse_gpu_v2_zs_tol(Some("0"), 1e-4).is_err());
+        assert!(parse_gpu_v2_zs_tol(Some("-1e-4"), 1e-4).is_err());
+        assert!(parse_gpu_v2_zs_tol(Some("nan"), 1e-4).is_err());
+    }
 
     #[cfg(feature = "gpu")]
     #[test]

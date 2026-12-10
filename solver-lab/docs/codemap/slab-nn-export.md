@@ -7,6 +7,64 @@
 
 ---
 
+## 2026-12-10 根因修補 `--input-mode board_spr` / `apply_hero_floor_aug` 與 `cfvnet_turn_v3_500k_hf` 驗收
+
+### 架構
+
+透過 `ablation_100k` 對照測試與 `ddls.rs` `boundary_hero_floored_reach` 的 `eps` 掃描確認：`--rich-inputs` 中的峰值歸一化特徵 `rmax_p = r_p / max(r_p)` 會把被壓低至 `1e-5` 的英雄保底手牌推進未受 `reachable` loss 監督的 `r=0 / rmax=0` 零值死區，導致中 SPR Flop `TB-2` 退化。遂於 [python/train_cfvnet.py](../../crates/slab-nn-export/python/train_cfvnet.py) 實作兩項無副作用 opt-in 機制（維持既有 checkpoint 與 `[batch, 2920] -> [batch, 2652]` ONNX 合約不變）：
+1. `--input-mode board_spr`（預設仍為 `basic`，`--rich-inputs` 自動對應 `rich` 並禁止與 `board_spr` 混用）：在 `CfvNet._build_normalized_inputs` 僅追加 `log1p(spr)` 與 unordered 52-card `board_set`（`+53` 維），完全移除 `rmax0/rmax1`；`init_input_mode` 與 `build_checkpoint_metadata` 驗證 `--init` 一致性。
+2. `apply_hero_floor_aug`（`--hero-floor-aug` / `--hero-floor-weight` / `--hero-floor-drop-frac`）：訓練前向僅對輸入 `xb` 將每側 `<= 4%` 活躍手牌（僅當該側活躍手數 `>= 16` 且擾動不超過 `15%`）降至 `max(1e-4 * mean(r), 1e-7)`，但 `tb` 與 `reachable_output_mask` 仍取自未擾動 `(xb, yb)`，並於 `reachable` loss 對擾動手施加倍率權重（預設 `4.0`）。
+
+### 模塊
+
+- `python/train_cfvnet.py`：新增 `apply_hero_floor_aug`、`CfvNet(..., input_mode=...)`、`init_input_mode` 與 CLI 旗標 `--input-mode`、`--hero-floor-{aug,weight,drop-frac}`。
+- `python/test_train_cfvnet.py`：新增 `test_input_mode_board_spr_omits_rmax_zero_sum_and_onnx_parity`、`test_apply_hero_floor_aug_preserves_mask_and_ddls_scale`、`test_cli_board_spr_and_hero_floor_aug_smoke_train_and_init_resume`；連同 `test_eval_cfvnet.py` 全套 **39/39 通過**（`17.501s`）。
+- **重訓與全套實測（`data/cfvnet_turn_v3_500k_hf.{pt,onnx}`，RTX 5070 Ti `17m36s`）**：
+  - `eval_cfvnet.py`（`CPUExecutionProvider`）：`turn_val_flop_v3_5k` 達 **`v_rel=0.1181 / ev_rel=0.1435 / raw_y_rel=0.0722`**（`min_nz>=120 ev_rel=0.0756`、`zs_y_max=1.35e-7`），`turn_val_gpu_v2_5k` 達 **`v_rel=0.1462 / ev_rel=0.1710`**（`min_nz>=120 ev_rel=0.0581`、`zs_y_max=1.52e-7`）。
+  - `TB-5` 零和（`tb5_e3_truncated_onnx_profile_probe`）：`zero_sum_gap = -0.000002`（`-0.000000 pot`，通過）。
+  - **8 局無約束 Flop `TB-2`**（5 局 `charts.json` 寬範圍全面刷新最佳：`3bp_co_vs_btn_dry` **`4.451%`**, `3bp_bb_vs_btn_wet` **`3.583%`**, `srp_bb_vs_utg_spr9` **`8.113%`**, `srp_bb_vs_co_spr6` **`8.160%`**, `srp_bb_vs_btn_spr35` **`4.957%`**；原 3 局 `e3_flop_75` **`7.582%`**, `flop_matched_spr9` **`11.060%`**, `flop_matched_spr3` `10.061%`）。
+
+## 2026-12-10 Turn `v3` 400k GPU 擴產、`SLAB_GPU_V2_ZS_TOL` 與 `500k` ResNet 重訓及全套 Flop `TB-2` 實測
+
+### 架構
+
+於 [src/main.rs](../../crates/slab-nn-export/src/main.rs) 新增 opt-in `SLAB_GPU_V2_ZS_TOL`（`parse_gpu_v2_zs_tol`，預設值完全不變且不改 `ExportProgress` schema），解決寬範圍（`600+` 手）高 SPR（`12.0`）局在未歸一化 `validate_zero_sum_target` 的萬分之一概率 FP32 尾端中斷問題，進而完成 `400,000` 筆 `forward_flop_continuous_v3` GPU 擴產（`turn_train_flop_v3_400k`），並於 RTX 5070 Ti 完成 `500k` `ResNet + rsum_ev + rich-inputs + 576× augment-sym + MSE` 重訓（`cfvnet_turn_v3_500k`）與純 `v3` 微調（`cfvnet_turn_v3_500k_ft`）。
+
+### 模塊
+
+- `src/main.rs`：新增 `parse_gpu_v2_zs_tol` 與 `zs_tol > 1e-4` 單行 `WARN` 記錄（`--features gpu-v2 --bin slab-nn-export` **5/5 通過**，無 CUDA `cargo check` 通過）；以 `SLAB_EXPORT_RESUME=1 SLAB_GPU_V2_ZS_TOL=2e-3` 由 `268,800` 無縫續跑至 `400,000`（全檔 400k 筆 `unreach_max=0.0`, `zs_max=6.347e-4`, `zs_p999=3.913e-6`, 僅 `3/400k > 1e-4`, `pos_w < 1.0 = 100%`）。
+- **模型評測結果**：
+  - `eval_cfvnet.py`（`CPUExecutionProvider`）：`v3_500k` 於 `v3_5k` 達 **`v_rel=0.1374 / ev_rel=0.1640 / raw_y_rel=0.0929`**（`min_nz>=120 ev_rel=0.0816`, `zs_y_max=2.27e-7`），於 `v2_5k` 達 **`0.1763 / 0.2051`**；`v3_500k_ft` 於 `v3_5k` 達 `0.1382 / 0.1641 / raw_y_rel=0.0621`。
+  - **Flop DDLS `TB-5` / `TB-2`**：`TB-5` 零和 `-0.000000 pot`；5 局寬範圍 `TB-2` 中，高 SPR 與極寬局明顯改善（`srp_bb_vs_utg_spr9` `18.736%->11.892%`, `srp_bb_vs_co_spr6` `11.987%->7.833%`, `srp_bb_vs_btn_spr35` `8.956%->5.686%`），但中 SPR 局仍為 `7.1%–14.1%`（`3bp_bb_vs_btn_wet` `13.052%`, `flop_matched_spr3` `14.039%` vs `new_100k` `5.277%`），顯示靜態 Turn EV RMSE 減半後，Flop DDLS 仍受其他架構或邊界特徵因子牽制（見後續規劃分析）。
+
+## 2026-12-09 獨立 CPU ONNX 批次評測工具 `eval_cfvnet.py`（本機 Qwen4 委派實測＋審查修補）
+
+### 架構
+
+於 `python/` 新增獨立的 CPU-only ONNX 批次評測 CLI [python/eval_cfvnet.py](../../crates/slab-nn-export/python/eval_cfvnet.py) 與測試 [python/test_eval_cfvnet.py](../../crates/slab-nn-export/python/test_eval_cfvnet.py)（不改動 [python/train_cfvnet.py](../../crates/slab-nn-export/python/train_cfvnet.py) 或 Rust 端）。固定以 `onnxruntime` `CPUExecutionProvider` 推論，複用 `read_manifest` / `open_memmap` 惰性映射並於完成後主動 `close_memmap`，在 `StreamingEvaluator` 中以 `float64` 串流累積整體及 `SPR`、`min_nz` 分桶指標，任何設定或數值異常皆 fail-closed 中止。本機 `Qwen4-35B-A3B` 於第一次委派因輪數上限先產出含死碼與多處累積錯誤的第一版，經主代理完整審查修補與補寫測試後定版。
+
+### 模塊
+
+- `python/eval_cfvnet.py`：`parse_models`、`parse_vals`（自動去 `.bin/.json` 再取預設名稱）、`check_onnx_dims`、`StreamingEvaluator`（`v_rel`、`ev_rel`、`raw_y_rel`、`unreach_max`、`zs_y_{max,p99}`、`spot_ev_rmse_{p50,p95}` 與 `SPR`/`min_nz` 分桶）、`eval_pair`、`print_dataset_table`、`main`（支援 `--batch`、`--limit`、`--json-out`）。
+- `python/test_eval_cfvnet.py`：`EvalCfvnetMathTest` 與 `EvalCfvnetCliTest`（**4/4 通過**，`2.565s`），連同 `test_train_cfvnet.py`（**32/32 通過**，`13.193s`）全綠；實測 `new_100k` 與 `ablation_100k` 於 `v2_5k`、`v3_5k` 與先前記錄 4 位小數完全吻合。
+
+## 2026-12-09 Turn `v3` 連續寬範圍取樣器、`flop_aligned` SPR 與 CFVnet ResNet / `rsum_ev` / 對稱增強升級 ＋ 5k 金絲雀與 100k 消融
+
+### 架構
+
+在不更動既有預設（`initial_weights_v1`、`VARSPR default`、`raw`/`mlp`/`mse`）與 ONNX `[batch, 2920] -> [batch, 2652]` 合約的前提下，從資料分佈與神經網路訓練兩端補齊寬範圍 Flop DDLS 的 OOD 與梯度縮放缺陷：
+1. **Exporter `v3` 資料分佈**（[src/lib.rs](../../crates/slab-nn-export/src/lib.rs)、[src/main.rs](../../crates/slab-nn-export/src/main.rs)）：`forward_flop_continuous_weights_v3`（`SLAB_REACH_MODE=forward_flop_continuous_v3`）以 `build_orbit_components` / `prune_incompatible_orbits` 保持 100% 河牌花色同構，移除 500 手上限並在 5 個 post-Flop 區間產生全連續權重（含 `1e-4` log-uniform 英雄保底尾部）；`SLAB_VARSPR_MODE=flop_aligned` 按 `20% [0.25,1) / 45% [1,4) / 35% [4,12]` 分佈籌碼深度。
+2. **Trainer 表徵與正則升級**（[python/train_cfvnet.py](../../crates/slab-nn-export/python/train_cfvnet.py)）：新增 `--target-mode rsum_ev`（以 `ev = y * rsum` 訓練，避免 `1 + spr` 把高 SPR 標籤壓縮 `4.4×`）、Pre-LN `ResBlock`（`--arch resnet`）、`--rich-inputs`（追加 `r_p / max(r_p)`、`log1p(spr)` 與 52-card board set）、`--loss-fn huber`、`--warmup-epochs`、`--augment-sym`（GPU 上即時做 `24×` 花色置換 × `24×` Turn 牌面 slot 置換 = `576×` 等價增強）及多 shard `--val-frac 1.0`。
+
+### 模塊
+
+- `src/lib.rs`：新增 `REACH_MODE_FORWARD_FLOP_CONTINUOUS_V3`、`build_orbit_components`、`prune_incompatible_orbits`、`sample_v3_component_weight`、`forward_flop_continuous_weights_v3`、`apply_forward_flop_continuous_v3` 及測試 `forward_flop_continuous_v3_preserves_orbits_and_covers_wide_continuous_weights`（`--features gpu,gpu-v2 --lib` 通過）；原 `v2_orbit` 位元不變。
+- `src/main.rs`：新增 `VARSPR_MODE_DEFAULT` / `VARSPR_MODE_FLOP_ALIGNED`、`parse_varspr_mode`、`varspr_tree_config_with_mode`、`is_sparse_masked_reach_mode`、`apply_reach_mode_to_game`、`ExportProgress::with_varspr_mode` 及測試 `varspr_flop_aligned_distribution_and_progress_compatibility`（`--features gpu-v2 --bin slab-nn-export` **5/5 通過**；無 CUDA `cargo check` 通過）。
+- `python/train_cfvnet.py` & `python/test_train_cfvnet.py`：新增 `raw_to_ev_{np,torch}`、`streaming_rsum_ev_stats`、`build_poker_sym_tables`、`augment_pbs_batch`、`ResBlock`、`init_arch_variant` 與 `ResNetRsumEvAndSymmetryTest`（全套 **32/32 通過**，`12.426s`）。
+- **實測基準**：
+  - `turn_val_flop_v3_5k`（5,000 筆 GPU v2 `gpu-v2` 匯出）：耗時 `347.151s`（**`14.403 rec/s`**），`unreach_max=0.0`, `zs_max=6.528e-06`, `min_nz>=120` `8.20%`, `max_nz>500` `3.72%`, `SPR [0,1)/[1,4)/[4,12.5)` = `19.62%/45.36%/35.02%`, `pos_w < 1.0` `100%`（`<0.05` `15.43%`）。
+  - `cfvnet_turn_v2_100k_ablation.{pt,onnx}`（舊 100k 資料、`4m43s`）：`v2_5k` `v_rel 0.2950->0.2676`, `ev_rel 0.3446->0.3038`, `min_nz>=120 ev_rel 0.2101->0.1331`；`v3_5k` `v_rel 0.2629->0.2218`, `ev_rel 0.3128->0.2612`, `raw_y_rel 0.4103->0.1557`；Flop `TB-2` 兩局探針：`srp_bb_vs_utg_spr9` `18.736%->14.644%`、`3bp_co_vs_btn_dry` `6.441%->7.785%`。
+
 ## 2026-12-09 接入 `slab-gpu-v2` 跨顯卡自動調校與 VRAM/WDDM 自配置
 
 ### 架構

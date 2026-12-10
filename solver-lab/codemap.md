@@ -1,5 +1,51 @@
 # codemap — solver-lab(自足導覽)
 
+## 2026-12-10 Root-cause fix (`board_spr` + `--hero-floor-aug`) & `cfvnet_turn_v3_500k_hf` verification
+
+### Architecture
+
+Diagnosed the `v3_500k` mid-SPR Flop `TB-2` regression via `ablation_100k` controls and `eps`-sweep probing: `rmax_p = r_p / max(r_p)` inside `--rich-inputs` collapsed folded hands (`eps=1e-5` under `ddls.rs` `boundary_hero_floored_reach`) toward the unsupervised `r=0` zero output. Added `--input-mode board_spr` (keeping `log1p(spr)` + 52-card `board_set`, omitting `rmax`), `init_input_mode`, and `--hero-floor-aug` (`apply_hero_floor_aug`) in [train_cfvnet.py](crates/slab-nn-export/python/train_cfvnet.py) while preserving legacy checkpoints and the `[batch, 2920] -> [batch, 2652]` ONNX contract. See [slab-nn-export](docs/codemap/slab-nn-export.md).
+
+### Modules
+
+- [slab-nn-export](docs/codemap/slab-nn-export.md): upgraded `python/train_cfvnet.py` (`--input-mode`, `init_input_mode`, `apply_hero_floor_aug`, `--hero-floor-{aug,weight,drop-frac}`) & `python/test_train_cfvnet.py` (**39/39** Python unit tests passed in `17.501s`); trained `data/cfvnet_turn_v3_500k_hf.{pt,onnx}` (`500k`, `17m36s` on RTX 5070 Ti, ONNX real-row parity `2.38e-6`).
+- `eval_cfvnet.py` (`CPUExecutionProvider`): `v3_500k_hf` set best marks on both validation shards — `v3_5k` `v_rel=0.1181 / ev_rel=0.1435 / raw_y_rel=0.0722` (`min_nz>=120 ev_rel=0.0756`) and `v2_5k` `0.1462 / 0.1710` (`min_nz>=120 ev_rel=0.0581`, `zs_y_max <= 1.52e-7`, `unreach_max=0.0`).
+- Flop `TB-5` zero-sum (`v3_500k_hf`): `-0.000000 pot`. Flop `TB-2` unconstrained: beat all predecessors across all 5 `charts.json` wide spots (`3bp_co_vs_btn_dry` **`4.451%`**, `3bp_bb_vs_btn_wet` **`3.583%`**, `srp_bb_vs_utg_spr9` **`8.113%`**, `srp_bb_vs_co_spr6` **`8.160%`**, `srp_bb_vs_btn_spr35` **`4.957%`**) plus `e3_flop_75` **`7.582%`** & `flop_matched_spr9` **`11.060%`** (`flop_matched_spr3` improved `14.039%->10.061%`, vs `new_100k 5.277%`).
+
+## 2026-12-10 Turn `v3` 400k GPU export, `500k` ResNet training & full Flop `TB-2` / `TB-5` audit
+
+### Architecture
+
+Added opt-in `SLAB_GPU_V2_ZS_TOL` (`parse_gpu_v2_zs_tol`) in [main.rs](crates/slab-nn-export/src/main.rs) (keeping default `1e-4` / BF16 `1e-3` and `ExportProgress` schema unchanged so `SLAB_EXPORT_RESUME=1` resumed seamlessly from `268,800` after a rare `gap=4.656e-4` high-SPR wide-spot FP32 tail) to complete `data/turn_train_flop_v3_400k.{bin,json}` (`400,000` continuous post-Flop spots) and train `500k` `cfvnet_turn_v3_500k.{pt,onnx}` (`ResNet w=2048 d=4 + rsum_ev + zero-sum-head + rich-inputs + 576× augment-sym + MSE`) plus pure-`v3` fine-tune `cfvnet_turn_v3_500k_ft.{pt,onnx}`. See [slab-nn-export](docs/codemap/slab-nn-export.md).
+
+### Modules
+
+- [slab-nn-export](docs/codemap/slab-nn-export.md): `parse_gpu_v2_zs_tol` & warning gate in `src/main.rs` (**5/5** bin tests + no-CUDA `cargo check` passed); `turn_train_flop_v3_400k` completed cleanly (`400k` spots, `~15.3 rec/s` combined, `unreach_max=0.0`, `zs_max=6.347e-4`, `zs_p999=3.913e-6`, `3/400k > 1e-4`, `pos_w < 1.0 = 100%`).
+- `eval_cfvnet.py` (`CPUExecutionProvider`): `v3_500k` cut Turn `v_rel`/`ev_rel` to **`0.1374 / 0.1640`** on `v3_5k` (`min_nz>=120 ev_rel=0.0816`, vs `new_100k` `0.2629 / 0.3128`) and **`0.1763 / 0.2051`** on `v2_5k` (`zs_y_max <= 2.27e-7`).
+- Flop `TB-5` zero-sum (`v3_500k`): `-0.000000 pot`. Flop `TB-2` unconstrained stress: wide/high-SPR spots dropped sharply (`srp_bb_vs_utg_spr9` `18.736%->11.892%`, `srp_bb_vs_co_spr6` `11.987%->7.833%` `ft`, `srp_bb_vs_btn_spr35` `8.956%->5.686%`, `flop_matched_spr9` `46.183%->16.354%`, `e3_flop_75` `16.015%->9.463%`), while medium-SPR spots stayed `5.7%–14.1%` (`3bp_bb_vs_btn_wet` `7.774%->13.052%`, `flop_matched_spr3` `5.277%->14.039%`), still above `2.0% GO`.
+
+## 2026-12-09 Standalone CPU ONNX batch evaluator (`eval_cfvnet.py`)
+
+### Architecture
+
+Added [eval_cfvnet.py](crates/slab-nn-export/python/eval_cfvnet.py) and [test_eval_cfvnet.py](crates/slab-nn-export/python/test_eval_cfvnet.py) under `crates/slab-nn-export/python/` (initially drafted by local `Qwen4-35B-A3B` via `run_local_subagent`, then reviewed, cleaned of dead placeholders, and fixed by the main agent without touching `train_cfvnet.py` or Rust crates). Strictly enforces `CPUExecutionProvider`, streams `np.memmap` shards via `StreamingEvaluator` in `float64`, explicitly releases Windows mmap handles, and fails closed on invalid manifests/dims/NaN outputs. See [slab-nn-export](docs/codemap/slab-nn-export.md).
+
+### Modules
+
+- [slab-nn-export](docs/codemap/slab-nn-export.md): added `python/eval_cfvnet.py` (`StreamingEvaluator`, `eval_pair`, `parse_models`/`parse_vals`, SPR & `min_nz` bucketing, `--limit`, `--json-out`) and `python/test_eval_cfvnet.py`; **4/4** `test_eval_cfvnet.py` and **32/32** `test_train_cfvnet.py` passed on CPU, and real ONNX CPU eval (`new_100k`, `ablation_100k` across `v2_5k`, `v3_5k`) matched 4-decimal ground truth identically.
+
+## 2026-12-09 Turn `v3` continuous post-Flop sampler, CFVnet ResNet / `rsum_ev` / symmetry augmentation & 5k canary ablation
+
+### Architecture
+
+Upgraded [slab-nn-export](docs/codemap/slab-nn-export.md) on both data generation and training without altering the `[batch, 2920] -> [batch, 2652]` ONNX contract or legacy defaults: (1) added opt-in `SLAB_REACH_MODE=forward_flop_continuous_v3` and `SLAB_VARSPR_MODE=flop_aligned` in `crates/slab-nn-export/src/{lib.rs,main.rs}` to eliminate the 500-hand cap, 95% binary weights, and `SPR < 1` skew of `v2_orbit`; and (2) upgraded `python/train_cfvnet.py` with opt-in `--target-mode rsum_ev` (avoiding `1 + spr` gradient shrinkage at high SPR), Pre-LN `--arch resnet`, `--rich-inputs`, `--loss-fn huber`, `--warmup-epochs`, `--augment-sym` (`24×` suit perm × `24×` Turn board-slot perm = `576×`), and multi-shard `--val-frac 1.0`.
+
+### Modules
+
+- [slab-nn-export](docs/codemap/slab-nn-export.md): added `REACH_MODE_FORWARD_FLOP_CONTINUOUS_V3` (`forward_flop_continuous_weights_v3`, `apply_forward_flop_continuous_v3`), `SLAB_VARSPR_MODE=flop_aligned` (`varspr_tree_config_with_mode`, `ExportProgress.varspr_mode`), and unit tests (`forward_flop_continuous_v3_preserves_orbits_and_covers_wide_continuous_weights`, `varspr_flop_aligned_distribution_and_progress_compatibility`); **5/5** bin tests and **32/32** `test_train_cfvnet.py` tests passed.
+- 5k `v3` GPU canary (`data/turn_val_flop_v3_5k.{bin,json}`): **`347.151s`** (**`14.403 rec/s`** on RTX 5070 Ti WDDM), `unreach_max=0.0`, `zs_max=6.528e-6`, `min_nz>=120` `8.20%`, `max_nz>500` `3.72%`, `pos_w < 1.0` `100%`.
+- 100k ablation (`cfvnet_turn_v2_100k_ablation.onnx`, trained only on `v2_100k`) vs `new_100k`: `v2_5k` `v_rel 0.2950->0.2676`, `ev_rel 0.3446->0.3038`; unseen `v3_5k` `v_rel 0.2629->0.2218`, `ev_rel 0.3128->0.2612`, `raw_y_rel 0.4103->0.1557`; Flop `TB-2` `srp_bb_vs_utg_spr9` `18.736%->14.644%`, `3bp_co_vs_btn_dry` `6.441%->7.785%`.
+
 ## 2026-12-09 Unconstrained `TB-2` fix, hero zero-reach floor, exact-continuation & 5-spot wide Flop stress benchmark
 
 ### Architecture
