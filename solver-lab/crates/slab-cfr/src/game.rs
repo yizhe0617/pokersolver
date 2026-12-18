@@ -15,6 +15,8 @@
 
 use std::mem::MaybeUninit;
 
+use rayon::prelude::*;
+
 use slab_core::{
     game::{
         Game, GameNode, StrengthItem, PLAYER_CHANCE_FLAG, PLAYER_FOLD_FLAG, PLAYER_MASK,
@@ -1542,6 +1544,31 @@ impl SlabGame {
         ret
     }
 
+    /// Fill consecutive valid hero rows for one river board. Row offsets have
+    /// already been assigned in board/hero order; no task changes their layout.
+    fn fill_bunching_river_rows(
+        out: &mut [f32],
+        board_mask: u64,
+        player_masks: &[u64],
+        opponent_masks: &[u64],
+        data: &slab_bunching::BunchingData,
+    ) {
+        if opponent_masks.is_empty() {
+            return;
+        }
+        let valid_players = player_masks.iter().filter(|&&m| m & board_mask == 0);
+        for (row, &player_mask) in out.chunks_exact_mut(opponent_masks.len()).zip(valid_players) {
+            let dead = player_mask | board_mask;
+            for (weight, &opponent_mask) in row.iter_mut().zip(opponent_masks) {
+                *weight = if dead & opponent_mask != 0 {
+                    0.0
+                } else {
+                    data.result_6cards(dead | opponent_mask)
+                };
+            }
+        }
+    }
+
     /// bunching effect 內部實作(river / turn / flop-initial 的 num 表 + **turn/flop equity 係數表**)。
     /// 📌 base.rs:805-1185(全段:river+turn+flop num 路徑 + turn/flop equity 係數表)。
     /// 係數表(995-1185)只供 interpreter `equity()` 讀回端、不在 CFR solve 路徑。
@@ -1685,11 +1712,20 @@ impl SlabGame {
         //      num_combinations 寫)→ 欄位層級借用拆分,免 clone。
         let table_size = 52 * 51 / 2;
         for player in 0..2 {
-            let player_cards = &self.private_cards[player];
-            let opponent_cards = &self.private_cards[player ^ 1];
+            let player_masks: Vec<u64> = self.private_cards[player]
+                .iter()
+                .map(|&(a, b)| (1u64 << a.index()) | (1u64 << b.index()))
+                .collect();
+            let opponent_masks: Vec<u64> = self.private_cards[player ^ 1]
+                .iter()
+                .map(|&(a, b)| (1u64 << a.index()) | (1u64 << b.index()))
+                .collect();
             // 同構消去的 river(外層 turn 花色定址);river-initial 時全空 → skip 為 no-op。
             let iso_card_river = &self.isomorphism_card_river;
             let mut per_pair: Vec<Vec<usize>> = vec![Vec::new(); table_size];
+            let mut plans = Vec::new();
+            let arena_start = arena.len();
+            let mut end_offset = arena_start;
 
             for board1 in 0u8..52 {
                 let bit_board1: u64 = 1u64 << board1;
@@ -1718,28 +1754,57 @@ impl SlabGame {
                     //    result_6cards 內部 compress_mask 處理)。
                     let board_mask = bit_board1 | bit_board2;
                     let pair_idx = card_pair_to_index(board1, board2);
-                    let mut outer = Vec::with_capacity(player_cards.len());
-
-                    for &(c1, c2) in player_cards {
-                        let player_mask: u64 = (1u64 << c1.index()) | (1u64 << c2.index());
+                    let mut outer = Vec::with_capacity(player_masks.len());
+                    let board_start = end_offset;
+                    for &player_mask in &player_masks {
                         if player_mask & board_mask != 0 {
-                            outer.push(0usize); // 英雄手與公牌衝突 → offset 0 哨兵
-                            continue;
-                        }
-                        outer.push(arena.len());
-                        for &(c3, c4) in opponent_cards {
-                            let opponent_mask: u64 = (1u64 << c3.index()) | (1u64 << c4.index());
-                            if (player_mask | board_mask) & opponent_mask != 0 {
-                                arena.push(0.0); // 對手手衝突 → 權重 0(offset 仍有效)
-                            } else {
-                                // 6-card mask = hero(2)|villain(2)|turn|river。📌 base.rs:966
-                                let mask = player_mask | opponent_mask | board_mask;
-                                arena.push(data.result_6cards(mask));
-                            }
+                            outer.push(0);
+                        } else {
+                            outer.push(end_offset);
+                            end_offset = match end_offset.checked_add(opponent_masks.len()) {
+                                Some(offset) => offset,
+                                None => {
+                                    self.reset_bunching_effect();
+                                    return Err("set_bunching_effect:river arena size overflow".into());
+                                }
+                            };
                         }
                     }
+                    plans.push((board_mask, end_offset - board_start));
                     per_pair[pair_idx] = outer;
                 }
+            }
+
+            // Allocate the final region once, then split it into disjoint board
+            // slices. No intermediate copy of the potentially large river arena.
+            if arena.try_reserve_exact(end_offset - arena_start).is_err() {
+                self.reset_bunching_effect();
+                return Err("set_bunching_effect:river arena allocation failed".into());
+            }
+            arena.resize(end_offset, 0.0);
+            // Small tables do not amortize per-board Rayon task overhead.
+            if plans.len() <= 1 || end_offset - arena_start < 1_000_000 {
+                let mut remaining = &mut arena[arena_start..];
+                for &(board_mask, len) in &plans {
+                    let (out, rest) = remaining.split_at_mut(len);
+                    remaining = rest;
+                    Self::fill_bunching_river_rows(
+                        out, board_mask, &player_masks, &opponent_masks, data,
+                    );
+                }
+            } else {
+                rayon::scope(|scope| {
+                    let mut remaining = &mut arena[arena_start..];
+                    let players = &player_masks;
+                    let opponents = &opponent_masks;
+                    for &(board_mask, len) in &plans {
+                        let (out, rest) = remaining.split_at_mut(len);
+                        remaining = rest;
+                        scope.spawn(move |_| {
+                            Self::fill_bunching_river_rows(out, board_mask, players, opponents, data);
+                        });
+                    }
+                });
             }
 
             // **river-initial 才**在此算 bunching_num_combinations(turn-initial 已於 3-f 算)。
@@ -1762,7 +1827,7 @@ impl SlabGame {
         }
 
         // 3-i. turn equity 係數表(turn/flop-initial;interpreter equity 讀回用)。📌 base.rs:995-1102。
-        //      **單執行緒**:各 turn 獨立 → 結果與 oracle `into_par_iter().map()` 逐一致(無 atomic)。
+        //      各 turn 獨立平行計算，以 turn 索引順序收集；每個 turn 內的 river 累加順序不變。
         //      對每張 turn,遍歷所有 river,把「贏(+)/輸(−)/平(0)」的 num_river 權益**預聚合**、
         //      被 X2 同構消去的 river 用 `isomorphism_swap_river` 還原到代表 river 再累加,最後 ÷(44−dead)。
         for player in 0..2 {
@@ -1770,14 +1835,12 @@ impl SlabGame {
             let opponent_len = self.private_cards[player ^ 1].len();
             let player_len = player_cards.len();
 
-            let mut buf: Vec<Vec<Vec<f64>>> = Vec::with_capacity(52);
-            for turn in 0u8..52 {
+            let build_turn = |turn: u8| {
                 let bit_turn = 1u64 << turn;
                 if bit_turn & (flop_mask | skip_turn_mask) != 0
                     || fixed_turn.is_some_and(|t| t != turn)
                 {
-                    buf.push(Vec::new());
-                    continue;
+                    return Vec::new();
                 }
 
                 // outer[英雄手] = vec![0.0; opponent_len](撞 turn 的手 → 空)。📌 base.rs:1014-1021
@@ -1864,8 +1927,14 @@ impl SlabGame {
                         *c /= num_possible_river;
                     }
                 }
-                buf.push(outer);
-            }
+                outer
+            };
+            let buf: Vec<Vec<Vec<f64>>> =
+                if fixed_turn.is_none() && player_len.saturating_mul(opponent_len) >= 4096 {
+                    (0u8..52).into_par_iter().map(build_turn).collect()
+                } else {
+                    (0u8..52).map(build_turn).collect()
+                };
             self.bunching_coef_turn[player] = Self::push_vec_to_arena_f64(&mut arena, buf);
         }
 
@@ -4089,6 +4158,73 @@ mod tests {
                 (freq - oracle_f).abs() < 0.02,
                 "action {a} freq slab={freq} oracle={oracle_f}"
             );
+        }
+    }
+
+    // Check exact layout, values, and deterministic coefficient accumulation on
+    // both rainbow and suit-isomorphic boards. The weight oracle below enumerates
+    // legal hero/opponent pairs directly in the original river-board order.
+    #[test]
+    #[ignore = "heavy: builds full C(49,6) bunching weights"]
+    fn bunching_parallel_arena_matches_serial_weights_and_thread_count() {
+        const FOLD_RANGE: &str =
+            "22+,A2s+,A8o+,K9s+,KTo+,Q9s+,QJo,J9s+,T9s,98s,87s,76s,65s,54s";
+        let serial = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        let parallel = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+        for (mut cfg, tree) in [
+            (make_flop_card_config(), make_flop_action_tree()),
+            (make_mono_flop_card_config(), make_mono_flop_action_tree()),
+        ] {
+            cfg.range = [
+                "66+,A9s+,KTs+,QTs+,JTs".parse().unwrap(),
+                "55+,A8s+,K9s+,QTs+,JTs".parse().unwrap(),
+            ];
+            let mut data = slab_bunching::BunchingData::new(
+                &[FOLD_RANGE.parse().unwrap()],
+                cfg.flop,
+            )
+            .unwrap();
+            data.process();
+            let mut game = SlabGame::new(cfg, tree).unwrap();
+            serial.install(|| game.set_bunching_effect(&data)).unwrap();
+            assert!(game.private_cards[0].len() * game.private_cards[1].len() >= 4096);
+            let arena = game.bunching_arena.clone();
+            let river = game.bunching_num_river.clone();
+            let coef = game.bunching_coef_turn.clone();
+            parallel.install(|| game.set_bunching_effect(&data)).unwrap();
+            assert_eq!(river, game.bunching_num_river);
+            assert_eq!(coef, game.bunching_coef_turn);
+            assert_eq!(arena.len(), game.bunching_arena.len());
+            assert!(arena.iter().zip(&game.bunching_arena).all(|(a, b)| a.to_bits() == b.to_bits()));
+
+            for player in 0..2 {
+                for b1 in 0u8..52 {
+                    for b2 in (b1 + 1)..52 {
+                        let offsets = &river[player][card_pair_to_index(b1, b2)];
+                        if offsets.is_empty() {
+                            continue;
+                        }
+                        let board = (1u64 << b1) | (1u64 << b2);
+                        for (&offset, &(a, b)) in offsets.iter().zip(&game.private_cards[player]) {
+                            let hero = (1u64 << a.index()) | (1u64 << b.index());
+                            if hero & board != 0 {
+                                assert_eq!(offset, 0);
+                                continue;
+                            }
+                            assert_ne!(offset, 0);
+                            for (j, &(c, d)) in game.private_cards[player ^ 1].iter().enumerate() {
+                                let opponent = (1u64 << c.index()) | (1u64 << d.index());
+                                let expected = if opponent & (hero | board) != 0 {
+                                    0.0
+                                } else {
+                                    data.result_6cards(hero | opponent | board)
+                                };
+                                assert_eq!(arena[offset + j].to_bits(), expected.to_bits());
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 

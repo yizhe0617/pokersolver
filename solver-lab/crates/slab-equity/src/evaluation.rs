@@ -29,20 +29,21 @@ pub fn terminal_fold(
     same_hand_index: &[u16],
 ) {
     let mut cfreach_sum = 0.0f64;
-    let mut cfreach_minus = [0.0f64; 52];
+    // Card indices are 0..52. Padding to 64 lets the compiler eliminate
+    // blocker bounds checks via & 63 without changing any valid card index.
+    let mut cfreach_minus = [0.0f64; 64];
 
     // 📌 H4 前處理(evaluation.rs:58-69):一次掃描對手 cfreach,
     // 建好 cfreach_sum 與各牌阻擋量 cfreach_minus[52](否則退化 O(N²))。
     for &i in opponent_indices {
         let i = i as usize;
+        // Adding zero reach is a no-op; avoid a data-dependent branch.
         let cfreach_i = cfreach[i];
-        if cfreach_i != 0.0 {
-            let (c1, c2) = opponent_cards[i];
-            let v = cfreach_i as f64;
-            cfreach_sum += v;
-            cfreach_minus[c1.index() as usize] += v;
-            cfreach_minus[c2.index() as usize] += v;
-        }
+        let (c1, c2) = opponent_cards[i];
+        let v = cfreach_i as f64;
+        cfreach_sum += v;
+        cfreach_minus[(c1.index() as usize) & 63] += v;
+        cfreach_minus[(c2.index() as usize) & 63] += v;
     }
 
     // 📌 evaluation.rs:71-73
@@ -62,8 +63,8 @@ pub fn terminal_fold(
         };
         // 包含-排除:總和 + 同手 − 阻 c1 − 阻 c2
         let reach = cfreach_sum + cfreach_same
-            - cfreach_minus[c1.index() as usize]
-            - cfreach_minus[c2.index() as usize];
+            - cfreach_minus[(c1.index() as usize) & 63]
+            - cfreach_minus[(c2.index() as usize) & 63];
         result[i] = (payoff * reach) as f32;
     }
 }
@@ -89,7 +90,9 @@ pub fn terminal_showdown_norake(
     let valid_player_strength = &player_strength[1..player_strength.len() - 1];
 
     let mut cfreach_sum = 0.0f64;
-    let mut cfreach_minus = [0.0f64; 52];
+    // Card indices are 0..52. Padding to 64 lets the compiler eliminate
+    // blocker bounds checks via & 63 without changing any valid card index.
+    let mut cfreach_minus = [0.0f64; 64];
 
     // ── Pass 1(forward):對手**嚴格較弱** → hero 贏 amount_win ──
     // 📌 來源 evaluation.rs:102-124
@@ -98,19 +101,17 @@ pub fn terminal_showdown_norake(
         while opponent_strength[i].strength < strength {
             let opp_idx = opponent_strength[i].index as usize;
             let cfreach_i = cfreach[opp_idx];
-            if cfreach_i != 0.0 {
-                let (c1, c2) = opponent_cards[opp_idx];
-                let v = cfreach_i as f64;
-                cfreach_sum += v;
-                cfreach_minus[c1.index() as usize] += v;
-                cfreach_minus[c2.index() as usize] += v;
-            }
+            let (c1, c2) = opponent_cards[opp_idx];
+            let v = cfreach_i as f64;
+            cfreach_sum += v;
+            cfreach_minus[(c1.index() as usize) & 63] += v;
+            cfreach_minus[(c2.index() as usize) & 63] += v;
             i += 1;
         }
         let (c1, c2) = player_cards[index as usize];
         let reach = cfreach_sum
-            - cfreach_minus[c1.index() as usize]
-            - cfreach_minus[c2.index() as usize];
+            - cfreach_minus[(c1.index() as usize) & 63]
+            - cfreach_minus[(c2.index() as usize) & 63];
         result[index as usize] = (amount_win * reach) as f32;
     }
 
@@ -124,19 +125,17 @@ pub fn terminal_showdown_norake(
         while opponent_strength[i].strength > strength {
             let opp_idx = opponent_strength[i].index as usize;
             let cfreach_i = cfreach[opp_idx];
-            if cfreach_i != 0.0 {
-                let (c1, c2) = opponent_cards[opp_idx];
-                let v = cfreach_i as f64;
-                cfreach_sum += v;
-                cfreach_minus[c1.index() as usize] += v;
-                cfreach_minus[c2.index() as usize] += v;
-            }
+            let (c1, c2) = opponent_cards[opp_idx];
+            let v = cfreach_i as f64;
+            cfreach_sum += v;
+            cfreach_minus[(c1.index() as usize) & 63] += v;
+            cfreach_minus[(c2.index() as usize) & 63] += v;
             i -= 1;
         }
         let (c1, c2) = player_cards[index as usize];
         let reach = cfreach_sum
-            - cfreach_minus[c1.index() as usize]
-            - cfreach_minus[c2.index() as usize];
+            - cfreach_minus[(c1.index() as usize) & 63]
+            - cfreach_minus[(c2.index() as usize) & 63];
         result[index as usize] += (amount_lose * reach) as f32;
     }
 }
@@ -155,21 +154,21 @@ pub fn terminal_showdown_norake(
 
 /// Σ src1[i]·src2[i],chunk-8 以 f64 累加後轉 f32(對齊 oracle 的浮點累加順序)。
 /// 📌 來源 sliceop.rs:150-177(逐字;以安全索引取代 `get_unchecked`)。
-/// 不變式:`src2.len() >= src1.len()`(由呼叫端保證;以 `src1.len()` 為界)。
+/// 不變式:`src2.len() >= src1.len()`(由呼叫端保證;先裁切成相同長度，以固定 8 lane 陣列消去熱迴圈邊界檢查)。
 #[inline]
 pub fn inner_product(src1: &[f32], src2: &[f32]) -> f32 {
     const CHUNK: usize = 8;
-    let len = src1.len();
-    let len_chunk = len / CHUNK * CHUNK;
+    let (blocks1, tail1) = src1.as_chunks::<CHUNK>();
+    let (blocks2, tail2) = src2[..src1.len()].as_chunks::<CHUNK>();
     let mut acc = [0.0f64; CHUNK];
 
-    for i in (0..len_chunk).step_by(CHUNK) {
+    for (x, y) in blocks1.iter().zip(blocks2) {
         for j in 0..CHUNK {
-            acc[j] += (src1[i + j] * src2[i + j]) as f64;
+            acc[j] += (x[j] * y[j]) as f64;
         }
     }
-    for i in len_chunk..len {
-        acc[0] += (src1[i] * src2[i]) as f64;
+    for (&x, &y) in tail1.iter().zip(tail2) {
+        acc[0] += (x * y) as f64;
     }
 
     acc.iter().sum::<f64>() as f32
@@ -180,7 +179,7 @@ pub fn inner_product(src1: &[f32], src2: &[f32]) -> f32 {
 /// 📌 來源 sliceop.rs:179-237(逐字)。showdown 用法:src1=cfreach、src2=arena_slice、
 ///    cond=對手強度向量、threshold=英雄該手強度、less=amount_win、greater=amount_lose、equal=amount_tie
 ///    →「對手較弱(強度<英雄)→英雄贏」。
-/// 不變式:`src2.len() >= len` 且 `cond.len() >= len`,len = `src1.len()`。
+/// 不變式:`src2.len() >= len` 且 `cond.len() >= len`,len = `src1.len()`。先裁切並分成固定 8 lane 陣列，保留原累加順序。
 #[inline]
 #[allow(clippy::too_many_arguments)]
 pub fn inner_product_cond(
@@ -193,30 +192,25 @@ pub fn inner_product_cond(
     equal: f32,
 ) -> f32 {
     const CHUNK: usize = 8;
-    let len = src1.len();
-    let len_chunk = len / CHUNK * CHUNK;
+    let (blocks1, tail1) = src1.as_chunks::<CHUNK>();
+    let (blocks2, tail2) = src2[..src1.len()].as_chunks::<CHUNK>();
+    let (cond_blocks, cond_tail) = cond[..src1.len()].as_chunks::<CHUNK>();
     let mut acc = [0.0f64; CHUNK];
 
-    for i in (0..len_chunk).step_by(CHUNK) {
+    for ((x, y), c) in blocks1.iter().zip(blocks2).zip(cond_blocks) {
         for j in 0..CHUNK {
-            let x = src1[i + j];
-            let y = src2[i + j];
-            let c = cond[i + j];
             #[allow(clippy::comparison_chain)]
-            let z = if c < threshold {
+            let z = if c[j] < threshold {
                 less
-            } else if c > threshold {
+            } else if c[j] > threshold {
                 greater
             } else {
                 equal
             };
-            acc[j] += (x * y * z) as f64;
+            acc[j] += (x[j] * y[j] * z) as f64;
         }
     }
-    for i in len_chunk..len {
-        let x = src1[i];
-        let y = src2[i];
-        let c = cond[i];
+    for ((&x, &y), &c) in tail1.iter().zip(tail2).zip(cond_tail) {
         #[allow(clippy::comparison_chain)]
         let z = if c < threshold {
             less
@@ -297,6 +291,139 @@ pub fn evaluate_showdown_bunching(
 mod tests {
     use super::*;
     use slab_core::{Card, Rank, Suit};
+
+    #[test]
+    fn bunching_inner_products_preserve_accumulation_order() {
+        let x: Vec<f32> = (0..1326).map(|i| ((i % 19) as f32 - 9.0) / 13.0).collect();
+        let y: Vec<f32> = (0..1330).map(|i| ((i % 23) as f32 - 11.0) / 17.0).collect();
+        let c: Vec<u16> = (0..1330).map(|i| (i % 101) as u16).collect();
+        for n in (0..=64).chain([167, 246, 1326]) {
+            let len_chunk = n / 8 * 8;
+            let mut dot = [0.0f64; 8];
+            for i in 0..n {
+                let lane = if i < len_chunk { i % 8 } else { 0 };
+                dot[lane] += (x[i] * y[i]) as f64;
+            }
+            assert_eq!(
+                inner_product(&x[..n], &y).to_bits(),
+                (dot.iter().sum::<f64>() as f32).to_bits()
+            );
+            for threshold in [0, 50, 100] {
+                let (less, greater, equal) = (0.7f32, -0.3f32, 0.123f32);
+                let mut dot = [0.0f64; 8];
+                for i in 0..n {
+                    let lane = if i < len_chunk { i % 8 } else { 0 };
+                    let z = if c[i] < threshold {
+                        less
+                    } else if c[i] > threshold {
+                        greater
+                    } else {
+                        equal
+                    };
+                    dot[lane] += (x[i] * y[i] * z) as f64;
+                }
+                assert_eq!(
+                    inner_product_cond(&x[..n], &y, &c, threshold, less, greater, equal).to_bits(),
+                    (dot.iter().sum::<f64>() as f32).to_bits()
+                );
+            }
+        }
+    }
+
+    /// Independent quadratic oracle for terminal arithmetic. Dyadic reach and
+    /// payoff values make both accumulation orders exactly representable here.
+    #[test]
+    fn terminal_fold_showdown_against_pairwise_oracle() {
+        let cards: Vec<(Card, Card)> = (0..52u8)
+            .flat_map(|a| ((a + 1)..52).map(move |b| (a, b)))
+            .map(|(a, b)| (Card::from_index(a).unwrap(), Card::from_index(b).unwrap()))
+            .collect();
+        let board = [0, 5, 20, 31, 43];
+        let valid =
+            |(a, b): (Card, Card)| !board.contains(&a.index()) && !board.contains(&b.index());
+        let strength =
+            |(a, b): (Card, Card)| 1 + (u16::from(a.index()) + 3 * u16::from(b.index())) % 19;
+        let index_list = |hands: &[(Card, Card)]| -> Vec<u16> {
+            hands
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &h)| valid(h).then_some(i as u16))
+                .collect()
+        };
+        let strength_list = |hands: &[(Card, Card)], indices: &[u16]| -> Vec<StrengthItem> {
+            let mut list = vec![StrengthItem {
+                strength: 0,
+                index: 0,
+            }];
+            list.extend(indices.iter().map(|&index| StrengthItem {
+                strength: strength(hands[index as usize]),
+                index,
+            }));
+            list.push(StrengthItem {
+                strength: u16::MAX,
+                index: u16::MAX,
+            });
+            list.sort_unstable();
+            list
+        };
+        for (hero_stride, opp_stride) in [(1, 1), (3, 7), (17, 5), (83, 127)] {
+            let hero: Vec<_> = cards.iter().step_by(hero_stride).copied().collect();
+            let opp: Vec<_> = cards.iter().skip(1).step_by(opp_stride).copied().collect();
+            let hi = index_list(&hero);
+            let oi = index_list(&opp);
+            let hs = strength_list(&hero, &hi);
+            let os = strength_list(&opp, &oi);
+            let same: Vec<u16> = hero
+                .iter()
+                .map(|h| {
+                    opp.iter()
+                        .position(|o| o == h)
+                        .map_or(u16::MAX, |i| i as u16)
+                })
+                .collect();
+            for mode in 0..4 {
+                // All zero, all nonzero, alternating sparse, dense varied.
+                let reach: Vec<f32> = opp
+                    .iter()
+                    .enumerate()
+                    .map(|(i, _)| match mode {
+                        0 => 0.0,
+                        1 => 0.5,
+                        2 if i % 5 != 0 => 0.0,
+                        _ => ((i * 13 % 15) + 1) as f32 / 16.0,
+                    })
+                    .collect();
+                // Invalid board hands can have nonzero entries in the full
+                // reach vector: they must be excluded by the valid-index tables.
+                let mut fold = vec![0.0; hero.len()];
+                let mut showdown = vec![0.0; hero.len()];
+                terminal_fold(&mut fold, -3.25, &reach, &hero, &opp, &hi, &oi, &same);
+                terminal_showdown_norake(&mut showdown, 3.25, -3.25, &reach, &hs, &os, &hero, &opp);
+                for (i, &(a, b)) in hero.iter().enumerate() {
+                    let mut expected_fold = 0.0f64;
+                    let mut expected_sd = 0.0f64;
+                    if valid((a, b)) {
+                        for (&(c, d), &r) in opp.iter().zip(&reach) {
+                            if !valid((c, d)) || a == c || a == d || b == c || b == d {
+                                continue;
+                            }
+                            expected_fold -= 3.25 * f64::from(r);
+                            expected_sd += match strength((a, b)).cmp(&strength((c, d))) {
+                                std::cmp::Ordering::Greater => 3.25 * f64::from(r),
+                                std::cmp::Ordering::Less => -3.25 * f64::from(r),
+                                std::cmp::Ordering::Equal => 0.0,
+                            };
+                        }
+                    }
+                    assert_eq!(fold[i], expected_fold as f32, "fold mode={mode} hand={i}");
+                    assert_eq!(
+                        showdown[i], expected_sd as f32,
+                        "showdown mode={mode} hand={i}"
+                    );
+                }
+            }
+        }
+    }
 
     fn c(r: Rank, s: Suit) -> Card {
         Card::new(r, s)

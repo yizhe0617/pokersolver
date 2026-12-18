@@ -1,7 +1,8 @@
 //! `data` — `BunchingData`:三相 inclusion-exclusion 精確 bunching 組合數。
 //!
 //! 📌 near-verbatim port from postflop-solver `src/bunching.rs`(AGPL 衍生)。
-//! **M2-A:1-4 家蓋牌**(1-2 家單執行緒 plain `Vec<f64>`;**3-4 家走 AtomicF64+rayon 平行路徑**,
+//! **M2-A:1-4 家蓋牌**(1-2 家 phase 1/2 單執行緒 plain `Vec<f64>`;3-4 家 phase 1/2
+//! 走 AtomicF64+rayon 平行路徑;所有家數的 phase 3 以獨立結果區塊平行計算,
 //! K=2·家數;4 家 joint=C(49,8)≈3.6GB、`new()` 以 `try_reserve` 探測記憶體)。為每組死牌 D 算
 //! 「蓋牌玩家手牌與 D 全不相交的加權組合數」w(D),取代均勻 `C(n,2)` 分母以修正非均勻去牌。
 //!
@@ -116,8 +117,8 @@ impl BunchingData {
         self.ready
     }
 
-    /// 跑完三相,填好 result4/5/6。1-2 家走單執行緒 plain `Vec<f64>` 路徑;
-    /// **3 家走 AtomicF64+rayon 平行路徑**(joint = C(49,6))。
+    /// 跑完三相,填好 result4/5/6。1-2 家 phase 1/2 走 plain `Vec<f64>`;
+    /// 3-4 家 phase 1/2 走 AtomicF64+rayon;phase 3 一律分塊平行且不改每筆累加順序。
     pub fn process(&mut self) {
         match self.fold_ranges.len() {
             1 | 2 => {
@@ -141,7 +142,7 @@ impl BunchingData {
     /// - 右運算元 + joint 大小依 K:K=6(3家)右 = 家2 compress C(49,2)〔k2=2〕、joint=C(49,6);
     ///   K=8(4家)右 = 家2×家3 → C(49,4)〔k2=4〕、joint=C(49,8)≈3.6GB。
     /// - `combine_par::<K>` 平行外積成 atomic joint → `phase2_par::<K>` 平行 zeta → 轉 `Vec<f64>`
-    ///   (早 drop 大 joint)後重用單執行緒 `phase3`(輸出 result4/5/6 = C(49,4/5/6),與家數無關)。
+    ///   (早 drop 大 joint)後重用平行 `phase3`(輸出 result4/5/6 = C(49,4/5/6),與家數無關)。
     fn process_kfold<const K: usize>(&mut self) {
         // 左運算元:家0×家1 → C(49,4)(k1=4)。
         let mut a = vec![0.0f64; COMB_49_2];
@@ -381,32 +382,80 @@ fn phase2_subset_sums(joint: &[f64], k: usize) -> [Vec<f64>; 7] {
     sum
 }
 
-/// phase 3:對每組 N 牌死牌 D 做 inclusion-exclusion(**init=sum[0][0]**;偶加奇減;clamp 0)。
+/// 1-fold:直接列舉有效的 1/2 牌子集，不掃描其餘子集。
+/// 依最高位降序、同最高位的較低位降序，最後單例；
+/// 與原本 `(sub - 1) & mask` 過濾 popcount <= 2 的順序完全一致。
+#[inline]
+fn phase3_one_fold<const N: usize>(mut mask: u64, sum: &[Vec<f64>; 7]) -> f32 {
+    let mut cards = [0usize; N];
+    for card in &mut cards {
+        *card = mask.trailing_zeros() as usize;
+        mask &= mask - 1;
+    }
+    let mut r = sum[0][0]; // ★ baseline(空集項)
+    for hi in (0..N).rev() {
+        let high = cards[hi];
+        // 組合數 colex 索引: C(high, 2) + low。
+        // hi == 0 時沒有低位，避免 high == 0 的減法下溢。
+        if hi != 0 {
+            let base = high * (high - 1) / 2;
+            for &low in cards[..hi].iter().rev() {
+                r += sum[2][base + low];
+            }
+        }
+        r -= sum[1][high];
+    }
+    r.max(0.0) as f32
+}
+
+/// 2-4 fold:保留原始子集枚舉及 f64 累加順序。
+#[inline]
+fn phase3_weight(mask: u64, cap: usize, sum: &[Vec<f64>; 7]) -> f32 {
+    let mut r = sum[0][0]; // ★ baseline(空集項)
+    let mut sub = mask;
+    while sub != 0 {
+        let ps = sub.count_ones() as usize;
+        if ps <= cap {
+            let term = sum[ps][mask_to_index(sub, ps)];
+            if ps.is_multiple_of(2) {
+                r += term;
+            } else {
+                r -= term;
+            }
+        }
+        sub = (sub - 1) & mask;
+    }
+    r.max(0.0) as f32
+}
+
+/// phase 3:每筆權重只讀 sum、獨立寫入結果，可安全平行。
+/// 每區塊由 colex 索引反推首個 mask，區內用 Gosper 推進；同一筆的浮點順序不變。
+const PHASE3_CHUNK: usize = 4096;
+
 fn phase3<const N: usize>(count: usize, k: usize, sum: &[Vec<f64>; 7]) -> Vec<AtomicF32> {
     let cap = k.min(6);
     let result: Vec<AtomicF32> = (0..count).map(|_| AtomicF32::new(0.0)).collect();
-
-    let mut mask: u64 = (1u64 << N) - 1; // 首個 N-combination
-    for (idx, entry) in result.iter().enumerate() {
-        let mut r = sum[0][0]; // ★ baseline(空集項)
-        let mut sub = mask;
-        while sub != 0 {
-            let ps = sub.count_ones() as usize;
-            if ps <= cap {
-                let term = sum[ps][mask_to_index(sub, ps)];
-                if ps.is_multiple_of(2) {
-                    r += term;
-                } else {
-                    r -= term;
+    result
+        .par_chunks(PHASE3_CHUNK)
+        .enumerate()
+        .for_each(|(chunk_index, chunk)| {
+            let mut mask = index_to_mask(chunk_index * PHASE3_CHUNK, N);
+            if cap == 2 {
+                for (idx, entry) in chunk.iter().enumerate() {
+                    entry.store(phase3_one_fold::<N>(mask, sum));
+                    if idx + 1 < chunk.len() {
+                        mask = next_combination(mask);
+                    }
+                }
+            } else {
+                for (idx, entry) in chunk.iter().enumerate() {
+                    entry.store(phase3_weight(mask, cap, sum));
+                    if idx + 1 < chunk.len() {
+                        mask = next_combination(mask);
+                    }
                 }
             }
-            sub = (sub - 1) & mask;
-        }
-        entry.store(r.max(0.0) as f32);
-        if idx + 1 < count {
-            mask = next_combination(mask);
-        }
-    }
+        });
     result
 }
 
@@ -414,6 +463,64 @@ fn phase3<const N: usize>(count: usize, k: usize, sum: &[Vec<f64>; 7]) -> Vec<At
 mod tests {
     use super::*;
     use slab_core::{Card, Range, Rank, Suit};
+
+    // Fractional weights and a partial final chunk exercise arithmetic order and chunk boundaries.
+    fn phase3_matches_serial<const N: usize>() {
+        let count = PHASE3_CHUNK * 2 + 19;
+        let card_count = (64 - index_to_mask(count - 1, N).leading_zeros()) as usize;
+        for k in [2, 4, 6, 8] {
+            let cap = k.min(6);
+            let mut sum: [Vec<f64>; 7] = Default::default();
+            sum[0] = vec![0.1];
+            for (j, table) in sum.iter_mut().enumerate().take(cap + 1).skip(1) {
+                let last_mask = ((1u64 << j) - 1) << (card_count - j);
+                let size = mask_to_index(last_mask, j) + 1;
+                *table = (0..size)
+                    .map(|i| ((i * 37 + j * 13) % 101) as f64 * 0.013)
+                    .collect();
+            }
+            let result = phase3::<N>(count, k, &sum);
+            let mut mask = (1u64 << N) - 1;
+            for (idx, value) in result.iter().enumerate() {
+                assert_eq!(
+                    value.load().to_bits(),
+                    phase3_weight(mask, cap, &sum).to_bits(),
+                    "N={N}, K={k}, idx={idx}, mask={mask}"
+                );
+                if idx + 1 < count {
+                    mask = next_combination(mask);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn phase3_parallel_matches_serial_across_chunks() {
+        phase3_matches_serial::<4>();
+        phase3_matches_serial::<5>();
+        phase3_matches_serial::<6>();
+    }
+
+    #[test]
+    fn phase3_one_fold_matches_serial_at_high_card_indices() {
+        let mut sum: [Vec<f64>; 7] = Default::default();
+        sum[0] = vec![310.123];
+        sum[1] = (0..COMB_49_1).map(|i| i as f64 * 0.17).collect();
+        sum[2] = (0..COMB_49_2).map(|i| i as f64 * 0.013).collect();
+        for n in [4, 5, 6] {
+            let count = comb_size(n);
+            for idx in [0, 1, PHASE3_CHUNK - 1, PHASE3_CHUNK, count / 2, count - 1] {
+                let mask = index_to_mask(idx, n);
+                let actual = match n {
+                    4 => phase3_one_fold::<4>(mask, &sum),
+                    5 => phase3_one_fold::<5>(mask, &sum),
+                    6 => phase3_one_fold::<6>(mask, &sum),
+                    _ => unreachable!(),
+                };
+                assert_eq!(actual.to_bits(), phase3_weight(mask, 2, &sum).to_bits());
+            }
+        }
+    }
 
     fn uniform_range() -> Range {
         let mut r = Range::new();

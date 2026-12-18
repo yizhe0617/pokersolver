@@ -19,12 +19,18 @@ name = "bench_gpu_v2"
 path = "src/bin/bench_gpu_v2.rs"
 required-features = ["gpu-v2"]
 
+[[bin]]
+name = "export_flop_traj"
+path = "src/bin/export_flop_traj.rs"
+required-features = ["flop-traj"]
+
 [features]
 # GPU 解算後端(opt-in;**預設 off → bare `cargo build` 不碰 CUDA,守隔離鐵律**)。
 # 啟用後 `solve_for_export` 改走 slab-cfr 的 `solve_gpu_blob`+`load_strategy_blob`
 # (需 CUDA toolkit + nvcc 建 slab-equity-cuda);用於大規模訓練集生成。
 gpu = ["slab-cfr/gpu"]
 gpu-v2 = ["dep:slab-gpu-v2"]
+flop-traj = ["gpu-v2", "slab-cfr/tier-b", "slab-nn/inference"]
 
 [dependencies]
 slab-core = { workspace = true }

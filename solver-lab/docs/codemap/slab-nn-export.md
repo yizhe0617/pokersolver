@@ -7,6 +7,26 @@
 
 ---
 
+## 2026-12-10 ReBeL Flop 軌跡 Turn 採集器（`export_flop_traj`）與 Round 1 重訓驗收
+
+### 架構
+
+於 [Cargo.toml](../../crates/slab-nn-export/Cargo.toml) 新增 opt-in feature `flop-traj = ["gpu-v2", "slab-cfr/tier-b", "slab-nn/inference"]` 與獨立執行檔 [src/bin/export_flop_traj.rs](../../crates/slab-nn-export/src/bin/export_flop_traj.rs)（完全不影響無 CUDA/無 ORT 的預設 `slab-nn-export` 建置），打通「Flop 自博弈軌跡採集 → GPU 精解 → ReBeL Round 1 重訓」閉環：
+1. **防洩漏抽樣＋Flop DDLS 走樹**：`build_excluded_test_flops` 預先展開 8 局測試 Flop 的 `24×` 花色置換（共 156 組）全數排除；由 `charts.json`（含 `<=160` combos 窄範圍 20% 加權抽樣）建置 `SlabGame::new_ddls_flop_truncated`，8 個 Rayon worker 各自持有獨立 `OnnxCfvNet`（無鎖競爭），按 `70% 48 iters / 30% 16 iters` 執行 `ddls_run_iterations_flop`。
+2. **分層軌跡萃取＋Hero-Floor 混合＋同構對稱化**：`collect_flop_turn_boundaries` 走樹累積雙方 forward reach（15% 機率混入 `0.10` 均勻探索噪聲）並萃取所有有效 `TurnChanceLine`；每局 Flop 跨線均勻分層採樣 16 筆、套用 3 路混合（`50% raw / 25% OOP hero-floor / 25% IP hero-floor`，精確對齊 `ddls.rs::boundary_hero_floored_reach`）與 `symmetrize_turn_weights_by_board`（沿 4 牌板同構花色軌道平均化，確保 `slab-gpu-v2` 精確同構）。
+3. **CPU/GPU 雙緩衝管線＋原子續跑**：主執行緒以 `mpsc::sync_channel(1)` 接收 CPU 備妥的 packed Turn batch，送入 `GpuV2Executor::solve_packed_spots`（`DCFR+ 255 iters`、WDDM 安全預設、`--resume` 截尾續跑），逐 chunk `sync_data` 後原子寫回 `.progress.json` 與 `VALID` manifest（`reach_mode = "flop_trajectory_rebel_v1"`）。
+
+### 模塊
+
+- `Cargo.toml` & `src/bin/export_flop_traj.rs`：新增 `build_excluded_test_flops`、`sample_flop_game`、`collect_flop_turn_boundaries`、`floor_hero_1326`、`symmetrize_turn_weights_by_board`、`prepare_flop_chunk` 與 4 項單元測試（**4/4 通過**，`0.01s`；無 CUDA `cargo check` 通過）。
+- **資料產出與全量稽核**：
+  - `data/turn_val_flop_traj_5k.{bin,json}`：`714.62s`（`7.26 rec/s`），`unreach_max=0.0`, `zs_p999=2.744e-6`, `zs_max=1.871e-4`（`1/5000 > 1e-4`）, `test_flop_leaks=0`。
+  - `data/turn_train_flop_traj_100k.{bin,json}`：`12662.75s`（`7.92 rec/s`），`FINITE=OK`, `unreach_max=0.0`, `zs_p99=8.089e-7`, `zs_p999=4.615e-6`, **`zs_max=5.160e-5`（`0/100,000 > 1e-4`）**, `SPR` p50 `1.33`, `min_nz` p50 `109`（`min_nz>=120: 41.21%`）, `pos_w < 1e-2: 24.19%`, `test_flop_leaks=0`。
+- **Round 1 重訓與基準驗證（`cfvnet_turn_rebel_r1` & `cfvnet_turn_rebel_r1_ft`）**：
+  - `eval_cfvnet.py`（`CPUExecutionProvider`，3 組驗證集全數創新低）：`turn_val_flop_traj_5k` **`v_rel=0.1294 / ev_rel=0.1087`**（`ft`，較 `v3_500k_hf` `0.1762 / 0.1495` 大降）、`turn_val_flop_v3_5k` **`0.1141 / 0.1402`**（`r1`）、`turn_val_gpu_v2_5k` **`0.1405 / 0.1649`**（`ft`，`min_nz>=120 ev_rel=0.0530`）。
+  - `TB-5` 零和：`rebel_r1` `0.000000` / `rebel_r1_ft` `-0.000001`（`-0.000000 pot`，通過）。
+  - 8 局無約束 Flop `TB-2`：5 局 `charts.json` 寬範圍 4/5 創下新低（`3bp_co_vs_btn_dry` **`4.135%`**, `3bp_bb_vs_btn_wet` **`2.849%`**, `srp_bb_vs_utg_spr9` **`6.936%`**, `srp_bb_vs_btn_spr35` **`4.261%`**, `srp_bb_vs_co_spr6` `8.397%`）；原 3 局 `e3_flop_75` **`6.425%`**, `flop_matched_spr3` `10.962%`, `flop_matched_spr9` `12.053%`。
+
 ## 2026-12-10 根因修補 `--input-mode board_spr` / `apply_hero_floor_aug` 與 `cfvnet_turn_v3_500k_hf` 驗收
 
 ### 架構

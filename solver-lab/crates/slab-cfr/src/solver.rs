@@ -150,6 +150,63 @@ pub(crate) struct Scratch {
     pub(crate) acc: Vec<f64>,
 }
 
+// A chance child may synchronously run another Rayon task on the same thread.
+// Move the buffer out of TLS before recursion; never hold a RefCell borrow or
+// share a mutable frame between an outer and a nested child.
+thread_local! {
+    static SCRATCH_CACHE: std::cell::RefCell<Vec<Vec<Scratch>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+struct ScratchLease {
+    frames: Vec<Scratch>,
+    depth: usize,
+}
+
+impl ScratchLease {
+    #[inline]
+    fn new(depth: usize) -> Self {
+        let depth = depth.max(1);
+        let mut frames = SCRATCH_CACHE.with(|cache| cache.borrow_mut().pop().unwrap_or_default());
+        if frames.len() < depth {
+            frames.resize_with(depth, Scratch::default);
+        }
+        Self { frames, depth }
+    }
+
+    #[inline]
+    fn as_mut_slice(&mut self) -> &mut [Scratch] {
+        &mut self.frames[..self.depth]
+    }
+}
+
+impl Drop for ScratchLease {
+    #[inline]
+    fn drop(&mut self) {
+        // Two leases per worker cover the ordinary two-layer chance tree.
+        // Bound cached (not active) memory even when a later game is smaller.
+        const MAX_CACHED_BYTES: usize = 2 * 1024 * 1024;
+        const MAX_CACHED_POOLS: usize = 2;
+        let _ = SCRATCH_CACHE.try_with(|cache| {
+            let mut cache = cache.borrow_mut();
+            if cache.len() < MAX_CACHED_POOLS {
+                let bytes = self.frames.capacity() * std::mem::size_of::<Scratch>()
+                    + self
+                        .frames
+                        .iter()
+                        .map(|f| {
+                            (f.cfv.capacity() + f.strat.capacity() + f.denom.capacity()) * 4
+                                + f.acc.capacity() * 8
+                        })
+                        .sum::<usize>();
+                if bytes <= MAX_CACHED_BYTES {
+                    cache.push(std::mem::take(&mut self.frames));
+                }
+            }
+        });
+    }
+}
+
 /// 樹最大遞迴深度(scratch pool 長度 = 此值 + 1;一次性 arena 掃描,單動作 passthrough 略過用)。
 /// 回傳「節點數深度」上界(≥ 實際消耗的 frame 層數,安全 over-size)。
 pub(crate) fn tree_depth(arena: &[SlabNode], idx: usize) -> usize {
@@ -174,27 +231,43 @@ pub(crate) fn regret_matching_into(
     regret: &[f32],
     num_actions: usize,
 ) {
-    out.clear();
-    out.extend(regret.iter().map(|&r| if r > 0.0 { r } else { 0.0 }));
     let row_size = regret.len() / num_actions;
-    denom.clear();
+    out.resize(regret.len(), 0.0);
     denom.resize(row_size, 0.0);
+    denom.fill(0.0);
     for a in 0..num_actions {
         let base = a * row_size;
-        for h in 0..row_size {
-            denom[h] += out[base + h];
+        let end = base + row_size;
+        for ((dst, &r), sum) in out[base..end]
+            .iter_mut()
+            .zip(&regret[base..end])
+            .zip(denom.iter_mut())
+        {
+            let clipped = if r > 0.0 { r } else { 0.0 };
+            *dst = clipped;
+            *sum += clipped;
         }
     }
+    // Valid game storage has exact rows; retain the legacy tail behavior
+    // for malformed/non-divisible input.
+    for (dst, &r) in out[row_size * num_actions..]
+        .iter_mut()
+        .zip(&regret[row_size * num_actions..])
+    {
+        *dst = if r > 0.0 { r } else { 0.0 };
+    }
+    normalize_rows(out, denom, num_actions);
+}
+
+/// Normalize a contiguous action row against the per-hand denominator.
+#[inline]
+fn normalize_rows(out: &mut [f32], denom: &[f32], num_actions: usize) {
+    let row_size = denom.len();
     let default = 1.0 / num_actions as f32;
     for a in 0..num_actions {
         let base = a * row_size;
-        for h in 0..row_size {
-            let dd = denom[h];
-            out[base + h] = if dd > 0.0 {
-                out[base + h] / dd
-            } else {
-                default
-            };
+        for (dst, &d) in out[base..base + row_size].iter_mut().zip(denom) {
+            *dst = if d > 0.0 { *dst / d } else { default };
         }
     }
 }
@@ -210,29 +283,32 @@ pub(crate) fn regret_matching_compressed_into(
     regret: &[i16],
     num_actions: usize,
 ) {
-    out.clear();
-    out.extend(regret.iter().map(|&r| if r > 0 { r as f32 } else { 0.0 }));
     let row_size = regret.len() / num_actions;
-    denom.clear();
+    out.resize(regret.len(), 0.0);
     denom.resize(row_size, 0.0);
+    denom.fill(0.0);
     for a in 0..num_actions {
         let base = a * row_size;
-        for h in 0..row_size {
-            denom[h] += out[base + h];
+        let end = base + row_size;
+        for ((dst, &r), sum) in out[base..end]
+            .iter_mut()
+            .zip(&regret[base..end])
+            .zip(denom.iter_mut())
+        {
+            let clipped = if r > 0 { r as f32 } else { 0.0 };
+            *dst = clipped;
+            *sum += clipped;
         }
     }
-    let default = 1.0 / num_actions as f32;
-    for a in 0..num_actions {
-        let base = a * row_size;
-        for h in 0..row_size {
-            let dd = denom[h];
-            out[base + h] = if dd > 0.0 {
-                out[base + h] / dd
-            } else {
-                default
-            };
-        }
+    // Valid game storage has exact rows; retain the legacy tail behavior
+    // for malformed/non-divisible input.
+    for (dst, &r) in out[row_size * num_actions..]
+        .iter_mut()
+        .zip(&regret[row_size * num_actions..])
+    {
+        *dst = if r > 0 { r as f32 } else { 0.0 };
     }
+    normalize_rows(out, denom, num_actions);
 }
 
 /// normalized_strategy 寫入重用 buffer(語義同 [`normalized_strategy`],輸出位元一致)。
@@ -243,28 +319,28 @@ fn normalized_strategy_into(
     num_actions: usize,
 ) {
     let row_size = strategy.len() / num_actions;
-    denom.clear();
     denom.resize(row_size, 0.0);
+    denom.fill(0.0);
     for a in 0..num_actions {
         let base = a * row_size;
-        for h in 0..row_size {
-            denom[h] += strategy[base + h];
+        for (d, &v) in denom.iter_mut().zip(&strategy[base..base + row_size]) {
+            *d += v;
         }
     }
-    out.clear();
     out.resize(strategy.len(), 0.0);
     let default = 1.0 / num_actions as f32;
     for a in 0..num_actions {
         let base = a * row_size;
-        for h in 0..row_size {
-            let dd = denom[h];
-            out[base + h] = if dd > 0.0 {
-                strategy[base + h] / dd
-            } else {
-                default
-            };
+        let end = base + row_size;
+        for ((dst, &v), &d) in out[base..end]
+            .iter_mut()
+            .zip(&strategy[base..end])
+            .zip(denom.iter())
+        {
+            *dst = if d > 0.0 { v / d } else { default };
         }
     }
+    out[row_size * num_actions..].fill(0.0);
 }
 
 /// 平均策略(壓縮版):讀 u16 累積策略,直接正規化(scale 為 per-node 共同因子,正規化中抵銷)。
@@ -276,28 +352,28 @@ fn normalized_strategy_compressed_into(
     num_actions: usize,
 ) {
     let row_size = strategy.len() / num_actions;
-    denom.clear();
     denom.resize(row_size, 0.0);
+    denom.fill(0.0);
     for a in 0..num_actions {
         let base = a * row_size;
-        for h in 0..row_size {
-            denom[h] += strategy[base + h] as f32;
+        for (d, &v) in denom.iter_mut().zip(&strategy[base..base + row_size]) {
+            *d += v as f32;
         }
     }
-    out.clear();
     out.resize(strategy.len(), 0.0);
     let default = 1.0 / num_actions as f32;
     for a in 0..num_actions {
         let base = a * row_size;
-        for h in 0..row_size {
-            let dd = denom[h];
-            out[base + h] = if dd > 0.0 {
-                strategy[base + h] as f32 / dd
-            } else {
-                default
-            };
+        let end = base + row_size;
+        for ((dst, &v), &d) in out[base..end]
+            .iter_mut()
+            .zip(&strategy[base..end])
+            .zip(denom.iter())
+        {
+            *dst = if d > 0.0 { v as f32 / d } else { default };
         }
     }
+    out[row_size * num_actions..].fill(0.0);
 }
 
 /// 平均策略 dispatch:壓縮模式讀 `node.strategy_c`(u16),否則讀 `node.strategy`(f32)。
@@ -583,12 +659,11 @@ pub(crate) fn chance_sum_with_iso(
     // 代表子 f64 加總(順序同無同構版)。
     frame.acc.clear();
     frame.acc.resize(num_hands, 0.0);
-    for h in 0..num_hands {
-        let mut s = 0.0f64;
-        for a in 0..num_actions {
-            s += frame.cfv[a * num_hands + h] as f64;
+    for a in 0..num_actions {
+        let row = &frame.cfv[a * num_hands..(a + 1) * num_hands];
+        for (sum, &cfv) in frame.acc.iter_mut().zip(row) {
+            *sum += cfv as f64;
         }
-        frame.acc[h] = s;
     }
     // 被消去同構牌:取代表子 CFV row、swap 成被消去牌視角、加總、再 swap 復原。📌 solver.rs:208-219。
     let (refs, card_list, swap_table) = chance_iso(node, d);
@@ -681,7 +756,7 @@ fn solve_recursive(
             .par_chunks_mut(num_hands)
             .enumerate()
             .for_each(|(a, out)| {
-                let mut local = vec![Scratch::default(); child_depth.max(1)];
+                let mut local = ScratchLease::new(child_depth);
                 solve_recursive(
                     out,
                     arena,
@@ -690,7 +765,7 @@ fn solve_recursive(
                     strat,
                     params,
                     d,
-                    &mut local,
+                    local.as_mut_slice(),
                 );
             });
         // 代表子 f64 加總 + 被消去同構牌 swap 還原(📌 solver.rs:198-223)
@@ -853,22 +928,24 @@ fn solve_recursive(
             {
                 // M1-X3:&self CellVec 寫入(此節點在單一遞迴路徑上、無並行存取 → sound,見 CellVec 不變量)。
                 let cum = arena[node_idx].strategy.as_mut_slice();
-                for i in 0..cum.len() {
-                    cum[i] = cum[i] * gamma + frame.strat[i];
+                for (dst, &strat) in cum.iter_mut().zip(&frame.strat) {
+                    *dst = *dst * gamma + strat;
                 }
             }
             // 累積遺憾:cum = cum·(α|β) + cfv[a];再各動作列 − node CFV(📌 solver.rs:308-317)
             let (alpha, beta) = (params.alpha_t, params.beta_t);
             {
                 let cum = arena[node_idx].regrets.as_mut_slice();
-                for i in 0..cum.len() {
-                    let coef = if cum[i] >= 0.0 { alpha } else { beta };
-                    cum[i] = cum[i] * coef + frame.cfv[i];
-                }
                 for a in 0..num_actions {
                     let base = a * num_hands;
-                    for h in 0..num_hands {
-                        cum[base + h] -= result[h];
+                    let end = base + num_hands;
+                    for ((dst, &cfv), &node_cfv) in cum[base..end]
+                        .iter_mut()
+                        .zip(&frame.cfv[base..end])
+                        .zip(result.iter())
+                    {
+                        let coef = if *dst >= 0.0 { alpha } else { beta };
+                        *dst = *dst * coef + cfv - node_cfv;
                     }
                 }
             }
@@ -905,8 +982,8 @@ fn solve_recursive(
         let row_size = cfreach.len();
         for a in 0..num_actions {
             let base = a * row_size;
-            for h in 0..row_size {
-                frame.strat[base + h] *= cfreach[h];
+            for (strat, &reach) in frame.strat[base..base + row_size].iter_mut().zip(cfreach) {
+                *strat *= reach;
             }
         }
         for a in 0..num_actions {
@@ -989,8 +1066,16 @@ fn best_cfv_recursive(
             .par_chunks_mut(num_hands)
             .enumerate()
             .for_each(|(a, out)| {
-                let mut local = vec![Scratch::default(); child_depth.max(1)];
-                best_cfv_recursive(out, arena, children_start + a, player, strat, d, &mut local);
+                let mut local = ScratchLease::new(child_depth);
+                best_cfv_recursive(
+                    out,
+                    arena,
+                    children_start + a,
+                    player,
+                    strat,
+                    d,
+                    local.as_mut_slice(),
+                );
             });
         chance_sum_with_iso(
             result,
@@ -1071,8 +1156,8 @@ fn best_cfv_recursive(
         let row_size = cfreach.len();
         for a in 0..num_actions {
             let base = a * row_size;
-            for h in 0..row_size {
-                frame.strat[base + h] *= cfreach[h];
+            for (strat, &reach) in frame.strat[base..base + row_size].iter_mut().zip(cfreach) {
+                *strat *= reach;
             }
         }
         for a in 0..num_actions {
@@ -1195,7 +1280,7 @@ fn cfvalue_recursive(
             .par_chunks_mut(num_hands)
             .enumerate()
             .for_each(|(a, out)| {
-                let mut local = vec![Scratch::default(); child_depth.max(1)];
+                let mut local = ScratchLease::new(child_depth);
                 cfvalue_recursive(
                     out,
                     arena,
@@ -1204,7 +1289,7 @@ fn cfvalue_recursive(
                     strat,
                     d,
                     save,
-                    &mut local,
+                    local.as_mut_slice(),
                 );
             });
         chance_sum_with_iso(
@@ -1294,8 +1379,8 @@ fn cfvalue_recursive(
         let row_size = cfreach.len();
         for a in 0..num_actions {
             let base = a * row_size;
-            for h in 0..row_size {
-                frame.strat[base + h] *= cfreach[h];
+            for (strat, &reach) in frame.strat[base..base + row_size].iter_mut().zip(cfreach) {
+                *strat *= reach;
             }
         }
         for a in 0..num_actions {
@@ -1365,7 +1450,7 @@ impl crate::game::SlabGame {
             None => DiscountParams::new(current_iteration),
         };
         // M1-X1:scratch pool 一次配置、兩玩家共用(遞迴 clear/resize 重用,免每節點配置)。
-        let mut pool = vec![Scratch::default(); self.max_solve_depth + 1];
+        let mut pool = ScratchLease::new(self.max_solve_depth + 1);
 
         for player in 0..2usize {
             let num_hands = self.private_cards[player].len();
@@ -1414,7 +1499,7 @@ impl crate::game::SlabGame {
                 cfreach,
                 &params,
                 &d,
-                &mut pool,
+                pool.as_mut_slice(),
             );
             // 副作用是樹上累積策略/遺憾的更新;result = 本迭代根 CFV(`solve_iteration` 丟棄之)。
             roots[player] = result;
@@ -1441,7 +1526,7 @@ impl crate::game::SlabGame {
         self.assert_full_tree_api("SlabGame::compute_exploitability");
         let mut mes = [0.0f32; 2];
         // M1-X1:本地 scratch pool(每約 10 迭代呼叫一次,非熱路徑)。
-        let mut pool = vec![Scratch::default(); self.max_solve_depth + 1];
+        let mut pool = ScratchLease::new(self.max_solve_depth + 1);
         for (player, m) in mes.iter_mut().enumerate() {
             let d = EvalData {
                 private_cards: &self.private_cards,
@@ -1484,7 +1569,7 @@ impl crate::game::SlabGame {
                 player,
                 cfreach,
                 &d,
-                &mut pool,
+                pool.as_mut_slice(),
             );
             // weighted_sum(result, reach[player])(f64 累加)📌 utility.rs:73-76
             let reach = &self.initial_weights[player];
@@ -2266,7 +2351,7 @@ impl crate::game::SlabGame {
         };
         let cfreach = &self.initial_weights[player ^ 1];
         let root = self.root_index;
-        let mut pool = vec![Scratch::default(); self.max_solve_depth + 1];
+        let mut pool = ScratchLease::new(self.max_solve_depth + 1);
         let arena = &self.node_arena;
         let mut result = vec![0.0f32; num_hands];
         cfvalue_recursive(
@@ -2277,7 +2362,7 @@ impl crate::game::SlabGame {
             cfreach,
             &d,
             false,
-            &mut pool,
+            pool.as_mut_slice(),
         );
         result
     }
@@ -2526,7 +2611,7 @@ impl crate::game::SlabGame {
             };
             let cfreach = &self.initial_weights[player ^ 1];
             let root = self.root_index;
-            let mut pool = vec![Scratch::default(); self.max_solve_depth + 1];
+            let mut pool = ScratchLease::new(self.max_solve_depth + 1);
             let arena = &self.node_arena;
             let mut result = vec![0.0f32; num_hands];
             cfvalue_recursive(
@@ -2537,7 +2622,7 @@ impl crate::game::SlabGame {
                 cfreach,
                 &d,
                 true,
-                &mut pool,
+                pool.as_mut_slice(),
             );
         }
         self.is_solved = true;
@@ -2570,6 +2655,97 @@ mod tests {
 
     fn approx(a: f32, b: f32, eps: f32, msg: &str) {
         assert!((a - b).abs() < eps, "{msg}: {a} vs {b}");
+    }
+
+    #[test]
+    fn scratch_lease_isolated_nested_and_reused() {
+        // This test thread has its own TLS cache.
+        SCRATCH_CACHE.with(|cache| cache.borrow_mut().clear());
+        let mut outer = ScratchLease::new(4);
+        outer.as_mut_slice()[0].cfv.extend_from_slice(&[1.0, 2.0]);
+        let outer_ptr = outer.as_mut_slice()[0].cfv.as_ptr();
+        {
+            let mut inner = ScratchLease::new(2);
+            inner.as_mut_slice()[0].cfv.extend_from_slice(&[9.0, 8.0]);
+            assert_ne!(inner.as_mut_slice()[0].cfv.as_ptr(), outer_ptr);
+        }
+        assert_eq!(outer.as_mut_slice()[0].cfv, [1.0, 2.0]);
+        drop(outer);
+        let mut next = ScratchLease::new(3);
+        assert_eq!(next.as_mut_slice().len(), 3);
+        assert_eq!(next.as_mut_slice()[0].cfv.as_ptr(), outer_ptr);
+        drop(next);
+        // A large buffer is discarded instead of surviving across solves.
+        let mut large = ScratchLease::new(1);
+        large.as_mut_slice()[0].cfv.reserve(600_000);
+        drop(large);
+        SCRATCH_CACHE.with(|cache| {
+            let cache = cache.borrow();
+            assert!(cache.len() <= 2);
+            assert!(cache.iter().all(|pool| pool[0].cfv.capacity() < 600_000));
+        });
+    }
+
+    #[test]
+    fn fused_normalizers_match_scalar_bits() {
+        fn old_normalize(values: &[f32], actions: usize, clip: bool) -> Vec<f32> {
+            let mut out: Vec<f32> = values
+                .iter()
+                .map(|&v| if clip && !(v > 0.0) { 0.0 } else { v })
+                .collect();
+            let hands = values.len() / actions;
+            for h in 0..hands {
+                let mut d = 0.0f32;
+                for a in 0..actions {
+                    d += out[a * hands + h];
+                }
+                for a in 0..actions {
+                    let i = a * hands + h;
+                    out[i] = if d > 0.0 {
+                        out[i] / d
+                    } else {
+                        1.0 / actions as f32
+                    };
+                }
+            }
+            out
+        }
+
+        fn assert_bits(actual: &[f32], expected: &[f32]) {
+            assert_eq!(actual.len(), expected.len());
+            for (a, b) in actual.iter().zip(expected) {
+                assert_eq!(a.to_bits(), b.to_bits());
+            }
+        }
+
+        let mut out = Vec::new();
+        let mut denom = Vec::new();
+        for actions in [1, 2, 3, 5, 8] {
+            for hands in [1326, 0, 1, 7, 16, 17, 167, 246] {
+                let r: Vec<f32> = (0..actions * hands)
+                    .map(|i| {
+                        if i % hands.max(1) == 0 {
+                            -0.0
+                        } else {
+                            ((i * 73 % 167) as f32 - 83.0) / 13.0
+                        }
+                    })
+                    .collect();
+                let sc: Vec<u16> = r.iter().map(|&v| (v.abs() * 800.0) as u16).collect();
+                let rc: Vec<i16> = r.iter().map(|&v| (v * 800.0) as i16).collect();
+                let strategy: Vec<f32> = r.iter().map(|&v| v.abs()).collect();
+                regret_matching_into(&mut out, &mut denom, &r, actions);
+                assert_bits(&out, &old_normalize(&r, actions, true));
+                normalized_strategy_into(&mut out, &mut denom, &strategy, actions);
+                assert_bits(&out, &old_normalize(&strategy, actions, false));
+                regret_matching_compressed_into(&mut out, &mut denom, &rc, actions);
+                let rc_float: Vec<f32> = rc.iter().map(|&v| v as f32).collect();
+                assert_bits(&out, &old_normalize(&rc_float, actions, true));
+                normalized_strategy_compressed_into(&mut out, &mut denom, &sc, actions);
+                let sc_float: Vec<f32> = sc.iter().map(|&v| v as f32).collect();
+                assert_bits(&out, &old_normalize(&sc_float, actions, false));
+            }
+        }
     }
 
     #[test]
