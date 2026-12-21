@@ -1,0 +1,33 @@
+# 把 solver-lab/ui(唯讀展示版,demo.js 讀 ui/demo/*.json)部署到 GitHub Pages。
+# 需要在 repo 的 Settings → Pages 把 Source 設成「GitHub Actions」。
+name: Deploy SLAB demo to Pages
+
+on:
+  push:
+    branches: [main]
+    paths: ["solver-lab/ui/**", ".github/workflows/pages.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: solver-lab/ui
+      - id: deployment
+        uses: actions/deploy-pages@v4

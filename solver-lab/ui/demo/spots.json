@@ -1,0 +1,70 @@
+[
+ {
+  "id": "btn-bb-river",
+  "name": "BTN vs BB 單加注・河牌",
+  "desc": "T♦9♦6♥ 4♣ 2♠,BTN 開池 BB 跟注,過到河牌。下注 33%/75%/all-in,可加注。",
+  "quick": "btnbb",
+  "spot": {
+   "oop_range": "QQ-22,AQs-A2s,KQs-K2s,QJs-Q4s,JTs-J6s,T9s-T6s,98s-96s,87s-85s,75s+,64s+,53s+,43s,AQo-A2o,KQo-K8o,QJo-Q9o,JTo-J9o,T9o-T8o,98o",
+   "ip_range": "22+,A2s+,K2s+,Q4s+,J6s+,T6s+,96s+,85s+,75s+,64s+,54s,A2o+,K8o+,Q9o+,J9o+,T8o+,98o",
+   "flop": "Td9d6h",
+   "turn": "4c",
+   "river": "2s",
+   "pot": 11,
+   "stack": 195,
+   "bet_sizes": "33%,75%",
+   "raise_sizes": "2.5x",
+   "initial_state": "river",
+   "iterations": 1000,
+   "target_exploitability": 0.03
+  },
+  "exploitability": 0.028625190258026123
+ },
+ {
+  "id": "btn-bb-turn",
+  "name": "BTN vs BB 單加注・轉牌",
+  "desc": "K♠7♥2♦ 8♣,轉牌起始。河牌只收錄 A♥、7♣、Q♦、3♠ 四張代表牌。",
+  "quick": "btnbb",
+  "cards": [
+   "Ah",
+   "7c",
+   "Qd",
+   "3s"
+  ],
+  "spot": {
+   "oop_range": "QQ-22,AQs-A2s,KQs-K2s,QJs-Q4s,JTs-J6s,T9s-T6s,98s-96s,87s-85s,75s+,64s+,53s+,43s,AQo-A2o,KQo-K8o,QJo-Q9o,JTo-J9o,T9o-T8o,98o",
+   "ip_range": "22+,A2s+,K2s+,Q4s+,J6s+,T6s+,96s+,85s+,75s+,64s+,54s,A2o+,K8o+,Q9o+,J9o+,T8o+,98o",
+   "flop": "Ks7h2d",
+   "turn": "8c",
+   "pot": 11,
+   "stack": 195,
+   "bet_sizes": "50%,100%",
+   "raise_sizes": "2.5x",
+   "initial_state": "turn",
+   "iterations": 600,
+   "target_exploitability": 0.05
+  },
+  "exploitability": 0.04541894793510437
+ },
+ {
+  "id": "bb-btn-3bet-river",
+  "name": "BB 3-bet vs BTN・河牌",
+  "desc": "A♠J♥5♣ 5♦ 9♠,BB 3-bet、BTN 跟注的低 SPR 河牌。",
+  "spot": {
+   "oop_range": "TT+,AQs+,AKo,A5s-A4s,K9s,76s,65s",
+   "ip_range": "JJ-77,AKs-ATs,KTs+,QTs+,JTs,T9s,98s,AKo-AQo",
+   "flop": "AsJh5c",
+   "turn": "5d",
+   "river": "9s",
+   "pot": 46,
+   "stack": 176,
+   "bet_sizes": "33%,75%",
+   "raise_sizes": "2.5x",
+   "initial_state": "river",
+   "iterations": 1000,
+   "target_exploitability": 0.1
+  },
+  "exploitability": 0.07283639907836914,
+  "quick": "bb3bet"
+ }
+]
